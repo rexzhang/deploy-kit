@@ -1,0 +1,62 @@
+"""Tests for remote .env manipulation helpers."""
+
+import pytest
+
+from deploy_kit.envfile import (
+    env_set_command,
+    read_remote_env_value,
+    redis_location_with_db,
+    validate_env_key,
+    validate_env_value,
+)
+from deploy_kit.ssh import RunResult
+
+REDIS_HOST = "redis.example"
+REDIS_PORT = 6379
+SSL_PASSWORD = "pw"
+REDIS_URL = f"redis://{REDIS_HOST}:{REDIS_PORT}/9"
+REDIS_URL_SSL = f"rediss://:{SSL_PASSWORD}@{REDIS_HOST}:{REDIS_PORT + 1}/0?ssl=1"
+REDIS_DB = 11
+WORKPATH = "/srv/app"
+ENV_KEY = "CACHES_AUTO_COMPLETE_LOCATION"
+DEFAULT_LOCATION_KEY = "CACHES_DEFAULT_LOCATION"
+READ_VALUE = f"redis://{REDIS_HOST}:{REDIS_PORT}/9"
+
+
+def test_validation_and_redis_location() -> None:
+    assert redis_location_with_db(REDIS_URL, REDIS_DB) == (
+        f"redis://{REDIS_HOST}:{REDIS_PORT}/{REDIS_DB}"
+    )
+    assert redis_location_with_db(REDIS_URL_SSL, REDIS_DB) == (
+        f"rediss://:{SSL_PASSWORD}@{REDIS_HOST}:{REDIS_PORT + 1}/{REDIS_DB}?ssl=1"
+    )
+    with pytest.raises(RuntimeError, match="invalid Redis db"):
+        redis_location_with_db(REDIS_URL, -1)
+    with pytest.raises(RuntimeError, match="not a Redis URL"):
+        redis_location_with_db(f"postgresql://{REDIS_HOST}/db", REDIS_DB)
+    with pytest.raises(RuntimeError, match="invalid env key"):
+        validate_env_key("bad-key")
+    with pytest.raises(RuntimeError, match="single line"):
+        validate_env_value("line1\nline2")
+
+
+def test_env_set_command_replaces_key_atomically() -> None:
+    command = env_set_command(WORKPATH, ENV_KEY, READ_VALUE)
+    assert "test -f .env" in command
+    assert f"grep -v '^{ENV_KEY}='" in command
+    assert READ_VALUE in command
+    assert 'mv "$tmp" .env' in command
+
+
+def test_read_remote_env_value() -> None:
+    class FakeSsh:
+        def run(self, command: str, timeout: float) -> RunResult:
+            assert f"grep -m1 '^{DEFAULT_LOCATION_KEY}='" in command
+            return RunResult(0, f"{READ_VALUE}\n", "")
+
+    assert (
+        read_remote_env_value(
+            FakeSsh(), WORKPATH, DEFAULT_LOCATION_KEY  # type: ignore[arg-type]
+        )
+        == READ_VALUE
+    )
