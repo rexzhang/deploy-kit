@@ -2,6 +2,10 @@
 
 ## Next
 
+- Docs:
+    - docs: add AGENTS.md repository conventions
+        - Document module boundaries, verification commands, protocol contracts and implementation invariants for AI coding agents
+
 ## 0.2.0 - 20261226
 
 - Breaking change:
