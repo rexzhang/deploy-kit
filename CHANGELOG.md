@@ -23,5 +23,5 @@
     - feat(postgres): add verified whole-database backup and restore helpers
         - Generate v2 manifests with schema and table fingerprints, validate object definitions, preserve protected backups and classify unknown write outcomes
 - CI:
-    - ci: add five-version test matrix, pre-commit and PostgreSQL 18 integration workflow
+    - ci: add five-version test matrix, pre-commit and PostgreSQL integration workflow
         - Verify exact commit checkout, installed-wheel import boundaries, strict mypy with runtime dependencies and Docker-based PostgreSQL integration

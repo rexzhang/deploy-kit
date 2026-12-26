@@ -24,13 +24,13 @@ python -m build --wheel --outdir /tmp/deploy-kit-dist
 ```
 
 - lint 统一经系统 `pre-commit` 执行，配置在 `.pre-commit-config.yaml`；检查新增未跟踪文件时用 `git ls-files --cached --others --exclude-standard -z | xargs -0 pre-commit run --files`，hook 改写后循环重跑至通过。
-- PostgreSQL 18 集成测试需要 Docker 与可达的临时 PostgreSQL 18 集群，使用一次性临时容器和数据：
+- PostgreSQL 集成测试需要 Docker 与可达的临时 PostgreSQL 集群，使用一次性临时容器和数据：
 
 ```shell
 DEPLOY_KIT_POSTGRES_INTEGRATION=1 .venv/bin/python -m pytest -q -m integration tests/test_postgres_integration.py
 ```
 
-- CI 定义在 `.github/workflows/check.yml`，包含 Python 3.11～3.15 串行矩阵、wheel 安装后的隔离测试与 strict mypy、pre-commit，以及 self-hosted PostgreSQL 18 集成作业；不得跳过版本或伪造外部集成门禁通过。
+- CI 定义在 `.github/workflows/check.yml`，包含 Python 3.11～3.15 串行矩阵、wheel 安装后的隔离测试与 strict mypy、pre-commit，以及 self-hosted PostgreSQL 集成作业；不得跳过版本或伪造外部集成门禁通过。
 
 ## 接口与实现约束
 

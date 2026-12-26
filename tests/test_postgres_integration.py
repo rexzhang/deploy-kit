@@ -1,4 +1,4 @@
-"""Docker and temporary PostgreSQL 18 integration tests for restore helpers."""
+"""Docker and temporary PostgreSQL integration tests for restore helpers."""
 
 from __future__ import annotations
 
@@ -29,11 +29,11 @@ pytestmark = [
     pytest.mark.integration,
     pytest.mark.skipif(
         os.environ.get("DEPLOY_KIT_POSTGRES_INTEGRATION") != "1",
-        reason="set DEPLOY_KIT_POSTGRES_INTEGRATION=1 with Docker and PostgreSQL 18",
+        reason="set DEPLOY_KIT_POSTGRES_INTEGRATION=1 with Docker and PostgreSQL",
     ),
 ]
 
-PG_IMAGE = "postgres:18-alpine"
+PG_IMAGE = "crp.rexzhang.com/library/postgres:latest-alpine"
 NETWORK_PREFIX = "deploy-kit-it-net-"
 CONTAINER_PREFIX = "deploy-kit-it-pg-"
 APP_NAME = "demo"
@@ -235,7 +235,7 @@ def cluster() -> Iterator[Cluster]:
                 break
             time.sleep(BACKUP_RETRY_INTERVAL)
         else:
-            raise AssertionError("temporary PostgreSQL 18 did not become ready")
+            raise AssertionError("temporary PostgreSQL did not become ready")
         yield Cluster(container, network, container, 5432)
     finally:
         if created_container:

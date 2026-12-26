@@ -33,7 +33,7 @@ from deploy_kit.postgres import (
 APP_NAME = "demo"
 STAGE = "dev"
 WORKPATH = "/srv/demo"
-PG_IMAGE = "postgres:18-alpine"
+PG_IMAGE = "crp.rexzhang.com/library/postgres:latest-alpine"
 NETWORK = "server"
 DB_HOST = "db.example.com"
 DB_PORT = 5432

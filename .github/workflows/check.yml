@@ -109,7 +109,7 @@ jobs:
             git checkout --detach FETCH_HEAD
           fi
           test "$(git rev-parse HEAD)" = "$TARGET_SHA"
-      - name: Run PostgreSQL 18 Docker integration
+      - name: Run PostgreSQL Docker integration
         env:
           DEPLOY_KIT_POSTGRES_INTEGRATION: "1"
         run: |

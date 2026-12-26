@@ -19,7 +19,7 @@ deploy_kit = ["py.typed"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = [
-  "integration: requires Docker and a reachable temporary PostgreSQL 18 cluster",
+  "integration: requires Docker and a reachable temporary PostgreSQL cluster",
 ]
 
 [tool.isort]
