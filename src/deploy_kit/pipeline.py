@@ -1,4 +1,4 @@
-"""Composable build, delivery and container deployment stages."""
+"""Composable build, delivery and container deployment environments."""
 
 from __future__ import annotations
 
@@ -9,8 +9,8 @@ from pathlib import Path
 
 from deploy_kit.config import (
     DeliveryMode,
+    EnvConfig,
     ProjectConfig,
-    StageConfig,
     render_command_template,
 )
 from deploy_kit.docker import (
@@ -28,9 +28,9 @@ from deploy_kit.paths import path_expr
 from deploy_kit.ssh import SshConnection, SshSession, SshTarget
 
 __all__ = [
-    "build_stage",
-    "deploy_stage",
-    "recreate_stage_containers",
+    "build_env",
+    "deploy_env",
+    "recreate_env_containers",
 ]
 
 Milestone = Callable[[str], None]
@@ -61,7 +61,7 @@ class _DeliveryBehaviour:
         return self.mode is DeliveryMode.STREAM
 
 
-def _delivery_behaviour(config: StageConfig) -> _DeliveryBehaviour:
+def _delivery_behaviour(config: EnvConfig) -> _DeliveryBehaviour:
     mode = config.delivery.mode
     if not isinstance(mode, DeliveryMode):
         raise ConfigError("delivery.mode: invalid value")
@@ -69,9 +69,9 @@ def _delivery_behaviour(config: StageConfig) -> _DeliveryBehaviour:
 
 
 @dataclass(frozen=True, slots=True)
-class _StagePlan:
+class _EnvPlan:
     project: ProjectConfig
-    config: StageConfig
+    config: EnvConfig
     image: ImageRef
     behaviour: _DeliveryBehaviour
     target: SshTarget | None
@@ -86,20 +86,20 @@ def _emit(callback: Milestone | None, event: str) -> None:
         callback(event)
 
 
-def build_stage(
+def build_env(
     project: ProjectConfig,
-    stage: str,
+    env: str,
     *,
     executor: Executor,
     extra_build_args: Mapping[str, str] | None = None,
     extra_tags: Sequence[ImageRef] = (),
     on_milestone: Milestone | None = None,
 ) -> ImageRef:
-    project.stage(stage)
+    project.env(env)
     if project.build is None:
         raise ConfigError("build: build configuration is required")
-    registry = project.resolve_registry(stage)
-    image = ImageRef.for_stage(registry, stage)
+    registry = project.resolve_registry(env)
+    image = ImageRef.for_env(registry, env)
     build_image(
         project.build,
         image,
@@ -112,7 +112,7 @@ def build_stage(
 
 
 def _container_spec(
-    config: StageConfig, image: ImageRef, container_name: str
+    config: EnvConfig, image: ImageRef, container_name: str
 ) -> ContainerSpec:
     return ContainerSpec.from_config(
         config.containers[container_name], image=image.full_name()
@@ -120,7 +120,7 @@ def _container_spec(
 
 
 def _validated_container_specs(
-    config: StageConfig,
+    config: EnvConfig,
     image: ImageRef,
     container_names: Sequence[str],
 ) -> tuple[ContainerSpec, ...]:
@@ -135,8 +135,8 @@ def _validated_container_specs(
     return specs
 
 
-def recreate_stage_containers(
-    config: StageConfig,
+def recreate_env_containers(
+    config: EnvConfig,
     image: ImageRef,
     *,
     executor: Executor,
@@ -159,26 +159,26 @@ def recreate_stage_containers(
 
 def _render(
     project: ProjectConfig,
-    config: StageConfig,
+    config: EnvConfig,
     image: ImageRef,
     command: str,
 ) -> str:
     return render_command_template(
         command,
         project=project.name,
-        stage=config.name,
+        env=config.name,
         workpath=config.workpath,
         image=image.full_name(),
         containers=config.containers,
     )
 
 
-def _build_stage_plan(
+def _build_env_plan(
     project: ProjectConfig,
-    stage: str,
+    env: str,
     image: ImageRef,
-) -> _StagePlan:
-    config = project.stage(stage)
+) -> _EnvPlan:
+    config = project.env(env)
     behaviour = _delivery_behaviour(config)
     pull = behaviour.pull and config.delivery.remote_pull
     specs = (
@@ -205,8 +205,8 @@ def _build_stage_plan(
     )
     target = config.to_ssh_target() if needs_remote else None
     if needs_remote and target is None:
-        raise ConfigError(f"env.{stage}: SSH target is required")
-    return _StagePlan(
+        raise ConfigError(f"env.{env}: SSH target is required")
+    return _EnvPlan(
         project=project,
         config=config,
         image=image,
@@ -219,8 +219,8 @@ def _build_stage_plan(
     )
 
 
-def _execute_stage_command(
-    config: StageConfig,
+def _execute_env_command(
+    config: EnvConfig,
     rendered: str,
     *,
     executor: Executor,
@@ -241,16 +241,16 @@ def _execute_stage_command(
     executor.remote(conn, full, timeout=None)
 
 
-def deploy_stage(
+def deploy_env(
     project: ProjectConfig,
-    stage: str,
+    env: str,
     image: ImageRef,
     *,
     executor: Executor,
     connect: Callable[[SshTarget], SshSession] = SshConnection,
     on_milestone: Milestone | None = None,
 ) -> None:
-    plan = _build_stage_plan(project, stage, image)
+    plan = _build_env_plan(project, env, image)
     if plan.behaviour.push:
         push_image(image, executor=executor)
         _emit(on_milestone, "push")
@@ -277,7 +277,7 @@ def deploy_stage(
             executor.remote(connection, shlex.join(pull_tokens), timeout=None)
             _emit(on_milestone, "pull")
         if plan.restart_command is not None:
-            _execute_stage_command(
+            _execute_env_command(
                 plan.config,
                 plan.restart_command,
                 executor=executor,
@@ -294,7 +294,7 @@ def deploy_stage(
                 )
             _emit(on_milestone, "recreate")
         for command in plan.post_commands:
-            _execute_stage_command(
+            _execute_env_command(
                 plan.config,
                 command,
                 executor=executor,

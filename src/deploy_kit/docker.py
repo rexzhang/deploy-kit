@@ -108,19 +108,19 @@ class ImageRef:
             raise ValueError("invalid image tag")
 
     @classmethod
-    def for_stage(
+    def for_env(
         cls,
         registry: RegistryConfig,
-        stage: str,
+        env: str,
         *,
         tag: str | None = None,
     ) -> ImageRef:
         if tag is not None:
             selected_tag: str | None = tag
-        elif stage == registry.untagged_stage:
+        elif env == registry.untagged_env:
             selected_tag = None
         else:
-            selected_tag = stage
+            selected_tag = env
         return cls(registry.host, registry.namespace, registry.image, selected_tag)
 
     def full_name(self) -> str:

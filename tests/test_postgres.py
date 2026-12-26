@@ -31,7 +31,7 @@ from deploy_kit.postgres import (
 )
 
 APP_NAME = "demo"
-STAGE = "dev"
+ENV_NAME = "dev"
 WORKPATH = "/srv/demo"
 PG_IMAGE = "crp.rexzhang.com/library/postgres:latest-alpine"
 NETWORK = "server"
@@ -101,7 +101,7 @@ EXTRA_LIBPQ_PARAMS = {
 def _context(**overrides: object) -> PostgresConfig:
     values: dict[str, object] = {
         "app_name": APP_NAME,
-        "stage": STAGE,
+        "env": ENV_NAME,
         "workpath": WORKPATH,
         "pg_image": PG_IMAGE,
         "network": NETWORK,
@@ -123,7 +123,7 @@ def test_parse_database_uri() -> None:
 
 def test_context_validation_and_container_name() -> None:
     ctx = _context()
-    assert ctx.container_name("backup") == f"{APP_NAME}-{STAGE}-backup"
+    assert ctx.container_name("backup") == f"{APP_NAME}-{ENV_NAME}-backup"
     assert ctx.migration_table == MIGRATION_TABLE
     assert ctx.backups_dir_name == BACKUPS_DIR_NAME
     with pytest.raises(RuntimeError, match="application_containers"):
@@ -136,20 +136,20 @@ def test_psql_query_command_uses_context() -> None:
     ctx = _context()
     creds = DatabaseCredentials(DB_HOST, DB_PORT, DB_USER, DB_PASSWORD, DB_NAME)
     command = psql_query_command(ctx, creds, "SELECT 1")
-    assert f"--name {APP_NAME}-{STAGE}-psql" in command
+    assert f"--name {APP_NAME}-{ENV_NAME}-psql" in command
     assert f"PGPASSWORD={DB_PASSWORD}" in command
     assert PG_IMAGE in command
     assert "SELECT 1" in command
 
 
-def test_backup_prune_cmd_targets_stage_pattern() -> None:
+def test_backup_prune_cmd_targets_env_pattern() -> None:
     ctx = _context(keep_days=30)
     command = backup_prune_cmd(ctx)
-    assert f"-name '{APP_NAME}-{STAGE}-*.dump'" in command
+    assert f"-name '{APP_NAME}-{ENV_NAME}-*.dump'" in command
     assert "-mtime +30" in command
     assert "-maxdepth 1" in command
     assert '"$f.manifest"' in command
-    assert f"-name '{APP_NAME}-{STAGE}-*.dump.manifest'" in command
+    assert f"-name '{APP_NAME}-{ENV_NAME}-*.dump.manifest'" in command
     assert f'backup_dir="$work"/{BACKUPS_DIR_NAME}' in command
     assert 'find "$backup_dir"' in command
 
@@ -186,7 +186,7 @@ def test_parse_manifest_and_toc() -> None:
     manifest_text = "\n".join(
         [
             "ESI-DB-BACKUP-MANIFEST\tv1",
-            f"STAGE\t{STAGE}",
+            f"STAGE\t{ENV_NAME}",
             f"TARGET\t{CLUSTER_ID}\t{DATABASE_OID}\t{DB_NAME}\t{SCHEMA}\t{SERVER_ADDR}\t{SERVER_PORT}",
             f"ARCHIVE\t{'a' * 64}\t123\t{BACKUP_FILENAME}",
             "MIGRATION\tapp\t0001_initial",
@@ -195,7 +195,7 @@ def test_parse_manifest_and_toc() -> None:
         ]
     )
     manifest = parse_manifest(manifest_text, migration_table=MIGRATION_TABLE)
-    assert manifest.stage == STAGE
+    assert manifest.env == ENV_NAME
     assert manifest.tables == {MIGRATION_TABLE: 1, "t1": 2}
     assert manifest.migrations == (("app", "0001_initial"),)
     toc = "\n".join(
@@ -235,7 +235,7 @@ def test_parse_v2_manifest_requires_schema_digest() -> None:
     v2 = "\n".join(
         [
             "ESI-DB-BACKUP-MANIFEST\tv2",
-            f"STAGE\t{STAGE}",
+            f"STAGE\t{ENV_NAME}",
             f"SCHEMA\t{'b' * 64}",
             f"TARGET\t{CLUSTER_ID}\t{DATABASE_OID}\t{DB_NAME}\t{SCHEMA}\t{SERVER_ADDR}\t{SERVER_PORT}",
             f"ARCHIVE\t{'a' * 64}\t123\t{BACKUP_FILENAME}",
@@ -285,7 +285,7 @@ def _v2_manifest() -> tuple[object, str]:
     text = "\n".join(
         [
             "ESI-DB-BACKUP-MANIFEST\tv2",
-            f"STAGE\t{STAGE}",
+            f"STAGE\t{ENV_NAME}",
             f"SCHEMA\t{SCHEMA_HASH}",
             f"TARGET\t{CLUSTER_ID}\t{DATABASE_OID}\t{DB_NAME}\t{SCHEMA}\t{SERVER_ADDR}\t{SERVER_PORT}",
             f"ARCHIVE\t{ARCHIVE_HASH}\t{ARCHIVE_BYTES}\t{BACKUP_FILENAME}",

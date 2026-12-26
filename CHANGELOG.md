@@ -2,6 +2,13 @@
 
 ## Next
 
+- Breaking change:
+    - refactor(config)!: rename deployment stage naming to env
+        - Rename DeployStage to DeployEnv and StageConfig to EnvConfig, update ProjectConfig envs/env, load_config env keyword, pipeline env helpers, container for_env, template {env} placeholder and PostgreSQL env fields
+        - Keep deploy.toml [env.*] tables, CLI --env, backup manifest STAGE wire key and staged restore terminology unchanged
+- Features:
+    - feat(config): add shared DeployEnv enum
+        - Define local, dev, test, uat and prd envs for shared CLI env selection
 - Docs:
     - docs: add AGENTS.md repository conventions
         - Document module boundaries, verification commands, protocol contracts and implementation invariants for AI coding agents

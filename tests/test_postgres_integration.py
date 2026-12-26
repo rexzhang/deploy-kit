@@ -37,7 +37,7 @@ PG_IMAGE = "crp.rexzhang.com/library/postgres:latest-alpine"
 NETWORK_PREFIX = "deploy-kit-it-net-"
 CONTAINER_PREFIX = "deploy-kit-it-pg-"
 APP_NAME = "demo"
-STAGE = "dev"
+ENV_NAME = "dev"
 SOURCE_DB = "appdb"
 RESTORE_DB = "restore_target"
 LEGACY_DB = "legacy_restore"
@@ -59,7 +59,7 @@ SEQUENCE_NAME = "widget_seq"
 ENUM_NAME = "widget_state"
 DOMAIN_NAME = "positive_id"
 SCHEMA_MUTATE_DB = "schema_mutate_restore"
-BACKUP_PREFIX = f"{APP_NAME}-{STAGE}-"
+BACKUP_PREFIX = f"{APP_NAME}-{ENV_NAME}-"
 SCHEMA_DIGEST_PREFIX = "SCHEMA\t"
 V2_HEADER = "ESI-DB-BACKUP-MANIFEST\tv2"
 V1_HEADER = "ESI-DB-BACKUP-MANIFEST\tv1"
@@ -257,7 +257,7 @@ def _context(
 ) -> PostgresConfig:
     return PostgresConfig(
         app_name=APP_NAME,
-        stage=STAGE,
+        env=ENV_NAME,
         workpath=str(workdir),
         pg_image=PG_IMAGE,
         network=cluster.network,

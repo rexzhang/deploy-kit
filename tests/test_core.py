@@ -16,9 +16,10 @@ from deploy_kit.config import (
     BuildConfig,
     ContainerConfig,
     DeliveryConfig,
+    DeployEnv,
+    EnvConfig,
     ProjectConfig,
     RegistryConfig,
-    StageConfig,
     WheelConfig,
     load_config,
     load_target_config,
@@ -27,7 +28,7 @@ from deploy_kit.config import (
 from deploy_kit.docker import ImageRef
 from deploy_kit.errors import CommandError, ConfigError, SshError
 from deploy_kit.execution import CommandExecutor, redact_secrets
-from deploy_kit.pipeline import deploy_stage, recreate_stage_containers
+from deploy_kit.pipeline import deploy_env, recreate_env_containers
 from deploy_kit.registry import prune_tags
 from deploy_kit.ssh import RunResult
 from deploy_kit.wheel import (
@@ -78,9 +79,16 @@ DEV_STAGE = "dev"
 DEPLOY_CONFIG_NAME = "deploy.toml"
 OLD_WHEEL_VERSION = "0.9.0"
 BUILD_ARGS_FILE = "pyproject.toml"
+EXPECTED_DEPLOY_ENVS = ("local", "dev", "test", "uat", "prd")
 
 
-def test_config_loads_selected_stage_without_validating_other_stage() -> None:
+def test_deploy_env_enum_exposes_standard_env_values() -> None:
+    assert tuple(env.value for env in DeployEnv) == EXPECTED_DEPLOY_ENVS
+    assert DeployEnv.DEV == "dev"
+    assert DeployEnv("prd") is DeployEnv.PRD
+
+
+def test_config_loads_selected_env_without_validating_other_env() -> None:
     with TemporaryDirectory() as directory:
         path = Path(directory) / DEPLOY_CONFIG_NAME
         path.write_text(
@@ -116,20 +124,20 @@ ssh_port = "broken"
 """,
             encoding="utf-8",
         )
-        project = load_config(path, stage=DEV_STAGE)
-        stage = project.stage(DEV_STAGE)
+        project = load_config(path, env=DEV_STAGE)
+        stage = project.env(DEV_STAGE)
         assert project.name == Path(directory).resolve().name
         assert stage.workpath == WORKPATH
         assert stage.containers[CONTAINER_KEY].command == ("web", "instance")
         assert stage.containers[CONTAINER_KEY].env_file == ".env"
         assert project.resolve_registry(DEV_STAGE).host == REGISTRY_HOST
-        with pytest.raises(ConfigError, match="unknown stage"):
-            project.stage("missing")
+        with pytest.raises(ConfigError, match="unknown env"):
+            project.env("missing")
         with pytest.raises(ConfigError, match="env.prd"):
             load_config(path)
 
 
-def test_config_alias_precedence_is_per_layer_then_stage_overrides() -> None:
+def test_config_alias_precedence_is_per_layer_then_env_overrides() -> None:
     with TemporaryDirectory() as directory:
         path = Path(directory) / DEPLOY_CONFIG_NAME
         path.write_text(
@@ -172,7 +180,7 @@ publish = "127.0.0.1:8002:8000"
 """,
             encoding="utf-8",
         )
-        stage = load_config(path, stage=DEV_STAGE).stage(DEV_STAGE)
+        stage = load_config(path, env=DEV_STAGE).env(DEV_STAGE)
         assert stage.ssh_host == STAGE_CANONICAL_HOST
         assert stage.ssh_port == 2222
         assert stage.registry == RegistryConfig(
@@ -193,15 +201,15 @@ def test_config_port_legacy_strings_and_strict_invalid_values() -> None:
     with TemporaryDirectory() as directory:
         path = Path(directory) / DEPLOY_CONFIG_NAME
         path.write_text('[env.dev]\nssh_port = "2222"\n', encoding="utf-8")
-        assert load_config(path, stage=DEV_STAGE).stage(DEV_STAGE).ssh_port == 2222
+        assert load_config(path, env=DEV_STAGE).env(DEV_STAGE).ssh_port == 2222
         for bad in ("-1", "+22", " 22", "", "22.0", "70000"):
             path.write_text(f'[env.dev]\nssh_port = "{bad}"\n', encoding="utf-8")
             with pytest.raises(ConfigError, match="ssh_port"):
-                load_config(path, stage=DEV_STAGE)
+                load_config(path, env=DEV_STAGE)
         for literal in ("false", "22.5"):
             path.write_text(f"[env.dev]\nssh_port = {literal}\n", encoding="utf-8")
             with pytest.raises(ConfigError, match="ssh_port"):
-                load_config(path, stage=DEV_STAGE)
+                load_config(path, env=DEV_STAGE)
 
 
 def test_config_wheel_upload_timeout_requires_positive_number() -> None:
@@ -216,7 +224,7 @@ upload_timeout = {UPLOAD_TIMEOUT}
 """,
             encoding="utf-8",
         )
-        stage = load_config(path, stage=DEV_STAGE).stage(DEV_STAGE)
+        stage = load_config(path, env=DEV_STAGE).env(DEV_STAGE)
         assert stage.wheel is not None
         assert stage.wheel.upload_timeout == UPLOAD_TIMEOUT
         for literal in ("0", "-1", "false", f'"{UPLOAD_TIMEOUT}"'):
@@ -230,10 +238,10 @@ upload_timeout = {literal}
                 encoding="utf-8",
             )
             with pytest.raises(ConfigError, match="upload_timeout"):
-                load_config(path, stage=DEV_STAGE)
+                load_config(path, env=DEV_STAGE)
 
 
-def test_config_registry_untagged_stage_rejects_boolean_sentinel() -> None:
+def test_config_registry_untagged_env_rejects_boolean_sentinel() -> None:
     with TemporaryDirectory() as directory:
         path = Path(directory) / DEPLOY_CONFIG_NAME
         path.write_text(
@@ -242,16 +250,14 @@ def test_config_registry_untagged_stage_rejects_boolean_sentinel() -> None:
 host = "{REGISTRY_HOST}"
 namespace = "{REGISTRY_NAMESPACE}"
 image = "{IMAGE_NAME}"
-untagged_stage = false
+untagged_env = false
 """,
             encoding="utf-8",
         )
-        with pytest.raises(ConfigError, match="untagged_stage"):
+        with pytest.raises(ConfigError, match="untagged_env"):
             load_config(path)
     registry = RegistryConfig(REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME, None)
-    assert (
-        ImageRef.for_stage(registry, STAGE_NAME).full_name().endswith(f":{STAGE_NAME}")
-    )
+    assert ImageRef.for_env(registry, STAGE_NAME).full_name().endswith(f":{STAGE_NAME}")
 
 
 def test_config_secret_repr_and_error_do_not_leak_values() -> None:
@@ -266,11 +272,11 @@ ssh_password = "{SECRET}"
 """,
             encoding="utf-8",
         )
-        project = load_config(path, stage=DEV_STAGE)
+        project = load_config(path, env=DEV_STAGE)
         assert SECRET not in repr(project)
         path.write_text(f'[env.dev]\nssh_port = "{SECRET}"\n', encoding="utf-8")
         with pytest.raises(ConfigError) as caught:
-            load_config(path, stage=DEV_STAGE)
+            load_config(path, env=DEV_STAGE)
         assert SECRET not in str(caught.value)
         assert caught.value.__cause__ is None
 
@@ -289,12 +295,12 @@ secret = "project-owned"
 """,
             encoding="utf-8",
         )
-        project = load_config(path, stage=DEV_STAGE, extra_tables=("db",))
-        stage = project.stage(DEV_STAGE)
+        project = load_config(path, env=DEV_STAGE, extra_tables=("db",))
+        stage = project.env(DEV_STAGE)
         rendered = render_command_template(
             "cd {workpath} && ./run {image} {container:web} ${HOME}",
             project=project.name,
-            stage=DEV_STAGE,
+            env=DEV_STAGE,
             workpath=stage.workpath,
             image="r/ns/img:dev",
             containers=stage.containers,
@@ -304,7 +310,7 @@ secret = "project-owned"
             render_command_template(
                 "{typo}",
                 project="p",
-                stage=DEV_STAGE,
+                env=DEV_STAGE,
                 workpath="",
                 image="i",
                 containers={},
@@ -323,7 +329,7 @@ client_keys = []
 """,
             encoding="utf-8",
         )
-        stage = load_config(path, stage=DEV_STAGE).stage(DEV_STAGE)
+        stage = load_config(path, env=DEV_STAGE).env(DEV_STAGE)
         assert stage.client_keys == ()
         target = stage.to_ssh_target()
         assert target is not None and target.client_keys == ()
@@ -347,7 +353,7 @@ force_reinstall = true
             encoding="utf-8",
         )
         project = load_target_config(path, project="router", target="py-router")
-        stage = project.stage("py-router")
+        stage = project.env("py-router")
         assert stage.use_sudo is True
         assert stage.wheel is not None
         assert stage.wheel.repo_dir == (Path.cwd() / "../py-router").resolve()
@@ -371,7 +377,7 @@ pip_args = ["--no-deps"]
 """,
             encoding="utf-8",
         )
-        stage = load_target_config(path, project="router", target="py-router").stage(
+        stage = load_target_config(path, project="router", target="py-router").env(
             "py-router"
         )
         assert stage.client_keys is None
@@ -699,16 +705,16 @@ def test_config_strict_types_unknown_keys_and_defaults() -> None:
         for content, expected in snippets:
             path.write_text(content, encoding="utf-8")
             with pytest.raises(ConfigError, match=re.escape(expected)):
-                load_config(path, stage=DEV_STAGE)
+                load_config(path, env=DEV_STAGE)
         path.write_text(
             f'[env.dev.containers.web]\nunknown = "{SECRET}"\n', encoding="utf-8"
         )
         with pytest.raises(ConfigError) as caught:
-            load_config(path, stage=DEV_STAGE)
+            load_config(path, env=DEV_STAGE)
         assert "unknown" in str(caught.value)
         assert SECRET not in str(caught.value)
         path.write_text("[env.dev]\n", encoding="utf-8")
-        stage = load_config(path, stage=DEV_STAGE).stage(DEV_STAGE)
+        stage = load_config(path, env=DEV_STAGE).env(DEV_STAGE)
         assert stage.delivery == DeliveryConfig()
         assert stage.containers == {}
         assert stage.load_ssh_config is True
@@ -849,7 +855,7 @@ class SilentExecutor:
         return ""
 
 
-def _project_with(stage: StageConfig) -> ProjectConfig:
+def _project_with(stage: EnvConfig) -> ProjectConfig:
     return ProjectConfig(
         IMAGE_NAME,
         RegistryConfig(REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME),
@@ -860,7 +866,7 @@ def _project_with(stage: StageConfig) -> ProjectConfig:
 
 def test_pipeline_connects_lazily_only_after_successful_push() -> None:
     executor = SilentExecutor()
-    stage = StageConfig(
+    stage = EnvConfig(
         name=STAGE_NAME,
         delivery=DeliveryConfig(mode="registry", remote_pull=False),
     )
@@ -873,7 +879,7 @@ def test_pipeline_connects_lazily_only_after_successful_push() -> None:
         created.append(connection)
         return connection
 
-    deploy_stage(
+    deploy_env(
         project,
         STAGE_NAME,
         image,
@@ -882,14 +888,14 @@ def test_pipeline_connects_lazily_only_after_successful_push() -> None:
     )
     assert created == []
 
-    stage = StageConfig(
+    stage = EnvConfig(
         name=STAGE_NAME,
         ssh_host=SSH_HOST,
         ssh_user=SSH_USER,
         delivery=DeliveryConfig(mode="registry", remote_pull=True),
     )
     project = _project_with(stage)
-    deploy_stage(
+    deploy_env(
         project,
         STAGE_NAME,
         image,
@@ -905,7 +911,7 @@ def test_pipeline_connects_lazily_only_after_successful_push() -> None:
 
 def test_pipeline_validates_commands_before_push_or_connect() -> None:
     executor = SilentExecutor()
-    stage = StageConfig(
+    stage = EnvConfig(
         name=STAGE_NAME,
         ssh_host=SSH_HOST,
         ssh_user=SSH_USER,
@@ -920,7 +926,7 @@ def test_pipeline_validates_commands_before_push_or_connect() -> None:
         return created[-1]
 
     with pytest.raises(ConfigError, match="unknown placeholder"):
-        deploy_stage(
+        deploy_env(
             _project_with(stage),
             STAGE_NAME,
             image,
@@ -934,7 +940,7 @@ def test_pipeline_validates_commands_before_push_or_connect() -> None:
 def test_pipeline_push_failure_never_connects() -> None:
     executor = SilentExecutor()
     executor.fail_push = True
-    stage = StageConfig(
+    stage = EnvConfig(
         name=STAGE_NAME,
         ssh_host=SSH_HOST,
         ssh_user=SSH_USER,
@@ -949,7 +955,7 @@ def test_pipeline_push_failure_never_connects() -> None:
         return created[-1]
 
     with pytest.raises(CommandError, match="push failed"):
-        deploy_stage(
+        deploy_env(
             _project_with(stage),
             STAGE_NAME,
             image,
@@ -959,10 +965,10 @@ def test_pipeline_push_failure_never_connects() -> None:
     assert created == []
 
 
-def test_recreate_stage_containers_validates_all_before_stop() -> None:
+def test_recreate_env_containers_validates_all_before_stop() -> None:
     executor = SilentExecutor()
     connection = FakeConnection()
-    stage = StageConfig(
+    stage = EnvConfig(
         name=STAGE_NAME,
         delivery=DeliveryConfig(mode="registry"),
         containers={
@@ -972,7 +978,7 @@ def test_recreate_stage_containers_validates_all_before_stop() -> None:
     )
     image = ImageRef(REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME, None)
     with pytest.raises(ConfigError, match="container.name"):
-        recreate_stage_containers(
+        recreate_env_containers(
             stage,
             image,
             executor=executor,

@@ -26,9 +26,10 @@ __all__ = [
     "ContainerConfig",
     "DeliveryConfig",
     "DeliveryMode",
+    "DeployEnv",
+    "EnvConfig",
     "ProjectConfig",
     "RegistryConfig",
-    "StageConfig",
     "WheelConfig",
     "load_config",
     "load_target_config",
@@ -54,12 +55,20 @@ class Compressor(StrEnum):
     GZIP = "gzip"
 
 
+class DeployEnv(StrEnum):
+    LOCAL = "local"
+    DEV = "dev"
+    TEST = "test"
+    UAT = "uat"
+    PRD = "prd"
+
+
 @dataclass(frozen=True, slots=True)
 class RegistryConfig:
     host: str
     namespace: str
     image: str
-    untagged_stage: str | None = "prd"
+    untagged_env: str | None = "prd"
 
     def __post_init__(self) -> None:
         for name in ("host", "namespace", "image"):
@@ -173,7 +182,7 @@ class WheelConfig:
 
 
 @dataclass(frozen=True, slots=True)
-class StageConfig:
+class EnvConfig:
     name: str
     ssh_host: str | None = None
     ssh_port: int = 22
@@ -225,22 +234,22 @@ class ProjectConfig:
     name: str
     registry: RegistryConfig | None
     build: BuildConfig | None
-    stages: Mapping[str, StageConfig]
+    envs: Mapping[str, EnvConfig]
 
-    def stage(self, name: str) -> StageConfig:
+    def env(self, name: str) -> EnvConfig:
         try:
-            return self.stages[name]
+            return self.envs[name]
         except KeyError:
-            available = ", ".join(sorted(self.stages)) or "(none)"
+            available = ", ".join(sorted(self.envs)) or "(none)"
             raise ConfigError(
-                f"env.{name}: unknown stage; available: {available}"
+                f"env.{name}: unknown env; available: {available}"
             ) from None
 
-    def resolve_registry(self, stage: str) -> RegistryConfig:
-        selected = self.stage(stage)
+    def resolve_registry(self, env: str) -> RegistryConfig:
+        selected = self.env(env)
         registry = selected.registry or self.registry
         if registry is None:
-            raise ConfigError(f"env.{stage}.registry: registry is not configured")
+            raise ConfigError(f"env.{env}.registry: registry is not configured")
         return registry
 
 
@@ -358,7 +367,7 @@ def _normalize_wheel(raw: object, path: str, *, base_dir: Path) -> dict[str, obj
     return data
 
 
-def _normalize_stage(
+def _normalize_env(
     raw: Mapping[str, object],
     *,
     name: str,
@@ -370,8 +379,8 @@ def _normalize_stage(
     if "ssh_port" in data:
         data["ssh_port"] = _normalize_port(data["ssh_port"], f"{path}.ssh_port")
     raw_containers = data.get("containers")
-    stage_env_file = data.get("env_file")
-    inherited_env_file = stage_env_file if isinstance(stage_env_file, str) else None
+    layer_env_file = data.get("env_file")
+    inherited_env_file = layer_env_file if isinstance(layer_env_file, str) else None
     if isinstance(raw_containers, Mapping):
         normalized_containers: dict[str, object] = {}
         for raw_name, raw_container in raw_containers.items():
@@ -605,7 +614,7 @@ def render_command_template(
     template: str,
     *,
     project: str,
-    stage: str,
+    env: str,
     workpath: str,
     image: str,
     containers: Mapping[str, ContainerConfig],
@@ -630,8 +639,8 @@ def render_command_template(
         token = match.group(1)
         if token == "project":
             result.append(shlex.quote(project))
-        elif token == "stage":
-            result.append(shlex.quote(stage))
+        elif token == "env":
+            result.append(shlex.quote(env))
         elif token == "workpath":
             result.append(path_expr(workpath))
         elif token == "image":
@@ -676,7 +685,7 @@ def load_config(
     path: Path | str = "deploy.toml",
     *,
     name: str | None = None,
-    stage: str | None = None,
+    env: str | None = None,
     extra_tables: Sequence[str] = (),
 ) -> ProjectConfig:
     """Load, normalize and map deploy.toml without echoing private values."""
@@ -700,29 +709,29 @@ def load_config(
         if "base" in env_table
         else {}
     )
-    stage_names = [key for key in env_table if key != "base"]
-    if stage is not None:
-        if stage == "base" or stage not in env_table:
-            available = ", ".join(sorted(stage_names)) or "(none)"
-            raise ConfigError(f"env.{stage}: unknown stage; available: {available}")
-        stage_names = [stage]
-    stages: dict[str, StageConfig] = {}
+    env_names = [key for key in env_table if key != "base"]
+    if env is not None:
+        if env == "base" or env not in env_table:
+            available = ", ".join(sorted(env_names)) or "(none)"
+            raise ConfigError(f"env.{env}: unknown env; available: {available}")
+        env_names = [env]
+    envs: dict[str, EnvConfig] = {}
     base_dir = config_path.resolve().parent
-    for stage_name in stage_names:
-        stage_raw = _as_table(env_table[stage_name], f"env.{stage_name}")
-        stage_layer = _canonicalize_layer(stage_raw, path=f"env.{stage_name}")
-        merged = _deep_merge(dict(base_table), stage_layer)
-        stage_data = _normalize_stage(
+    for env_name in env_names:
+        env_raw = _as_table(env_table[env_name], f"env.{env_name}")
+        env_layer = _canonicalize_layer(env_raw, path=f"env.{env_name}")
+        merged = _deep_merge(dict(base_table), env_layer)
+        env_data = _normalize_env(
             merged,
-            name=stage_name,
+            name=env_name,
             base_dir=base_dir,
         )
-        stages[stage_name] = _from_mapping(StageConfig, stage_data, f"env.{stage_name}")
+        envs[env_name] = _from_mapping(EnvConfig, env_data, f"env.{env_name}")
     return ProjectConfig(
         name=name if name is not None else config_path.resolve().parent.name,
         registry=project_registry,
         build=build,
-        stages=stages,
+        envs=envs,
     )
 
 
@@ -799,7 +808,7 @@ def load_target_config(path: Path | str, *, project: str, target: str) -> Projec
         "restart_services": section.get("restart_services", []),
         "verify_services": section.get("verify_services", []),
     }
-    stage_raw: dict[str, object] = {
+    env_raw: dict[str, object] = {
         "ssh_host": host,
         "ssh_port": port,
         "ssh_user": user,
@@ -808,18 +817,18 @@ def load_target_config(path: Path | str, *, project: str, target: str) -> Projec
         "use_sudo": use_sudo,
         "wheel": wheel_raw,
     }
-    stage_data = _normalize_stage(
-        stage_raw,
+    env_data = _normalize_env(
+        env_raw,
         name=target,
         base_dir=config_path.resolve().parent,
         path_prefix=f"deploy.{target}",
     )
-    stage = _from_mapping(StageConfig, stage_data, f"deploy.{target}")
+    env = _from_mapping(EnvConfig, env_data, f"deploy.{target}")
     return ProjectConfig(
         name=project,
         registry=None,
         build=None,
-        stages={target: stage},
+        envs={target: env},
     )
 
 
@@ -829,6 +838,6 @@ for _config_cls in (
     DeliveryConfig,
     ContainerConfig,
     WheelConfig,
-    StageConfig,
+    EnvConfig,
 ):
     LoadMeta(on_unknown_key="RAISE").bind_to(_config_cls)

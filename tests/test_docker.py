@@ -37,12 +37,12 @@ TASKS_NAME = "demo-dev-tasks"
 REGISTRY_HOST = "registry.example.com"
 REGISTRY_NAMESPACE = "example"
 IMAGE_NAME = "demo"
-STAGE = "dev"
-UNTAGGED_STAGE = "prd"
+ENV_NAME = "dev"
+UNTAGGED_ENV = "prd"
 BUILD_IMAGE_NAME = "img"
 VERSION_TAG = "v1"
-IMAGE = f"{REGISTRY_HOST}/{REGISTRY_NAMESPACE}/{IMAGE_NAME}:{STAGE}"
-IMAGE_REF = ImageRef(REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME, STAGE)
+IMAGE = f"{REGISTRY_HOST}/{REGISTRY_NAMESPACE}/{IMAGE_NAME}:{ENV_NAME}"
+IMAGE_REF = ImageRef(REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME, ENV_NAME)
 NETWORK = "server"
 WATCHTOWER_LABEL = "com.centurylinklabs.watchtower.enable=false"
 WORKDIR = "/srv/app"
@@ -139,12 +139,12 @@ def test_render_long_and_one_shot_commands() -> None:
     assert "--restart" not in one_shot
 
 
-def test_image_ref_stage_tags() -> None:
+def test_image_ref_env_tags() -> None:
     registry = RegistryConfig(REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME)
-    assert ImageRef.for_stage(registry, UNTAGGED_STAGE).full_name() == (
+    assert ImageRef.for_env(registry, UNTAGGED_ENV).full_name() == (
         "registry.example.com/example/demo"
     )
-    assert ImageRef.for_stage(registry, STAGE).full_name() == (
+    assert ImageRef.for_env(registry, ENV_NAME).full_name() == (
         "registry.example.com/example/demo:dev"
     )
     with pytest.raises(ValueError):
@@ -229,7 +229,7 @@ def _flatten(call: object) -> str:
 
 def test_build_image_keeps_quiet_and_check_independent() -> None:
     executor = RecordingExecutor()
-    image = ImageRef(REGISTRY_HOST, REGISTRY_NAMESPACE, BUILD_IMAGE_NAME, STAGE)
+    image = ImageRef(REGISTRY_HOST, REGISTRY_NAMESPACE, BUILD_IMAGE_NAME, ENV_NAME)
     build = BuildConfig(
         base_image="python:3.15-alpine",
         platform="linux/amd64",

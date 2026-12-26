@@ -115,7 +115,7 @@ class PostgresConfig:
     """Project-specific values needed by the PostgreSQL backup/restore flow."""
 
     app_name: str
-    stage: str
+    env: str
     workpath: str
     pg_image: str
     network: str
@@ -135,12 +135,12 @@ class PostgresConfig:
             )
 
     def container_name(self, role: str) -> str:
-        return f"{self.app_name}-{self.stage}-{role}"
+        return f"{self.app_name}-{self.env}-{role}"
 
 
 @dataclass(frozen=True, slots=True)
 class BackupManifest:
-    stage: str
+    env: str
     cluster_id: str
     database_oid: str
     database: str
@@ -505,7 +505,7 @@ def validate_backup_filename(filename: str) -> str:
 
 def backup_prune_cmd(ctx: PostgresConfig) -> str:
     """Remove dump/manifest pairs older than keep_days."""
-    pattern = f"{ctx.app_name}-{ctx.stage}-*.dump"
+    pattern = f"{ctx.app_name}-{ctx.env}-*.dump"
     manifest_pattern = f"{pattern}.manifest"
     return (
         f"work=$(cd {path_expr(ctx.workpath)} && pwd -P)\n"
@@ -585,7 +585,7 @@ def parse_manifest(text: str, *, migration_table: str) -> BackupManifest:
     if migration_table not in tables:
         raise RuntimeError(f"backup manifest does not include {migration_table}")
     return BackupManifest(
-        stage=values["STAGE"][0],
+        env=values["STAGE"][0],
         cluster_id=values["TARGET"][0],
         database_oid=values["TARGET"][1],
         database=values["TARGET"][2],
@@ -608,7 +608,7 @@ def run_backup_container(
     executor: Executor,
     prune: bool = True,
 ) -> str:
-    """Dump the stage database and publish a manifest from the same snapshot."""
+    """Dump the env database and publish a manifest from the same snapshot."""
     admin_creds = require_admin_database_uri(ctx)
     app_creds = _fetch_database_credentials(conn, ctx, executor=executor)
     _verify_application_database_identity(
@@ -619,7 +619,7 @@ def run_backup_container(
     user = admin_creds.user
     dbname = admin_creds.dbname
     schema_sha = schema_fingerprint(conn, ctx, admin_creds, executor=executor)
-    filename = f"{ctx.app_name}-{ctx.stage}-{time.strftime('%Y%m%d-%H%M%S')}.dump"
+    filename = f"{ctx.app_name}-{ctx.env}-{time.strftime('%Y%m%d-%H%M%S')}.dump"
     validate_backup_filename(filename)
     script = f"""set -eu
 umask 077
@@ -675,7 +675,7 @@ printf '%s\n' "$meta_tables" | grep -Fx {shlex.quote(ctx.migration_table)} >/dev
 sha=$(sha256sum "$dtmp" | awk '{{print $1}}')
 bytes=$(wc -c < "$dtmp" | tr -d ' ')
 printf 'ESI-DB-BACKUP-MANIFEST\tv2\n' > "$mtmp"
-printf 'STAGE\t%s\n' {shlex.quote(ctx.stage)} >> "$mtmp"
+printf 'STAGE\t%s\n' {shlex.quote(ctx.env)} >> "$mtmp"
 printf 'SCHEMA\t%s\n' {shlex.quote(schema_sha)} >> "$mtmp"
 psql_q -c "SELECT 'TARGET' || chr(9) || pc.system_identifier::text || chr(9) || d.oid::text || chr(9) || current_database() || chr(9) || current_schema() || chr(9) || coalesce(inet_server_addr()::text, '') || chr(9) || coalesce(inet_server_port()::text, '') FROM pg_control_system() pc, pg_database d WHERE d.datname = current_database()" >> "$mtmp"
 printf 'ARCHIVE\t%s\t%s\t%s\n' "$sha" "$bytes" {shlex.quote(filename)} >> "$mtmp"
@@ -720,9 +720,9 @@ def load_remote_backup(
     BackupManifest, str, str, set[str], set[tuple[str, str, str]], set[tuple[str, str]]
 ]:
     validate_backup_filename(filename)
-    if not filename.startswith(f"{ctx.app_name}-{ctx.stage}-"):
+    if not filename.startswith(f"{ctx.app_name}-{ctx.env}-"):
         raise RuntimeError(
-            f"backup filename does not belong to stage {ctx.stage}: {filename!r}"
+            f"backup filename does not belong to env {ctx.env}: {filename!r}"
         )
     prelude = work_prelude(ctx.workpath)
     backup_root = _backup_dir_expr(ctx)
@@ -741,9 +741,9 @@ def load_remote_backup(
     manifest = parse_manifest(manifest_text, migration_table=ctx.migration_table)
     if manifest.archive_filename != filename:
         raise RuntimeError("backup manifest archive filename mismatch")
-    if manifest.stage != ctx.stage:
+    if manifest.env != ctx.env:
         raise RuntimeError(
-            f"backup manifest stage {manifest.stage!r} does not match {ctx.stage!r}"
+            f"backup manifest env {manifest.env!r} does not match {ctx.env!r}"
         )
     hash_out = executor.remote_output(
         conn,
@@ -956,8 +956,8 @@ def preflight_restore(
         raise RuntimeError(
             "backup manifest target identity does not match current database"
         )
-    if manifest.stage != ctx.stage:
-        raise RuntimeError("backup manifest stage does not match current stage")
+    if manifest.env != ctx.env:
+        raise RuntimeError("backup manifest env does not match current env")
     _ensure_containers_stopped(conn, ctx, executor=executor)
     live_schema_state: str | None = None
     if in_place:
@@ -1053,7 +1053,7 @@ def preflight_restore(
     payload = {
         "operation": "deploy-restore",
         "mode": "in-place" if in_place else "staged",
-        "stage": ctx.stage,
+        "env": ctx.env,
         "filename": filename,
         "archive_sha256": manifest.archive_sha256,
         "archive_bytes": manifest.archive_bytes,
