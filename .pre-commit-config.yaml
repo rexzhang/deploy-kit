@@ -1,12 +1,11 @@
-# hook 环境统一切 3.15 解释器 (pyupgrade --py315-plus 产出的 lazy import 语法需要 3.15 解析器)
 default_language_version:
-  python: python3.15
+  python: python3.11
 repos:
   - repo: https://github.com/asottile/pyupgrade
     rev: v3.22.0
     hooks:
       - id: pyupgrade
-        args: [--py315-plus]
+        args: [--py311-plus]
   - repo: https://github.com/15r10nk/matchify
     rev: v0.3.1
     hooks:
@@ -20,7 +19,7 @@ repos:
     rev: 26.10.1
     hooks:
       - id: black
-        args: ["--target-version", "py315"]
+        args: ["--target-version", "py311"]
   - repo: https://github.com/PyCQA/flake8
     rev: 7.5.0
     hooks:

@@ -10,6 +10,7 @@ from deploy_kit.envfile import (
     validate_env_value,
 )
 from deploy_kit.ssh import RunResult
+from tests.fakes import RecordingSession
 
 REDIS_HOST = "redis.example"
 REDIS_PORT = 6379
@@ -49,14 +50,19 @@ def test_env_set_command_replaces_key_atomically() -> None:
 
 
 def test_read_remote_env_value() -> None:
-    class FakeSsh:
-        def run(self, command: str, timeout: float) -> RunResult:
+    class FakeSsh(RecordingSession):
+        def run(
+            self,
+            command: str,
+            *,
+            timeout: float | None = 30.0,
+            input: str | None = None,
+            sudo: bool = False,
+        ) -> RunResult:
+            del timeout, input, sudo
             assert f"grep -m1 '^{DEFAULT_LOCATION_KEY}='" in command
             return RunResult(0, f"{READ_VALUE}\n", "")
 
     assert (
-        read_remote_env_value(
-            FakeSsh(), WORKPATH, DEFAULT_LOCATION_KEY  # type: ignore[arg-type]
-        )
-        == READ_VALUE
+        read_remote_env_value(FakeSsh(), WORKPATH, DEFAULT_LOCATION_KEY) == READ_VALUE
     )

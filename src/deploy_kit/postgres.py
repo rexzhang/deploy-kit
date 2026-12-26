@@ -6,13 +6,71 @@ import shlex
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qsl, unquote, urlparse
 
+from deploy_kit.errors import CommandError, RestoreOutcomeUnknownError, SshError
+from deploy_kit.execution import Executor
 from deploy_kit.paths import path_expr, work_prelude
-from deploy_kit.runner import DEFAULT_RUNNER, Runner
-from deploy_kit.ssh import SshConnection
+from deploy_kit.ssh import SshSession
 
-MANIFEST_HEADER = "ESI-DB-BACKUP-MANIFEST\tv1"
+MANIFEST_HEADER = "ESI-DB-BACKUP-MANIFEST\tv2"
+_LEGACY_MANIFEST_HEADER = "ESI-DB-BACKUP-MANIFEST\tv1"
+
+_DJANGO_ONLY_QUERY_PARAMS = frozenset({"conn_max_age", "conn_health_checks", "pool"})
+_LIBPQ_QUERY_PARAMS = frozenset(
+    {
+        "application_name",
+        "channel_binding",
+        "client_encoding",
+        "connect_timeout",
+        "dbname",
+        "fallback_application_name",
+        "gssdelegation",
+        "gssencmode",
+        "gsslib",
+        "host",
+        "hostaddr",
+        "keepalives",
+        "keepalives_count",
+        "keepalives_idle",
+        "keepalives_interval",
+        "krbsrvname",
+        "load_balance_hosts",
+        "max_protocol_version",
+        "min_protocol_version",
+        "oauth_client_id",
+        "oauth_client_secret",
+        "oauth_issuer",
+        "oauth_scope",
+        "options",
+        "passfile",
+        "port",
+        "replication",
+        "require_auth",
+        "requirepeer",
+        "requiressl",
+        "scram_client_key",
+        "scram_server_key",
+        "service",
+        "ssl_max_protocol_version",
+        "ssl_min_protocol_version",
+        "sslcert",
+        "sslcertmode",
+        "sslcompression",
+        "sslcrl",
+        "sslcrldir",
+        "sslkey",
+        "sslkeylogfile",
+        "sslmode",
+        "sslnegotiation",
+        "sslpassword",
+        "sslrootcert",
+        "sslsni",
+        "target_session_attrs",
+        "tcp_user_timeout",
+        "user",
+    }
+)
 
 _IDENTITY_SQL = (
     "SELECT pc.system_identifier::text, d.oid::text, current_database(), "
@@ -29,6 +87,7 @@ class DatabaseCredentials:
     user: str
     password: str = field(repr=False)
     dbname: str
+    libpq_params: tuple[tuple[str, str], ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,7 +111,7 @@ class DatabaseIdentity:
 
 
 @dataclass(frozen=True, slots=True)
-class PostgresContext:
+class PostgresConfig:
     """Project-specific values needed by the PostgreSQL backup/restore flow."""
 
     app_name: str
@@ -60,9 +119,11 @@ class PostgresContext:
     workpath: str
     pg_image: str
     network: str
-    admin_database_uri: str
+    admin_database_uri: str = field(repr=False)
     restore_target_db: str
     application_containers: tuple[str, ...]
+    env_file: str = ".env"
+    backups_path: str | None = None
     backups_dir_name: str = "backups"
     keep_days: int = 10
     migration_table: str = "django_migrations"
@@ -70,7 +131,7 @@ class PostgresContext:
     def __post_init__(self) -> None:
         if not self.application_containers:
             raise RuntimeError(
-                "PostgresContext.application_containers must not be empty"
+                "PostgresConfig.application_containers must not be empty"
             )
 
     def container_name(self, role: str) -> str:
@@ -91,6 +152,7 @@ class BackupManifest:
     archive_filename: str
     tables: dict[str, int]
     migrations: tuple[tuple[str, str], ...]
+    schema_sha256: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,23 +167,66 @@ class RestorePreflight:
     live_tables: dict[str, int]
     live_migrations: tuple[tuple[str, str], ...]
     fingerprint: str
+    live_schema_sha256: str | None = None
 
 
 def parse_database_uri(uri: str) -> DatabaseCredentials:
-    """Split a DATABASE_URI into connection credentials."""
-    data = urlparse(uri)
-    if not data.hostname or not data.path.lstrip("/"):
-        raise RuntimeError(f"invalid DATABASE_URI: {uri!r}")
+    """Split a DATABASE_URI into connection credentials and preserved libpq options."""
+    try:
+        data = urlparse(uri)
+        port = data.port or 5432
+        hostname = data.hostname
+        path = data.path.lstrip("/")
+    except ValueError:
+        raise RuntimeError("invalid DATABASE_URI") from None
+    if not hostname or not path:
+        raise RuntimeError("invalid DATABASE_URI")
+    try:
+        query_items = parse_qsl(data.query, keep_blank_values=True)
+    except ValueError:
+        raise RuntimeError("invalid DATABASE_URI query") from None
+    libpq_params: list[tuple[str, str]] = []
+    password_override: str | None = None
+    for key, value in query_items:
+        if key in _DJANGO_ONLY_QUERY_PARAMS:
+            continue
+        if key == "password":
+            password_override = value
+            continue
+        if key not in _LIBPQ_QUERY_PARAMS:
+            raise RuntimeError(f"unsupported DATABASE_URI query parameter: {key}")
+        libpq_params.append((key, value))
     return DatabaseCredentials(
-        host=data.hostname,
-        port=data.port or 5432,
+        host=hostname,
+        port=port,
         user=unquote(data.username or ""),
-        password=unquote(data.password or ""),
-        dbname=data.path.lstrip("/"),
+        password=(
+            password_override
+            if password_override is not None
+            else unquote(data.password or "")
+        ),
+        dbname=path,
+        libpq_params=tuple(libpq_params),
     )
 
 
-def require_admin_database_uri(ctx: PostgresContext) -> DatabaseCredentials:
+def _remote_work_path(raw: str, *, default: str) -> str:
+    value = raw or default
+    if value.startswith(("/", "~")):
+        return path_expr(value)
+    return f'"$work"/{shlex.quote(value)}'
+
+
+def _env_file_expr(ctx: PostgresConfig) -> str:
+    return _remote_work_path(ctx.env_file, default=".env")
+
+
+def _backup_dir_expr(ctx: PostgresConfig) -> str:
+    raw = ctx.backups_path if ctx.backups_path is not None else ctx.backups_dir_name
+    return _remote_work_path(raw, default="backups")
+
+
+def require_admin_database_uri(ctx: PostgresConfig) -> DatabaseCredentials:
     if not ctx.admin_database_uri:
         raise RuntimeError(
             "admin_database_uri is required in deploy.toml for whole-database backup/restore"
@@ -130,20 +235,41 @@ def require_admin_database_uri(ctx: PostgresContext) -> DatabaseCredentials:
 
 
 def _fetch_database_credentials(
-    conn: SshConnection,
-    ctx: PostgresContext,
+    conn: SshSession,
+    ctx: PostgresConfig,
     *,
-    runner: Runner = DEFAULT_RUNNER,
+    executor: Executor,
 ) -> DatabaseCredentials:
-    result = runner.run_checked(
-        conn,
-        f"cd {ctx.workpath} && grep '^DATABASE_URI=' .env | head -1 | cut -d= -f2-",
+    env_expr = _env_file_expr(ctx)
+    command = (
+        f"work=$(cd {path_expr(ctx.workpath)} && pwd -P) && "
+        f"grep '^DATABASE_URI=' {env_expr} | head -1 | cut -d= -f2-"
     )
-    return parse_database_uri(result.stdout.strip())
+    result = executor.remote_output(conn, command, timeout=30.0)
+    value = result.strip()
+    if not value:
+        raise RuntimeError("DATABASE_URI is missing from remote env file")
+    return parse_database_uri(value)
+
+
+def _conninfo_quote(value: str) -> str:
+    escaped = value.replace("\\", "\\\\").replace("'", "\\'")
+    return f"'{escaped}'"
+
+
+def _connection_info(creds: DatabaseCredentials) -> str:
+    items: list[tuple[str, str]] = [
+        ("host", creds.host),
+        ("port", str(creds.port)),
+        ("user", creds.user),
+        ("dbname", creds.dbname),
+        *creds.libpq_params,
+    ]
+    return " ".join(f"{key}={_conninfo_quote(value)}" for key, value in items)
 
 
 def psql_query_command(
-    ctx: PostgresContext,
+    ctx: PostgresConfig,
     creds: DatabaseCredentials,
     sql: str,
 ) -> str:
@@ -161,14 +287,8 @@ def psql_query_command(
             ctx.pg_image,
             "psql",
             "-w",
-            "-h",
-            creds.host,
-            "-p",
-            str(creds.port),
-            "-U",
-            creds.user,
             "-d",
-            creds.dbname,
+            _connection_info(creds),
             "-X",
             "-q",
             "-At",
@@ -181,13 +301,13 @@ def psql_query_command(
 
 
 def _query_identity(
-    conn: SshConnection,
-    ctx: PostgresContext,
+    conn: SshSession,
+    ctx: PostgresConfig,
     creds: DatabaseCredentials,
     *,
-    runner: Runner = DEFAULT_RUNNER,
+    executor: Executor,
 ) -> DatabaseIdentity:
-    output = runner.remote_output(
+    output = executor.remote_output(
         conn, psql_query_command(ctx, creds, _IDENTITY_SQL), timeout=60.0
     ).strip()
     lines = [line for line in output.splitlines() if line.strip()]
@@ -205,15 +325,15 @@ def _query_identity(
 
 
 def _verify_application_database_identity(
-    conn: SshConnection,
-    ctx: PostgresContext,
+    conn: SshSession,
+    ctx: PostgresConfig,
     app_creds: DatabaseCredentials,
     admin_creds: DatabaseCredentials,
     *,
-    runner: Runner = DEFAULT_RUNNER,
+    executor: Executor,
 ) -> DatabaseIdentity:
-    app_identity = _query_identity(conn, ctx, app_creds, runner=runner)
-    admin_identity = _query_identity(conn, ctx, admin_creds, runner=runner)
+    app_identity = _query_identity(conn, ctx, app_creds, executor=executor)
+    admin_identity = _query_identity(conn, ctx, admin_creds, executor=executor)
     if (
         app_identity.cluster_id,
         app_identity.database_oid,
@@ -231,6 +351,150 @@ def _verify_application_database_identity(
     return admin_identity
 
 
+_SCHEMA_SQL = """
+SELECT jsonb_build_object(
+  'columns', (SELECT coalesce(jsonb_agg(jsonb_build_object(
+      'table', table_name, 'column', column_name, 'ordinal', ordinal_position,
+      'type', data_type, 'udt', udt_name, 'nullable', is_nullable,
+      'default', column_default, 'identity', is_identity,
+      'identity_generation', identity_generation
+    ) ORDER BY table_name, ordinal_position, column_name), '[]'::jsonb)
+    FROM information_schema.columns WHERE table_schema = current_schema()),
+  'constraints', (SELECT coalesce(jsonb_agg(jsonb_build_object(
+      'table', r.relname, 'name', c.conname, 'type', c.contype,
+      'definition', pg_get_constraintdef(c.oid, true)
+    ) ORDER BY r.relname, c.conname), '[]'::jsonb)
+    FROM pg_constraint c JOIN pg_class r ON r.oid = c.conrelid
+    JOIN pg_namespace n ON n.oid = r.relnamespace
+    WHERE n.nspname = current_schema()),
+  'indexes', (SELECT coalesce(jsonb_agg(jsonb_build_object(
+      'table', tablename, 'name', indexname, 'definition', indexdef
+    ) ORDER BY tablename, indexname), '[]'::jsonb)
+    FROM pg_indexes WHERE schemaname = current_schema()),
+  'triggers', (SELECT coalesce(jsonb_agg(jsonb_build_object(
+      'table', r.relname, 'name', t.tgname,
+      'definition', pg_get_triggerdef(t.oid, true)
+    ) ORDER BY r.relname, t.tgname), '[]'::jsonb)
+    FROM pg_trigger t JOIN pg_class r ON r.oid = t.tgrelid
+    JOIN pg_namespace n ON n.oid = r.relnamespace
+    WHERE n.nspname = current_schema() AND NOT t.tgisinternal),
+  'relations', (SELECT coalesce(jsonb_agg(jsonb_build_object(
+      'name', c.relname, 'kind', c.relkind,
+      'definition', CASE WHEN c.relkind IN ('v', 'm') THEN pg_get_viewdef(c.oid, true) END
+    ) ORDER BY c.relname), '[]'::jsonb)
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = current_schema() AND c.relkind IN ('v', 'm')),
+  'sequences', (SELECT coalesce(jsonb_agg(jsonb_build_object(
+      'name', c.relname, 'type', format_type(s.seqtypid, NULL),
+      'start', s.seqstart, 'min', s.seqmin, 'max', s.seqmax,
+      'increment', s.seqincrement, 'cycle', s.seqcycle, 'cache', s.seqcache,
+      'owned_by', coalesce((
+        SELECT t.relname || '.' || a.attname
+        FROM pg_depend d
+        JOIN pg_class t ON t.oid = d.refobjid
+        JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = d.refobjsubid
+        WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid
+          AND d.refclassid = 'pg_class'::regclass AND d.deptype IN ('a', 'i')
+        LIMIT 1
+      ), '')
+    ) ORDER BY c.relname), '[]'::jsonb)
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    JOIN pg_sequence s ON s.seqrelid = c.oid
+    WHERE n.nspname = current_schema()),
+  'functions', (SELECT coalesce(jsonb_agg(jsonb_build_object(
+      'name', p.proname,
+      'arguments', pg_get_function_identity_arguments(p.oid),
+      'kind', p.prokind::text,
+      'language', l.lanname,
+      'result', pg_get_function_result(p.oid),
+      'definition', CASE WHEN p.prokind IN ('f', 'p') THEN pg_get_functiondef(p.oid) END,
+      'source', p.prosrc, 'binary', p.probin, 'config', p.proconfig,
+      'volatile', p.provolatile::text, 'strict', p.proisstrict,
+      'security_definer', p.prosecdef, 'leakproof', p.proleakproof,
+      'parallel', p.proparallel::text, 'cost', p.procost, 'rows', p.prorows,
+      'support', CASE WHEN p.prosupport = 0 THEN NULL ELSE p.prosupport::regproc::text END,
+      'aggregate', CASE WHEN a.aggfnoid IS NULL THEN NULL ELSE jsonb_build_object(
+        'kind', a.aggkind::text, 'direct_args', a.aggnumdirectargs,
+        'transfn', CASE WHEN a.aggtransfn = 0 THEN NULL ELSE a.aggtransfn::regprocedure::text END,
+        'finalfn', CASE WHEN a.aggfinalfn = 0 THEN NULL ELSE a.aggfinalfn::regprocedure::text END,
+        'combinefn', CASE WHEN a.aggcombinefn = 0 THEN NULL ELSE a.aggcombinefn::regprocedure::text END,
+        'serialfn', CASE WHEN a.aggserialfn = 0 THEN NULL ELSE a.aggserialfn::regprocedure::text END,
+        'deserialfn', CASE WHEN a.aggdeserialfn = 0 THEN NULL ELSE a.aggdeserialfn::regprocedure::text END,
+        'mtransfn', CASE WHEN a.aggmtransfn = 0 THEN NULL ELSE a.aggmtransfn::regprocedure::text END,
+        'minvtransfn', CASE WHEN a.aggminvtransfn = 0 THEN NULL ELSE a.aggminvtransfn::regprocedure::text END,
+        'mfinalfn', CASE WHEN a.aggmfinalfn = 0 THEN NULL ELSE a.aggmfinalfn::regprocedure::text END,
+        'finalextra', a.aggfinalextra, 'mfinalextra', a.aggmfinalextra,
+        'finalmodify', a.aggfinalmodify::text, 'mfinalmodify', a.aggmfinalmodify::text,
+        'sortop', CASE WHEN a.aggsortop = 0 THEN NULL ELSE a.aggsortop::regoperator::text END,
+        'transtype', CASE WHEN a.aggtranstype = 0 THEN NULL ELSE a.aggtranstype::regtype::text END,
+        'transspace', a.aggtransspace,
+        'mtranstype', CASE WHEN a.aggmtranstype = 0 THEN NULL ELSE a.aggmtranstype::regtype::text END,
+        'mtransspace', a.aggmtransspace, 'initval', a.agginitval, 'minitval', a.aggminitval
+      ) END
+    ) ORDER BY p.proname, pg_get_function_identity_arguments(p.oid), p.prokind), '[]'::jsonb)
+    FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+    JOIN pg_language l ON l.oid = p.prolang
+    LEFT JOIN pg_aggregate a ON a.aggfnoid = p.oid
+    LEFT JOIN pg_depend dep ON dep.objid = p.oid
+      AND dep.classid = 'pg_proc'::regclass AND dep.deptype = 'e'
+    WHERE n.nspname = current_schema() AND dep.objid IS NULL),
+  'types', (SELECT coalesce(jsonb_agg(jsonb_build_object(
+      'name', t.typname, 'kind', t.typtype::text,
+      'base', CASE WHEN t.typbasetype <> 0 THEN format_type(t.typbasetype, t.typtypmod) END,
+      'not_null', t.typnotnull, 'default', t.typdefault,
+      'labels', CASE WHEN t.typtype = 'e' THEN (
+        SELECT jsonb_agg(e.enumlabel ORDER BY e.enumsortorder)
+        FROM pg_enum e WHERE e.enumtypid = t.oid
+      ) END,
+      'constraints', CASE WHEN t.typtype = 'd' THEN (
+        SELECT coalesce(jsonb_agg(jsonb_build_object(
+          'name', c.conname, 'type', c.contype::text,
+          'definition', pg_get_constraintdef(c.oid, true)
+        ) ORDER BY c.conname), '[]'::jsonb)
+        FROM pg_constraint c WHERE c.contypid = t.oid
+      ) END,
+      'attributes', CASE WHEN t.typtype = 'c' THEN (
+        SELECT coalesce(jsonb_agg(jsonb_build_object(
+          'name', a.attname, 'ordinal', a.attnum,
+          'type', format_type(a.atttypid, a.atttypmod),
+          'not_null', a.attnotnull
+        ) ORDER BY a.attnum), '[]'::jsonb)
+        FROM pg_attribute a
+        WHERE a.attrelid = t.typrelid AND a.attnum > 0 AND NOT a.attisdropped
+      ) END
+    ) ORDER BY t.typname), '[]'::jsonb)
+    FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
+    WHERE n.nspname = current_schema() AND (
+      t.typtype IN ('d', 'e') OR (
+        t.typtype = 'c' AND EXISTS (
+          SELECT 1 FROM pg_class c WHERE c.oid = t.typrelid AND c.relkind = 'c'
+        )
+      )
+    ))
+)::text
+"""
+
+
+def schema_fingerprint(
+    conn: SshSession,
+    ctx: PostgresConfig,
+    creds: DatabaseCredentials,
+    *,
+    executor: Executor,
+) -> str:
+    output = executor.remote_output(
+        conn, psql_query_command(ctx, creds, _SCHEMA_SQL), timeout=120.0
+    ).strip()
+    try:
+        payload = json.loads(output)
+        canonical = json.dumps(
+            payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+    except (json.JSONDecodeError, TypeError, ValueError):
+        raise RuntimeError("could not read PostgreSQL schema fingerprint") from None
+    return hashlib.sha256(canonical).hexdigest()
+
+
 def validate_backup_filename(filename: str) -> str:
     if not filename or "/" in filename or ".." in filename:
         raise RuntimeError(
@@ -239,17 +503,17 @@ def validate_backup_filename(filename: str) -> str:
     return filename
 
 
-def backup_prune_cmd(ctx: PostgresContext) -> str:
+def backup_prune_cmd(ctx: PostgresConfig) -> str:
     """Remove dump/manifest pairs older than keep_days."""
     pattern = f"{ctx.app_name}-{ctx.stage}-*.dump"
     manifest_pattern = f"{pattern}.manifest"
-    backups_dir = shlex.quote(ctx.backups_dir_name)
     return (
-        f"cd {path_expr(ctx.workpath)}"
-        f" && find {backups_dir} -maxdepth 1 -type f"
+        f"work=$(cd {path_expr(ctx.workpath)} && pwd -P)\n"
+        f"backup_dir={_backup_dir_expr(ctx)}\n"
+        'find "$backup_dir" -maxdepth 1 -type f'
         f" -name {shlex.quote(pattern)} -mtime +{ctx.keep_days} -print"
-        ' | while IFS= read -r f; do rm -f -- "$f" "$f.manifest"; done'
-        f" && find {backups_dir} -maxdepth 1 -type f"
+        ' | while IFS= read -r f; do rm -f -- "$f" "$f.manifest"; done\n'
+        'find "$backup_dir" -maxdepth 1 -type f'
         f" -name {shlex.quote(manifest_pattern)} -mtime +{ctx.keep_days} -print"
         ' | while IFS= read -r f; do d=${f%.manifest}; [ -e "$d" ] || rm -f -- "$f"; done'
     )
@@ -257,8 +521,9 @@ def backup_prune_cmd(ctx: PostgresContext) -> str:
 
 def parse_manifest(text: str, *, migration_table: str) -> BackupManifest:
     lines = text.splitlines()
-    if not lines or lines[0] != MANIFEST_HEADER:
+    if not lines or lines[0] not in (MANIFEST_HEADER, _LEGACY_MANIFEST_HEADER):
         raise RuntimeError("backup manifest header/version is invalid")
+    version = 2 if lines[0] == MANIFEST_HEADER else 1
     values: dict[str, list[str]] = {}
     tables: dict[str, int] = {}
     migrations: list[tuple[str, str]] = []
@@ -268,7 +533,7 @@ def parse_manifest(text: str, *, migration_table: str) -> BackupManifest:
         parts = line.split("\t")
         key = parts[0]
         match key:
-            case "STAGE" | "TARGET" | "ARCHIVE":
+            case "STAGE" | "TARGET" | "ARCHIVE" | "SCHEMA":
                 if key in values:
                     raise RuntimeError(f"backup manifest has duplicate {key}")
                 values[key] = parts[1:]
@@ -291,7 +556,10 @@ def parse_manifest(text: str, *, migration_table: str) -> BackupManifest:
                 migrations.append((parts[1], parts[2]))
             case _:
                 raise RuntimeError(f"backup manifest has unknown entry: {key}")
-    if set(values) != {"STAGE", "TARGET", "ARCHIVE"}:
+    required = {"STAGE", "TARGET", "ARCHIVE"}
+    if version == 2:
+        required.add("SCHEMA")
+    if set(values) != required:
         raise RuntimeError("backup manifest is missing required entries")
     if len(values["STAGE"]) != 1:
         raise RuntimeError("backup manifest STAGE entry is invalid")
@@ -299,6 +567,11 @@ def parse_manifest(text: str, *, migration_table: str) -> BackupManifest:
         raise RuntimeError("backup manifest TARGET entry is invalid")
     if len(values["ARCHIVE"]) != 3:
         raise RuntimeError("backup manifest ARCHIVE entry is invalid")
+    schema_sha: str | None = None
+    if version == 2:
+        if len(values["SCHEMA"]) != 1 or len(values["SCHEMA"][0]) != 64:
+            raise RuntimeError("backup manifest SCHEMA entry is invalid")
+        schema_sha = values["SCHEMA"][0]
     if len(set(migrations)) != len(migrations):
         raise RuntimeError("backup manifest has duplicate MIGRATION entry")
     try:
@@ -324,25 +597,28 @@ def parse_manifest(text: str, *, migration_table: str) -> BackupManifest:
         archive_filename=archive_filename,
         tables=tables,
         migrations=tuple(migrations),
+        schema_sha256=schema_sha,
     )
 
 
 def run_backup_container(
-    conn: SshConnection,
-    ctx: PostgresContext,
+    conn: SshSession,
+    ctx: PostgresConfig,
     *,
-    runner: Runner = DEFAULT_RUNNER,
+    executor: Executor,
+    prune: bool = True,
 ) -> str:
     """Dump the stage database and publish a manifest from the same snapshot."""
     admin_creds = require_admin_database_uri(ctx)
-    app_creds = _fetch_database_credentials(conn, ctx, runner=runner)
+    app_creds = _fetch_database_credentials(conn, ctx, executor=executor)
     _verify_application_database_identity(
-        conn, ctx, app_creds, admin_creds, runner=runner
+        conn, ctx, app_creds, admin_creds, executor=executor
     )
     host = admin_creds.host
     port = admin_creds.port
     user = admin_creds.user
     dbname = admin_creds.dbname
+    schema_sha = schema_fingerprint(conn, ctx, admin_creds, executor=executor)
     filename = f"{ctx.app_name}-{ctx.stage}-{time.strftime('%Y%m%d-%H%M%S')}.dump"
     validate_backup_filename(filename)
     script = f"""set -eu
@@ -398,8 +674,9 @@ test "$meta_tables" = "$toc_tables"
 printf '%s\n' "$meta_tables" | grep -Fx {shlex.quote(ctx.migration_table)} >/dev/null
 sha=$(sha256sum "$dtmp" | awk '{{print $1}}')
 bytes=$(wc -c < "$dtmp" | tr -d ' ')
-printf 'ESI-DB-BACKUP-MANIFEST\tv1\n' > "$mtmp"
+printf 'ESI-DB-BACKUP-MANIFEST\tv2\n' > "$mtmp"
 printf 'STAGE\t%s\n' {shlex.quote(ctx.stage)} >> "$mtmp"
+printf 'SCHEMA\t%s\n' {shlex.quote(schema_sha)} >> "$mtmp"
 psql_q -c "SELECT 'TARGET' || chr(9) || pc.system_identifier::text || chr(9) || d.oid::text || chr(9) || current_database() || chr(9) || current_schema() || chr(9) || coalesce(inet_server_addr()::text, '') || chr(9) || coalesce(inet_server_port()::text, '') FROM pg_control_system() pc, pg_database d WHERE d.datname = current_database()" >> "$mtmp"
 printf 'ARCHIVE\t%s\t%s\t%s\n' "$sha" "$bytes" {shlex.quote(filename)} >> "$mtmp"
 cat "$meta_out" >> "$mtmp"
@@ -414,28 +691,31 @@ trap - EXIT
 """
     prelude = (
         f"set -e\nwork=$(cd {path_expr(ctx.workpath)} && pwd -P)\n"
-        f"backup_dir={shlex.quote(ctx.backups_dir_name)}\n"
-        'mkdir -p "$work/$backup_dir"\n'
+        f"backup_dir={_backup_dir_expr(ctx)}\n"
+        'mkdir -p "$backup_dir"\n'
     )
     pgpassword = shlex.quote(f"PGPASSWORD={admin_creds.password}")
     docker = (
         f"docker run --rm --network {ctx.network}"
         f" --name {ctx.container_name('backup')}"
-        f' -v "$work/$backup_dir:/backups"'
+        f' -v "$backup_dir:/backups"'
         f" -e {pgpassword}"
         f" {shlex.quote(ctx.pg_image)} sh -c {shlex.quote(script)}"
     )
-    runner.remote_output(conn, prelude + docker, timeout=1800.0)
-    runner.remote_output(conn, backup_prune_cmd(ctx), timeout=60.0)
+    executor.remote_output(conn, prelude + docker, timeout=1800.0)
+    if schema_fingerprint(conn, ctx, admin_creds, executor=executor) != schema_sha:
+        raise RuntimeError("schema changed during PostgreSQL backup")
+    if prune:
+        executor.remote_output(conn, backup_prune_cmd(ctx), timeout=60.0)
     return filename
 
 
 def load_remote_backup(
-    conn: SshConnection,
-    ctx: PostgresContext,
+    conn: SshSession,
+    ctx: PostgresConfig,
     filename: str,
     *,
-    runner: Runner = DEFAULT_RUNNER,
+    executor: Executor,
 ) -> tuple[
     BackupManifest, str, str, set[str], set[tuple[str, str, str]], set[tuple[str, str]]
 ]:
@@ -445,9 +725,11 @@ def load_remote_backup(
             f"backup filename does not belong to stage {ctx.stage}: {filename!r}"
         )
     prelude = work_prelude(ctx.workpath)
-    dump_rel = shlex.quote(f"{ctx.backups_dir_name}/{filename}")
-    manifest_rel = shlex.quote(f"{ctx.backups_dir_name}/{filename}.manifest")
-    manifest_text = runner.remote_output(
+    backup_root = _backup_dir_expr(ctx)
+    dump_rel = f'"$backup_dir"/{shlex.quote(filename)}'
+    manifest_rel = f'"$backup_dir"/{shlex.quote(filename + ".manifest")}'
+    prelude = prelude + f"backup_dir={backup_root}\n"
+    manifest_text = executor.remote_output(
         conn,
         f'{prelude}test -f {dump_rel} || {{ echo "backup dump missing" >&2; exit 1; }}'
         f'\ntest ! -L {dump_rel} || {{ echo "backup dump is symlink" >&2; exit 1; }}'
@@ -463,7 +745,7 @@ def load_remote_backup(
         raise RuntimeError(
             f"backup manifest stage {manifest.stage!r} does not match {ctx.stage!r}"
         )
-    hash_out = runner.remote_output(
+    hash_out = executor.remote_output(
         conn,
         f"{prelude}sha256sum {dump_rel} | awk '{{print $1}}' && wc -c < {dump_rel} | tr -d ' '",
         timeout=60.0,
@@ -479,12 +761,11 @@ def load_remote_backup(
         raise RuntimeError("backup archive size is invalid") from error
     if remote_bytes != manifest.archive_bytes:
         raise RuntimeError("backup archive size does not match manifest")
-    toc_text = runner.remote_output(
+    toc_text = executor.remote_output(
         conn,
-        f"{prelude}backup_dir={shlex.quote(ctx.backups_dir_name)}\n"
-        f"docker run --rm --network {ctx.network}"
+        f"{prelude}docker run --rm --network {ctx.network}"
         f" --name {ctx.container_name('backup-toc')}"
-        f' -v "$work/$backup_dir:/backups:ro"'
+        ' -v "$backup_dir:/backups:ro"'
         f" {shlex.quote(ctx.pg_image)} pg_restore --list {shlex.quote('/backups/' + filename)}",
         timeout=120.0,
     )
@@ -511,50 +792,59 @@ def parse_toc(
         if len(tokens) < 6 or not tokens[0].endswith(";"):
             continue
         kind = tokens[3]
-        if kind == "TABLE":
-            if tokens[4] == "DATA":
-                if len(tokens) < 7:
-                    continue
-                schema, name = tokens[5], tokens[6]
-            else:
-                schema, name = tokens[4], tokens[5]
-            schemas.add(schema)
-            tables.add(name)
-        elif kind in ("SEQUENCE", "VIEW", "FOREIGN"):
-            match kind:
-                case "FOREIGN":
-                    if tokens[4] != "TABLE" or len(tokens) < 7:
+        match kind:
+            case "TABLE":
+                if tokens[4] == "DATA":
+                    if len(tokens) < 7:
                         continue
                     schema, name = tokens[5], tokens[6]
-                    object_kind = "foreign"
-                case "SEQUENCE":
-                    if tokens[4] in ("SET", "OWNED"):
+                else:
+                    schema, name = tokens[4], tokens[5]
+                schemas.add(schema)
+                tables.add(name)
+            case "SEQUENCE" | "VIEW" | "FOREIGN":
+                match kind:
+                    case "FOREIGN":
+                        if tokens[4] != "TABLE" or len(tokens) < 7:
+                            continue
+                        schema, name = tokens[5], tokens[6]
+                        object_kind = "foreign"
+                    case "SEQUENCE":
+                        if tokens[4] in ("SET", "OWNED"):
+                            continue
+                        schema, name = tokens[4], tokens[5]
+                        object_kind = "sequence"
+                    case _:
+                        schema, name = tokens[4], tokens[5]
+                        object_kind = "view"
+                schemas.add(schema)
+                objects.add((object_kind, schema, name))
+            case "MATERIALIZED" if tokens[4] == "VIEW":
+                if tokens[5] == "DATA":
+                    if len(tokens) < 9:
                         continue
-                    schema, name = tokens[4], tokens[5]
-                    object_kind = "sequence"
-                case _:
-                    schema, name = tokens[4], tokens[5]
-                    object_kind = "view"
-            schemas.add(schema)
-            objects.add((object_kind, schema, name))
-        elif kind == "MATERIALIZED" and len(tokens) >= 7 and tokens[4] == "VIEW":
-            schemas.add(tokens[5])
-            objects.add(("matview", tokens[5], tokens[6]))
-        elif kind == "FUNCTION" and len(tokens) >= 6:
-            schemas.add(tokens[4])
-            functions.add((tokens[4], tokens[5].split("(", 1)[0]))
+                    schema, name = tokens[6], tokens[7]
+                else:
+                    if len(tokens) < 8:
+                        continue
+                    schema, name = tokens[5], tokens[6]
+                schemas.add(schema)
+                objects.add(("matview", schema, name))
+            case "FUNCTION" if len(tokens) >= 6:
+                schemas.add(tokens[4])
+                functions.add((tokens[4], tokens[5].split("(", 1)[0]))
     return tables, schemas, objects, functions
 
 
 def _query_scalar(
-    conn: SshConnection,
-    ctx: PostgresContext,
+    conn: SshSession,
+    ctx: PostgresConfig,
     creds: DatabaseCredentials,
     sql: str,
     *,
-    runner: Runner = DEFAULT_RUNNER,
+    executor: Executor,
 ) -> str:
-    output = runner.remote_output(
+    output = executor.remote_output(
         conn, psql_query_command(ctx, creds, sql), timeout=60.0
     ).strip()
     lines = [line for line in output.splitlines() if line.strip()]
@@ -564,11 +854,11 @@ def _query_scalar(
 
 
 def _fetch_database_metadata(
-    conn: SshConnection,
-    ctx: PostgresContext,
+    conn: SshSession,
+    ctx: PostgresConfig,
     creds: DatabaseCredentials,
     *,
-    runner: Runner = DEFAULT_RUNNER,
+    executor: Executor,
 ) -> tuple[dict[str, int], tuple[tuple[str, str], ...]]:
     sql = (
         "SELECT 'MIGRATION' || chr(9) || app || chr(9) || name "
@@ -579,7 +869,7 @@ def _fetch_database_metadata(
         "'SELECT count(*) AS c FROM %I.%I', schemaname, tablename), false, true, '')))[1]::text::bigint "
         "FROM pg_tables WHERE schemaname = current_schema()"
     )
-    output = runner.remote_output(
+    output = executor.remote_output(
         conn,
         psql_query_command(ctx, creds, sql),
         timeout=120.0,
@@ -598,58 +888,34 @@ def _fetch_database_metadata(
     return tables, tuple(migrations)
 
 
-def _fetch_live_objects(
-    conn: SshConnection,
-    ctx: PostgresContext,
-    creds: DatabaseCredentials,
-    *,
-    runner: Runner = DEFAULT_RUNNER,
-) -> tuple[set[tuple[str, str, str]], set[tuple[str, str]]]:
-    sql = (
-        "SELECT CASE c.relkind WHEN 'S' THEN 'sequence' WHEN 'v' THEN 'view' "
-        "WHEN 'm' THEN 'matview' WHEN 'f' THEN 'foreign' END || chr(9) || n.nspname || chr(9) || c.relname "
-        "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
-        "WHERE n.nspname = current_schema() AND c.relkind IN ('S','v','m','f') "
-        "UNION ALL "
-        "SELECT 'function' || chr(9) || n.nspname || chr(9) || p.proname "
-        "FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
-        "LEFT JOIN pg_depend dep ON dep.objid = p.oid AND dep.classid = 'pg_proc'::regclass AND dep.deptype = 'e' "
-        "WHERE n.nspname = current_schema() AND dep.objid IS NULL"
-    )
-    output = runner.remote_output(
-        conn, psql_query_command(ctx, creds, sql), timeout=60.0
-    )
-    objects: set[tuple[str, str, str]] = set()
-    functions: set[tuple[str, str]] = set()
-    for line in output.splitlines():
-        parts = line.split("\t")
-        if len(parts) != 3:
-            continue
-        if parts[0] == "function":
-            functions.add((parts[1], parts[2]))
-        else:
-            objects.add((parts[0], parts[1], parts[2]))
-    return objects, functions
-
-
 def _ensure_containers_stopped(
-    conn: SshConnection,
-    ctx: PostgresContext,
+    conn: SshSession,
+    ctx: PostgresConfig,
     *,
-    runner: Runner = DEFAULT_RUNNER,
+    executor: Executor,
 ) -> None:
     names = list(ctx.application_containers)
     loop = (
-        "for name in "
-        + shlex.join(names)
-        + "; do state=$(docker inspect -f '{{.State.Running}}' \"$name\" 2>/dev/null || true); "
-        'if [ "$state" = "true" ]; then echo "$name"; fi; done'
+        "for name in " + shlex.join(names) + "; do err=$(mktemp); "
+        'state=$(docker inspect -f \'{{.State.Running}}\' "$name" 2>"$err"); rc=$?; '
+        'if [ "$rc" -eq 0 ]; then printf "STATE\t%s\t%s\n" "$name" "$state"; '
+        'elif grep -qi "no such" "$err"; then printf "MISSING\t%s\n" "$name"; '
+        'else printf "ERROR\t%s\t%s\n" "$name" "$rc"; fi; rm -f "$err"; done'
     )
-    running = [
-        line.strip()
-        for line in runner.remote_output(conn, loop, timeout=60.0).splitlines()
-        if line.strip()
-    ]
+    output = executor.remote_output(conn, loop, timeout=60.0)
+    running: list[str] = []
+    unknown: list[str] = []
+    for line in output.splitlines():
+        parts = line.split("\t")
+        if parts[0] == "STATE" and len(parts) == 3 and parts[2] == "true":
+            running.append(parts[1])
+        elif parts[0] == "ERROR" or (parts[0] == "STATE" and len(parts) != 3):
+            unknown.append(parts[1] if len(parts) > 1 else "unknown")
+    if unknown:
+        raise RuntimeError(
+            "could not determine application container state; refusing restore: "
+            + ", ".join(unknown)
+        )
     if running:
         raise RuntimeError(
             "application containers still running; stop them before restore: "
@@ -658,20 +924,25 @@ def _ensure_containers_stopped(
 
 
 def preflight_restore(
-    conn: SshConnection,
-    ctx: PostgresContext,
+    conn: SshSession,
+    ctx: PostgresConfig,
     filename: str,
     *,
     in_place: bool,
-    runner: Runner = DEFAULT_RUNNER,
+    executor: Executor,
 ) -> RestorePreflight:
-    manifest, manifest_sha, _manifest_text, _toc_tables, toc_objects, toc_functions = (
-        load_remote_backup(conn, ctx, filename, runner=runner)
-    )
+    (
+        manifest,
+        manifest_sha,
+        _manifest_text,
+        _toc_tables,
+        _toc_objects,
+        _toc_functions,
+    ) = load_remote_backup(conn, ctx, filename, executor=executor)
     admin_creds = require_admin_database_uri(ctx)
-    app_creds = _fetch_database_credentials(conn, ctx, runner=runner)
+    app_creds = _fetch_database_credentials(conn, ctx, executor=executor)
     admin_identity = _verify_application_database_identity(
-        conn, ctx, app_creds, admin_creds, runner=runner
+        conn, ctx, app_creds, admin_creds, executor=executor
     )
     manifest_target = DatabaseIdentity(
         cluster_id=manifest.cluster_id,
@@ -687,31 +958,33 @@ def preflight_restore(
         )
     if manifest.stage != ctx.stage:
         raise RuntimeError("backup manifest stage does not match current stage")
-    _ensure_containers_stopped(conn, ctx, runner=runner)
-
+    _ensure_containers_stopped(conn, ctx, executor=executor)
+    live_schema_state: str | None = None
     if in_place:
+        if manifest.schema_sha256 is None:
+            raise RuntimeError(
+                "in-place restore refused: v1 backup has no schema fingerprint; restore to a new database"
+            )
+        live_schema_state = schema_fingerprint(
+            conn, ctx, admin_creds, executor=executor
+        )
+        if live_schema_state != manifest.schema_sha256:
+            raise RuntimeError(
+                "in-place restore refused: live database schema differs from backup"
+            )
         target_creds = admin_creds
         target_identity = admin_identity
         target_dbname = manifest.database
         live_tables, live_migrations = _fetch_database_metadata(
-            conn, ctx, target_creds, runner=runner
+            conn, ctx, target_creds, executor=executor
         )
-        if set(live_tables) != set(manifest.tables):
+        if live_tables != manifest.tables:
             raise RuntimeError(
-                "in-place restore refused: live table set differs from backup archive"
+                "in-place restore refused: live table row counts differ from backup archive"
             )
         if tuple(sorted(live_migrations)) != tuple(sorted(manifest.migrations)):
             raise RuntimeError(
                 f"in-place restore refused: live {ctx.migration_table} ledger differs from backup"
-            )
-        live_objects, live_functions = _fetch_live_objects(
-            conn, ctx, target_creds, runner=runner
-        )
-        extra_objects = live_objects - toc_objects
-        extra_functions = live_functions - toc_functions
-        if extra_objects or extra_functions:
-            raise RuntimeError(
-                "in-place restore refused: archive-external objects exist in target schema"
             )
         live_tables_state = live_tables
         live_migrations_state = tuple(sorted(live_migrations))
@@ -722,7 +995,7 @@ def preflight_restore(
             )
         target_dbname = ctx.restore_target_db
         target_creds = replace(admin_creds, dbname=target_dbname)
-        target_identity = _query_identity(conn, ctx, target_creds, runner=runner)
+        target_identity = _query_identity(conn, ctx, target_creds, executor=executor)
         if (
             target_identity.cluster_id != manifest.cluster_id
             or target_identity.schema != manifest.schema
@@ -747,7 +1020,7 @@ def preflight_restore(
                 target_creds,
                 "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
                 "WHERE n.nspname = current_schema() AND c.relkind IN ('r','p','v','m','S','f')",
-                runner=runner,
+                executor=executor,
             )
         )
         if object_count != 0:
@@ -759,7 +1032,7 @@ def preflight_restore(
         ctx,
         target_creds,
         "SELECT has_schema_privilege(current_user, current_schema(), 'CREATE')",
-        runner=runner,
+        executor=executor,
     )
     if schema_ok not in ("t", "true", "1"):
         raise RuntimeError("restore connection lacks CREATE privilege on target schema")
@@ -770,7 +1043,7 @@ def preflight_restore(
             target_creds,
             "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
             "AND pid <> pg_backend_pid() AND backend_type = 'client backend'",
-            runner=runner,
+            executor=executor,
         )
     )
     if session_count > 0:
@@ -785,6 +1058,8 @@ def preflight_restore(
         "archive_sha256": manifest.archive_sha256,
         "archive_bytes": manifest.archive_bytes,
         "manifest_sha256": manifest_sha,
+        "backup_schema_sha256": manifest.schema_sha256,
+        "live_schema_sha256": live_schema_state,
         "source_target": {
             "cluster_id": manifest.cluster_id,
             "database_oid": manifest.database_oid,
@@ -814,6 +1089,7 @@ def preflight_restore(
         live_tables=live_tables_state,
         live_migrations=live_migrations_state,
         fingerprint=fingerprint,
+        live_schema_sha256=live_schema_state,
     )
 
 
@@ -836,58 +1112,108 @@ def print_restore_preflight(preflight: RestorePreflight) -> None:
     print(f"confirm_fingerprint: {preflight.fingerprint}")
 
 
-def perform_restore(
-    conn: SshConnection,
-    ctx: PostgresContext,
+def _verify_restored_database(
+    conn: SshSession,
+    ctx: PostgresConfig,
     preflight: RestorePreflight,
     *,
-    runner: Runner = DEFAULT_RUNNER,
+    executor: Executor,
 ) -> None:
+    restored_identity = _query_identity(
+        conn, ctx, preflight.target_creds, executor=executor
+    )
+    if restored_identity != preflight.target_identity:
+        raise RuntimeError("restored database identity differs from preflight")
+    _ensure_containers_stopped(conn, ctx, executor=executor)
+    if preflight.manifest.schema_sha256 is not None:
+        restored_schema = schema_fingerprint(
+            conn, ctx, preflight.target_creds, executor=executor
+        )
+        if restored_schema != preflight.manifest.schema_sha256:
+            raise RuntimeError("restored schema differs from backup")
+    restored_tables, restored_migrations = _fetch_database_metadata(
+        conn, ctx, preflight.target_creds, executor=executor
+    )
+    if restored_tables != preflight.manifest.tables:
+        raise RuntimeError("restored table row counts differ from backup")
+    if tuple(sorted(restored_migrations)) != tuple(
+        sorted(preflight.manifest.migrations)
+    ):
+        raise RuntimeError(f"restored {ctx.migration_table} differs from backup")
+
+
+def perform_restore(
+    conn: SshSession,
+    ctx: PostgresConfig,
+    preflight: RestorePreflight,
+    *,
+    executor: Executor,
+) -> None:
+    current = preflight_restore(
+        conn,
+        ctx,
+        preflight.filename,
+        in_place=preflight.mode == "in-place",
+        executor=executor,
+    )
+    if current.fingerprint != preflight.fingerprint:
+        raise RuntimeError("restore target state changed before write; rerun preflight")
     creds = preflight.target_creds
     clean_option = "--clean --if-exists " if preflight.mode == "in-place" else ""
     pgpassword = shlex.quote(f"PGPASSWORD={creds.password}")
     script = f"""set -eu
 umask 077
-work=$(cd {path_expr(ctx.workpath)} && pwd -P)
-backup_dir={shlex.quote(ctx.backups_dir_name)}
-src="$work/$backup_dir"/{shlex.quote(preflight.filename)}
-test -f "$src"
-test ! -L "$src"
-tmpdir=$(mktemp -d /tmp/esi-restore.XXXXXX)
+if ! work=$(cd {path_expr(ctx.workpath)} && pwd -P); then exit 21; fi
+backup_dir={_backup_dir_expr(ctx)}
+src="$backup_dir"/{shlex.quote(preflight.filename)}
+if ! test -f "$src" || test -L "$src"; then echo "restore archive is missing or invalid" >&2; exit 21; fi
+if ! tmpdir=$(mktemp -d /tmp/esi-restore.XXXXXX); then exit 21; fi
 trap 'rm -rf -- "$tmpdir"' EXIT
-cp -- "$src" "$tmpdir/archive.dump"
-chmod 400 "$tmpdir/archive.dump"
-actual=$(sha256sum "$tmpdir/archive.dump" | awk '{{print $1}}')
-test "$actual" = {shlex.quote(preflight.manifest.archive_sha256)}
-docker run --rm --network {ctx.network} --name {ctx.container_name('restore')} -v "$tmpdir:/restore:ro" -e {pgpassword} {shlex.quote(ctx.pg_image)} pg_restore {clean_option}--single-transaction --exit-on-error -w -h {shlex.quote(creds.host)} -p {creds.port} -U {shlex.quote(creds.user)} -d {shlex.quote(preflight.target_dbname)} /restore/archive.dump
+if ! cp -- "$src" "$tmpdir/archive.dump"; then exit 21; fi
+if ! chmod 400 "$tmpdir/archive.dump"; then exit 21; fi
+if ! actual=$(sha256sum "$tmpdir/archive.dump" | awk '{{print $1}}'); then exit 21; fi
+if test "$actual" != {shlex.quote(preflight.manifest.archive_sha256)}; then echo "restore archive checksum mismatch" >&2; exit 21; fi
+docker_rc=0
+docker run --rm --network {ctx.network} --name {ctx.container_name('restore')} -v "$tmpdir:/restore:ro" -e {pgpassword} {shlex.quote(ctx.pg_image)} pg_restore {clean_option}--single-transaction --exit-on-error -w -d {shlex.quote(_connection_info(creds))} /restore/archive.dump || docker_rc=$?
+if test "$docker_rc" -ne 0; then exit 20; fi
 """
-    runner.remote_output(conn, script, timeout=1800.0)
     try:
-        restored_tables, restored_migrations = _fetch_database_metadata(
-            conn, ctx, preflight.target_creds, runner=runner
-        )
-    except RuntimeError as error:
-        raise RuntimeError(
-            "restore post-verification failed: could not read restored database metadata; "
-            "database state is unknown, manual intervention required"
-        ) from error
-    if restored_tables != preflight.manifest.tables:
-        raise RuntimeError(
-            "restore post-verification failed: restored table row counts differ from backup; "
-            "database state is unknown, manual intervention required"
-        )
-    if tuple(sorted(restored_migrations)) != tuple(
-        sorted(preflight.manifest.migrations)
-    ):
-        raise RuntimeError(
-            f"restore post-verification failed: restored {ctx.migration_table} differs from backup; "
-            "database state is unknown, manual intervention required"
-        )
+        executor.remote_output(conn, script, timeout=1800.0)
+    except CommandError as exc:
+        if exc.return_code == 21:
+            raise RuntimeError(
+                "restore preparation failed before database write; nothing was applied"
+            ) from None
+        raise RestoreOutcomeUnknownError(
+            "restore",
+            preflight.filename,
+            CommandError,
+            preflight.filename,
+            detail="restore command did not return a trustworthy success status",
+        ) from None
+    except SshError as exc:
+        raise RestoreOutcomeUnknownError(
+            "restore",
+            preflight.filename,
+            type(exc),
+            preflight.filename,
+            detail="SSH connection was interrupted after the restore command was issued",
+        ) from None
+    try:
+        _verify_restored_database(conn, ctx, preflight, executor=executor)
+    except Exception as exc:
+        raise RestoreOutcomeUnknownError(
+            "restore",
+            preflight.filename,
+            type(exc),
+            preflight.filename,
+            detail="restore post-verification failed",
+        ) from None
 
 
 def run_restore_container(
-    conn: SshConnection,
-    ctx: PostgresContext,
+    conn: SshSession,
+    ctx: PostgresConfig,
     filename: str,
     *,
     apply: bool = False,
@@ -895,13 +1221,15 @@ def run_restore_container(
     in_place: bool = False,
     on_backup: Callable[[], None] | None = None,
     on_applied: Callable[[], None] | None = None,
-    runner: Runner = DEFAULT_RUNNER,
+    executor: Executor,
 ) -> bool:
     """Preflight (default) or apply a verified whole-database restore.
 
     Returns True when restore was applied, False for a preflight-only run.
     """
-    preflight = preflight_restore(conn, ctx, filename, in_place=in_place, runner=runner)
+    preflight = preflight_restore(
+        conn, ctx, filename, in_place=in_place, executor=executor
+    )
     print_restore_preflight(preflight)
     if not apply:
         return False
@@ -909,16 +1237,18 @@ def run_restore_container(
         raise RuntimeError("restore --apply requires --confirm <fingerprint>")
     if confirm != preflight.fingerprint:
         raise RuntimeError("restore confirmation fingerprint mismatch; rerun preflight")
-    rechecked = preflight_restore(conn, ctx, filename, in_place=in_place, runner=runner)
+    rechecked = preflight_restore(
+        conn, ctx, filename, in_place=in_place, executor=executor
+    )
     if rechecked.fingerprint != confirm:
         raise RuntimeError(
             "restore target state changed after confirmation; rerun preflight"
         )
     if in_place:
-        run_backup_container(conn, ctx, runner=runner)
+        run_backup_container(conn, ctx, executor=executor, prune=False)
         if on_backup is not None:
             on_backup()
-    perform_restore(conn, ctx, rechecked, runner=runner)
+    perform_restore(conn, ctx, rechecked, executor=executor)
     if on_applied is not None:
         on_applied()
     if in_place:

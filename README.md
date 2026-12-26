@@ -1,16 +1,10 @@
 # deploy-kit
 
-跨项目复用的部署基础能力，Python 3.15+，包名 `deploy-kit`，导入名 `deploy_kit`。
+Python 3.11+ 的跨项目部署原语，发布包名 `deploy-kit`，导入名 `deploy_kit`。
 
 ## 安装
 
-从本地仓库：
-
-```shell
-pip install -e /path/to/deploy-kit
-```
-
-从 Git 仓库：
+从 Git 仓库固定提交安装：
 
 ```text
 deploy-kit @ git+https://git.example/org/deploy-kit.git@<commit-sha>
@@ -18,17 +12,26 @@ deploy-kit @ git+https://git.example/org/deploy-kit.git@<commit-sha>
 
 ## 模块
 
-- `deploy_kit.ssh`：SSH 阻塞门面、jump 解析、异步 SSH 连接复用
-- `deploy_kit.runner`：凭证脱敏、本地与远端命令执行助手
-- `deploy_kit.paths`：远端路径表达式与目录校验
-- `deploy_kit.envfile`：远端 `.env` 读写与值校验
-- `deploy_kit.docker`：Docker 容器运行参数、状态与资源解析
-- `deploy_kit.postgres`：PostgreSQL 整库备份、manifest、恢复 preflight/apply
+- `errors`：公共异常层级与兼容别名
+- `ssh`：同步 SSH/SFTP 门面、并发命令与流式传输
+- `execution`：脱敏执行器与原始结果边界
+- `config`：`deploy.toml` 规范化配置与命令模板
+- `registry`：镜像引用、Registry v2 读写与安全清理 tag
+- `docker`：容器规格、镜像构建/交付与状态观测
+- `wheel`：wheel 构建、上传、安装与版本校验；上传超时由 `WheelConfig.upload_timeout` 配置
+- `systemd`：单元安装、重载与服务动作
+- `pipeline`：可组合的构建/交付/部署阶段
+- `paths`、`envfile`、`postgres`：远端路径、环境文件与 PostgreSQL 整库备份恢复
 
 ## 验证
 
+在仓库内创建非可编辑安装的虚拟环境（导入边界测试要求已安装包不在源码树中）：
+
 ```shell
-python -m pytest -q
-mypy --no-incremental
+python -m venv .venv
+.venv/bin/python -m pip install -r requirements.d/mypy.txt
+.venv/bin/python -m pip install .
+.venv/bin/python -m pytest -q
+.venv/bin/python -m mypy
 pre-commit run --all-files
 ```

@@ -1,11 +1,17 @@
 """Tests for the SSH facade and jump parsing."""
 
+import asyncio
+from collections.abc import Awaitable, Callable
+from io import BytesIO
+from types import SimpleNamespace
+
 import pytest
 
 from deploy_kit.ssh import (
     SshConnection,
     SshError,
     SshTarget,
+    SshTimeoutError,
     parse_ssh_jump,
 )
 
@@ -85,12 +91,26 @@ def test_ssh_connection_uses_jump_tunnel(monkeypatch: pytest.MonkeyPatch) -> Non
     connection = SshConnection(target)
     try:
         assert calls == [
-            (JUMP_HOST, JUMP_PORT, JUMP_USER, {"known_hosts": None}),
+            (
+                JUMP_HOST,
+                JUMP_PORT,
+                JUMP_USER,
+                {
+                    "known_hosts": None,
+                    "connect_timeout": 10.0,
+                    "agent_forwarding": False,
+                },
+            ),
             (
                 APP_HOST,
                 APP_PORT,
                 APP_USER,
-                {"known_hosts": None, "tunnel": jump_conn},
+                {
+                    "known_hosts": None,
+                    "connect_timeout": 10.0,
+                    "agent_forwarding": False,
+                    "tunnel": jump_conn,
+                },
             ),
         ]
     finally:
@@ -133,3 +153,126 @@ def test_ssh_connection_closes_jump_when_target_fails(
     with pytest.raises(SshError, match=APP_HOST):
         SshConnection(target)
     assert jump_conn.closed
+
+
+class FakeChannelConnection:
+    def __init__(
+        self,
+        handler: Callable[[str, dict[str, object]], Awaitable[object]],
+    ) -> None:
+        self.handler = handler
+        self.closed = False
+        self.closed_calls = 0
+        self.calls: list[str] = []
+
+    async def run(self, command: str, **kwargs: object) -> object:
+        self.calls.append(command)
+        return await self.handler(command, kwargs)
+
+    def close(self) -> None:
+        self.closed = True
+        self.closed_calls += 1
+
+    async def wait_closed(self) -> None:
+        return None
+
+
+def _open_fake_connection(
+    monkeypatch: pytest.MonkeyPatch, fake: FakeChannelConnection
+) -> SshConnection:
+    import asyncssh
+
+    async def fake_connect(*args: object, **kwargs: object) -> FakeChannelConnection:
+        del args, kwargs
+        return fake
+
+    monkeypatch.setattr(asyncssh, "connect", fake_connect)
+    return SshConnection(
+        SshTarget(
+            host=APP_HOST,
+            port=APP_PORT,
+            user=APP_USER,
+            known_hosts=KNOWN_HOSTS_IGNORE,
+        )
+    )
+
+
+def _exit_result(exit_status: int | None, stdout: str = "", stderr: str = "") -> object:
+    return SimpleNamespace(exit_status=exit_status, stdout=stdout, stderr=stderr)
+
+
+def test_ssh_command_timeout_and_close_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def handler(command: str, kwargs: dict[str, object]) -> object:
+        del command, kwargs
+        await asyncio.sleep(1.0)
+        return _exit_result(0)
+
+    fake = FakeChannelConnection(handler)
+    connection = _open_fake_connection(monkeypatch, fake)
+    try:
+        with pytest.raises(SshTimeoutError) as caught:
+            connection.run("slow", timeout=0.01)
+        assert caught.value.timeout == 0.01
+    finally:
+        connection.close()
+        connection.close()
+    assert fake.closed
+    assert fake.closed_calls == 1
+    assert not connection._thread.is_alive()
+
+
+def test_ssh_timeout_none_and_missing_exit_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def handler(command: str, kwargs: dict[str, object]) -> object:
+        del kwargs
+        await asyncio.sleep(0.01)
+        if command == "missing":
+            return _exit_result(None, "out", "err")
+        return _exit_result(0, "ok", "")
+
+    fake = FakeChannelConnection(handler)
+    connection = _open_fake_connection(monkeypatch, fake)
+    try:
+        result = connection.run("ok", timeout=None)
+        assert result.return_code == 0
+        assert result.stdout == "ok"
+        with pytest.raises(SshError):
+            connection.run("missing", timeout=None)
+        with pytest.raises(SshError):
+            connection.stream_to("missing", BytesIO(b"data"), timeout=None)
+    finally:
+        connection.close()
+
+
+class BatchConnection(FakeChannelConnection):
+    def __init__(self) -> None:
+        super().__init__(self._handle)
+        self.cancelled: list[str] = []
+
+    async def _handle(self, command: str, kwargs: dict[str, object]) -> object:
+        del kwargs
+        if command == "fail":
+            await asyncio.sleep(0.01)
+            raise OSError("transport lost")
+        if command == "slow":
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                self.cancelled.append(command)
+                raise
+            return _exit_result(0, "slow", "")
+        return _exit_result(0, command, "")
+
+
+def test_ssh_run_batch_failure_cancels_remaining_tasks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = BatchConnection()
+    connection = _open_fake_connection(monkeypatch, fake)
+    try:
+        with pytest.raises(SshError):
+            connection.run_batch(["slow", "fail", "ok"], timeout=None)
+        assert fake.cancelled == ["slow"]
+    finally:
+        connection.close()

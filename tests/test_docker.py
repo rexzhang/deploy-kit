@@ -1,25 +1,48 @@
-"""Tests for Docker command rendering and observability parsing."""
+"""Tests for Docker command rendering, observability and image helpers."""
 
+from __future__ import annotations
+
+import io
 import json
+import subprocess
+from collections.abc import Sequence
+from pathlib import Path
 
 import pytest
 
+from deploy_kit.config import (
+    DEFAULT_HEALTHCHECK_OPTIONS as CONFIG_DEFAULT_HEALTHCHECK_OPTIONS,
+)
+from deploy_kit.config import BuildConfig, ContainerConfig, RegistryConfig
 from deploy_kit.docker import (
-    ContainerRunSpec,
-    container_run_command,
+    DEFAULT_HEALTHCHECK_OPTIONS,
+    ContainerSpec,
+    ImageRef,
+    build_image,
     format_container_stats,
     format_container_statuses,
+    one_shot_command,
     parse_container_stats,
     parse_container_statuses,
     recreate_container,
+    render_run_command,
+    stream_image,
 )
-from deploy_kit.runner import Runner
+from deploy_kit.errors import CommandError, SshTimeoutError
+from deploy_kit.execution import CommandExecutor
 from deploy_kit.ssh import RunResult
 
 CONTAINER_NAME = "demo-dev-web"
 TASKS_NAME = "demo-dev-tasks"
-DB_CONTAINER_NAME = "demo-dev-db"
-IMAGE = "registry.example.com/example/demo:dev"
+REGISTRY_HOST = "registry.example.com"
+REGISTRY_NAMESPACE = "example"
+IMAGE_NAME = "demo"
+STAGE = "dev"
+UNTAGGED_STAGE = "prd"
+BUILD_IMAGE_NAME = "img"
+VERSION_TAG = "v1"
+IMAGE = f"{REGISTRY_HOST}/{REGISTRY_NAMESPACE}/{IMAGE_NAME}:{STAGE}"
+IMAGE_REF = ImageRef(REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME, STAGE)
 NETWORK = "server"
 WATCHTOWER_LABEL = "com.centurylinklabs.watchtower.enable=false"
 WORKDIR = "/srv/app"
@@ -30,29 +53,105 @@ INVALID_OUTPUT = "not-json\n"
 REQUIRED_ENV = (("A", "1"), ("B", "two"))
 
 
-def test_container_run_command_renders_spec() -> None:
-    spec = ContainerRunSpec(
-        name=CONTAINER_NAME,
+class RecordingExecutor:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, object, bool, bool]] = []
+        self.cwd = Path(".")
+
+    def local(
+        self,
+        command: str | Sequence[str],
+        *,
+        check: bool = True,
+        quiet: bool = False,
+        cwd: Path | None = None,
+    ) -> RunResult:
+        del cwd
+        self.calls.append(("local", command, check, quiet))
+        return RunResult(0, "", "")
+
+    def local_warn(
+        self,
+        command: str | Sequence[str],
+        *,
+        quiet: bool = False,
+        cwd: Path | None = None,
+    ) -> RunResult:
+        del cwd
+        self.calls.append(("local_warn", command, False, quiet))
+        return RunResult(0, "", "")
+
+    def remote(
+        self,
+        conn: object,
+        command: str,
+        *,
+        timeout: float | None = 30.0,
+        check: bool = True,
+        quiet: bool = False,
+        sudo: bool = False,
+    ) -> RunResult:
+        del conn, timeout, sudo
+        self.calls.append(("remote", command, check, quiet))
+        return RunResult(0, "", "")
+
+    def remote_output(
+        self,
+        conn: object,
+        command: str,
+        *,
+        timeout: float | None = 60.0,
+        sudo: bool = False,
+    ) -> str:
+        del conn, timeout, sudo
+        return ""
+
+
+def test_render_long_and_one_shot_commands() -> None:
+    spec = ContainerSpec(
         image=IMAGE,
+        name=CONTAINER_NAME,
+        command=("web", "instance"),
         network=NETWORK,
-        command="web",
+        platform="linux/amd64",
         publish=PUBLISH,
+        env_file=".env",
         env_vars=REQUIRED_ENV,
-        healthcheck_cmd=HEALTHCHECK_CMD,
         labels=(WATCHTOWER_LABEL,),
+        volumes=("/data:/data",),
+        healthcheck_cmd=HEALTHCHECK_CMD,
     )
-    command = container_run_command(spec)
-    assert command.startswith(
-        "docker run --platform=linux/amd64 -dit --restart unless-stopped --network server"
-    )
-    assert f"-p {PUBLISH}" in command
+    command = render_run_command(spec)
+    assert "--restart unless-stopped" in command
+    assert "--platform=linux/amd64" in command
+    assert "--network server" in command
+    assert "--publish" not in command and "-p 0.0.0.0:20101:8000" in command
     assert f"--health-cmd '{HEALTHCHECK_CMD}'" in command
+    assert "--health-interval 60s" in command
     assert "--env-file .env -e A=1 -e B=two" in command
     assert f"--name {CONTAINER_NAME} --label {WATCHTOWER_LABEL}" in command
-    assert command.endswith(f" {IMAGE} web")
+    assert "-v /data:/data" in command
+    assert command.endswith(f" {IMAGE} web instance")
+    one_shot = one_shot_command(
+        ContainerSpec(image=IMAGE, command=("manage.py", "migrate")), workdir=WORKDIR
+    )
+    assert one_shot.startswith(f"cd {WORKDIR} && docker run --rm")
+    assert "--restart" not in one_shot
 
 
-def test_parse_and_format_container_statuses() -> None:
+def test_image_ref_stage_tags() -> None:
+    registry = RegistryConfig(REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME)
+    assert ImageRef.for_stage(registry, UNTAGGED_STAGE).full_name() == (
+        "registry.example.com/example/demo"
+    )
+    assert ImageRef.for_stage(registry, STAGE).full_name() == (
+        "registry.example.com/example/demo:dev"
+    )
+    with pytest.raises(ValueError):
+        ImageRef("host", "ns", "img", "")
+
+
+def test_parse_and_format_observability() -> None:
     output = "\n".join(
         [
             json.dumps(
@@ -71,19 +170,14 @@ def test_parse_and_format_container_statuses() -> None:
         output, {"web": CONTAINER_NAME, "tasks": TASKS_NAME}
     )
     assert statuses[0].state == "running"
-    assert statuses[0].ports == "0.0.0.0:20101->8000/tcp"
     assert statuses[1].state == "missing"
-    rendered = format_container_statuses(statuses)
-    assert "ROLE" in rendered and TASKS_NAME in rendered
-
+    assert "ROLE" in format_container_statuses(statuses)
     with pytest.raises(RuntimeError, match="invalid docker ps output"):
         parse_container_statuses(INVALID_OUTPUT, {"web": CONTAINER_NAME})
 
-
-def test_parse_and_format_container_stats() -> None:
-    output = json.dumps(
+    stats_output = json.dumps(
         {
-            "Name": DB_CONTAINER_NAME,
+            "Name": "demo-dev-db",
             "CPUPerc": "45.00%",
             "MemUsage": "2GiB / 4GiB",
             "MemPerc": "50.00%",
@@ -92,67 +186,412 @@ def test_parse_and_format_container_stats() -> None:
             "PIDs": "12",
         }
     )
-    stats = parse_container_stats(output)
-    assert stats[0].name == DB_CONTAINER_NAME
+    stats = parse_container_stats(stats_output)
     assert "CPU %" in format_container_stats(stats)
-
     with pytest.raises(RuntimeError, match="invalid docker stats output"):
         parse_container_stats(INVALID_OUTPUT)
 
 
-def test_recreate_container_runs_stop_rm_run() -> None:
-    commands: list[str] = []
+def test_recreate_validates_name_before_stop() -> None:
+    executor = RecordingExecutor()
+    with pytest.raises(ValueError, match="name is required"):
+        recreate_container(
+            object(),  # type: ignore[arg-type]
+            ContainerSpec(image=IMAGE),
+            executor=executor,
+        )
+    assert executor.calls == []
 
-    class FakeSsh:
-        def run(self, command: str, timeout: float) -> RunResult:
-            commands.append(command)
-            return RunResult(0, "", "")
 
-    spec = ContainerRunSpec(
+def test_recreate_remote_and_local_sequences() -> None:
+    executor = RecordingExecutor()
+    spec = ContainerSpec(image=IMAGE, name=CONTAINER_NAME, command=("web",))
+    recreate_container(
+        object(),  # type: ignore[arg-type]
+        spec,
+        executor=executor,
+        workdir=WORKDIR,
+    )
+    assert [call[0] for call in executor.calls] == ["remote", "remote", "remote"]
+    assert executor.calls[0][1] == f"docker container stop {CONTAINER_NAME}"
+    assert str(executor.calls[2][1]).startswith(f"cd {WORKDIR} && docker run")
+
+    local = RecordingExecutor()
+    recreate_container(None, spec, executor=local)
+    assert [call[0] for call in local.calls] == ["local_warn", "local_warn", "local"]
+
+
+def _flatten(call: object) -> str:
+    if isinstance(call, (tuple, list)):
+        return " ".join(_flatten(item) for item in call)
+    return str(call)
+
+
+def test_build_image_keeps_quiet_and_check_independent() -> None:
+    executor = RecordingExecutor()
+    image = ImageRef(REGISTRY_HOST, REGISTRY_NAMESPACE, BUILD_IMAGE_NAME, STAGE)
+    build = BuildConfig(
+        base_image="python:3.15-alpine",
+        platform="linux/amd64",
+        build_args=(("BUILD_ENV", "rex"),),
+        pull_base="check",
+        pull_base_quiet=True,
+        prune="check",
+        prune_quiet=True,
+        pre_commands=("echo frontend",),
+    )
+    build_image(
+        build,
+        image,
+        executor=executor,
+        extra_build_args={"IMAGE_VERSION": "1.2"},
+        extra_tags=(
+            ImageRef(REGISTRY_HOST, REGISTRY_NAMESPACE, BUILD_IMAGE_NAME, VERSION_TAG),
+        ),
+    )
+    calls = executor.calls
+    assert calls[0][0] == "local" and calls[0][2] is True and calls[0][3] is True
+    assert str(calls[1][1]) == "echo frontend"
+    build_call = calls[2][1]
+    assert isinstance(build_call, list)
+    assert "--build-arg" in build_call and "IMAGE_VERSION=1.2" in build_call
+    assert "BUILD_ENV=rex" in build_call
+    assert (
+        "-t" in build_call
+        and f"{REGISTRY_HOST}/{REGISTRY_NAMESPACE}/{BUILD_IMAGE_NAME}:{VERSION_TAG}"
+        in build_call
+    )
+    assert calls[-1][0] == "local" and calls[-1][2] is True and calls[-1][3] is True
+    assert DEFAULT_HEALTHCHECK_OPTIONS in render_run_command(
+        ContainerSpec(image=IMAGE, healthcheck_cmd=HEALTHCHECK_CMD)
+    )
+
+
+def test_healthcheck_default_has_one_source() -> None:
+    assert DEFAULT_HEALTHCHECK_OPTIONS == CONFIG_DEFAULT_HEALTHCHECK_OPTIONS
+    assert ContainerConfig(name=CONTAINER_NAME).healthcheck_options == (
+        DEFAULT_HEALTHCHECK_OPTIONS
+    )
+    assert ContainerSpec(image=IMAGE).healthcheck_options == (
+        DEFAULT_HEALTHCHECK_OPTIONS
+    )
+
+
+def test_container_spec_from_config_maps_all_runtime_fields() -> None:
+    container = ContainerConfig(
         name=CONTAINER_NAME,
-        image=IMAGE,
+        command=("web", "instance"),
+        publish=PUBLISH,
+        env_file=".env.custom",
+        env_vars=REQUIRED_ENV,
+        labels=(WATCHTOWER_LABEL,),
+        volumes=("/data:/data",),
         network=NETWORK,
-        command="web",
+        platform="linux/amd64",
+        healthcheck_cmd=HEALTHCHECK_CMD,
+        healthcheck_options=" --health-interval 5s",
+        restart_policy="always",
     )
-    recreate_container(FakeSsh(), spec, workdir=WORKDIR)  # type: ignore[arg-type]
-    assert commands == [
-        f"docker container stop {CONTAINER_NAME}",
-        f"docker container rm {CONTAINER_NAME}",
-        f"cd {WORKDIR} && docker run --platform=linux/amd64 -dit --restart unless-stopped --network {NETWORK} --env-file .env --name {CONTAINER_NAME} {IMAGE} web",
-    ]
-
-
-def test_recreate_container_uses_injected_runner() -> None:
-    commands: list[str] = []
-
-    def fake_warn(conn: object, command: str, *, timeout: float = 30.0) -> RunResult:
-        del conn, timeout
-        commands.append(f"warn:{command}")
-        return RunResult(0, "", "")
-
-    def fake_checked(conn: object, command: str, *, timeout: float = 30.0) -> RunResult:
-        del conn, timeout
-        commands.append(f"checked:{command}")
-        return RunResult(0, "", "")
-
-    def fake_output(conn: object, command: str, *, timeout: float = 60.0) -> str:
-        del conn, command, timeout
-        return ""
-
-    runner = Runner(
-        run_warn=fake_warn,
-        run_checked=fake_checked,
-        remote_output=fake_output,
-    )
-    spec = ContainerRunSpec(
+    spec = ContainerSpec.from_config(container, image=IMAGE)
+    assert spec == ContainerSpec(
+        image=IMAGE,
         name=CONTAINER_NAME,
-        image=IMAGE,
+        command=("web", "instance"),
         network=NETWORK,
-        command="web",
+        platform="linux/amd64",
+        publish=PUBLISH,
+        env_file=".env.custom",
+        env_vars=REQUIRED_ENV,
+        labels=(WATCHTOWER_LABEL,),
+        volumes=("/data:/data",),
+        healthcheck_cmd=HEALTHCHECK_CMD,
+        healthcheck_options=" --health-interval 5s",
+        restart_policy="always",
     )
-    recreate_container(object(), spec, runner=runner)  # type: ignore[arg-type]
-    assert commands == [
-        f"warn:docker container stop {CONTAINER_NAME}",
-        f"warn:docker container rm {CONTAINER_NAME}",
-        f"checked:docker run --platform=linux/amd64 -dit --restart unless-stopped --network {NETWORK} --env-file .env --name {CONTAINER_NAME} {IMAGE} web",
+
+
+def test_render_command_golden_bytes() -> None:
+    spec = ContainerSpec(
+        image=IMAGE,
+        name=CONTAINER_NAME,
+        command=("web", "instance"),
+        network=NETWORK,
+        platform="linux/amd64",
+        publish=PUBLISH,
+        env_file=".env",
+        env_vars=REQUIRED_ENV,
+        labels=(WATCHTOWER_LABEL,),
+        volumes=("/data:/data",),
+        healthcheck_cmd=HEALTHCHECK_CMD,
+    )
+    expected = (
+        "docker run --platform=linux/amd64 -dit --restart unless-stopped "
+        f"--network {NETWORK} -p {PUBLISH} "
+        f"--health-cmd '{HEALTHCHECK_CMD}'{DEFAULT_HEALTHCHECK_OPTIONS} "
+        "--env-file .env -e A=1 -e B=two "
+        f"--name {CONTAINER_NAME} --label {WATCHTOWER_LABEL} "
+        f"-v /data:/data {IMAGE} web instance"
+    )
+    assert render_run_command(spec) == expected
+    one_shot = one_shot_command(
+        ContainerSpec(
+            image=IMAGE,
+            command=("manage.py", "migrate"),
+            network=NETWORK,
+            platform="linux/amd64",
+        ),
+        workdir=WORKDIR,
+    )
+    assert one_shot == (
+        f"cd {WORKDIR} && docker run --rm --network {NETWORK} "
+        f"--platform=linux/amd64 {IMAGE} manage.py migrate"
+    )
+
+
+class FakeStream(io.BytesIO):
+    def __init__(self, data: bytes = b"") -> None:
+        super().__init__(data)
+        self.close_calls = 0
+
+    def close(self) -> None:
+        self.close_calls += 1
+        super().close()
+
+
+class FakeProcess:
+    def __init__(
+        self,
+        argv: Sequence[str],
+        *,
+        rc: int = 0,
+        stderr: bytes = b"",
+        hanging: bool = False,
+    ) -> None:
+        self.argv = list(argv)
+        self.stdout = FakeStream(b"output")
+        self.stderr = FakeStream(stderr)
+        self.returncode: int | None = None if hanging else rc
+        self.hanging = hanging
+        self.terminated = False
+        self.killed = False
+        self.waits: list[float | None] = []
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def wait(self, timeout: float | None = None) -> int:
+        self.waits.append(timeout)
+        if self.returncode is None:
+            if self.hanging:
+                raise subprocess.TimeoutExpired(self.argv, timeout or 0)
+            self.returncode = 0
+        return self.returncode
+
+    def terminate(self) -> None:
+        self.terminated = True
+        if self.returncode is None:
+            self.returncode = -15
+
+    def kill(self) -> None:
+        self.killed = True
+        self.returncode = -9
+
+
+class FakeStreamSsh:
+    def __init__(
+        self,
+        result: RunResult | None = None,
+        error: BaseException | None = None,
+    ) -> None:
+        self.result = result or RunResult(0, "", "")
+        self.error = error
+        self.command: str | None = None
+        self.source_was_open = False
+
+    def stream_to(
+        self, command: str, source: object, *, timeout: float | None = None
+    ) -> RunResult:
+        del timeout
+        self.command = command
+        reader = source
+        self.source_was_open = bool(reader and not reader.closed)  # type: ignore[attr-defined]
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+    def run(self, *args: object, **kwargs: object) -> RunResult:
+        del args, kwargs
+        raise NotImplementedError
+
+    def put(self, *args: object, **kwargs: object) -> None:
+        del args, kwargs
+        raise NotImplementedError
+
+    def run_batch(self, *args: object, **kwargs: object) -> list[RunResult]:
+        del args, kwargs
+        raise NotImplementedError
+
+    def close(self) -> None:
+        return None
+
+
+def _install_fake_popen(
+    monkeypatch: pytest.MonkeyPatch, specs: Sequence[object]
+) -> tuple[list[tuple[list[str], object]], list[FakeProcess]]:
+    calls: list[tuple[list[str], object]] = []
+    processes: list[FakeProcess] = []
+    remaining = list(specs)
+
+    def fake_popen(
+        argv: Sequence[str],
+        *,
+        cwd: Path,
+        stdin: object = None,
+        stdout: object = None,
+        stderr: object = None,
+    ) -> FakeProcess:
+        del cwd, stdout, stderr
+        calls.append((list(argv), stdin))
+        spec = remaining.pop(0)
+        if isinstance(spec, BaseException):
+            raise spec
+        options = dict(spec) if isinstance(spec, dict) else {}
+        process = FakeProcess(argv, **options)  # type: ignore[arg-type]
+        processes.append(process)
+        return process
+
+    monkeypatch.setattr("deploy_kit.docker.subprocess.Popen", fake_popen)
+    return calls, processes
+
+
+def test_stream_image_success_and_custom_remote_command(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls, processes = _install_fake_popen(monkeypatch, [{}, {}])
+    ssh = FakeStreamSsh()
+    stream_image(
+        ssh,
+        IMAGE_REF,
+        executor=CommandExecutor(tmp_path),
+        compressor="gzip",
+        remote_load_command="custom remote load",
+    )
+    assert [call[0] for call in calls] == [
+        ["docker", "save", IMAGE],
+        ["gzip", "-c"],
     ]
+    assert calls[1][1] is processes[0].stdout
+    assert ssh.command == "custom remote load"
+    assert ssh.source_was_open
+    assert processes[0].stdout.closed
+    assert processes[1].stdout.closed
+    assert processes[1].stderr.closed
+
+
+def test_stream_image_compressor_start_failure_cleans_save(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls, processes = _install_fake_popen(
+        monkeypatch, [{"hanging": True}, OSError("no compressor")]
+    )
+    ssh = FakeStreamSsh()
+    with pytest.raises(CommandError) as caught:
+        stream_image(
+            ssh,
+            IMAGE_REF,
+            executor=CommandExecutor(tmp_path),
+        )
+    assert caught.value.command == "compress"
+    assert caught.value.return_code == -1
+    assert len(calls) == 2
+    assert len(processes) == 1
+    assert processes[0].terminated
+    assert processes[0].stdout.closed
+    assert ssh.command is None
+
+
+def test_stream_image_reports_save_compression_and_remote_failures(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    image = IMAGE_REF
+    executor = CommandExecutor(tmp_path)
+
+    _install_fake_popen(
+        monkeypatch,
+        [{"rc": 1, "stderr": b"save failed"}, {"rc": 0}],
+    )
+    with pytest.raises(CommandError) as caught:
+        stream_image(
+            FakeStreamSsh(),
+            image,
+            executor=executor,
+        )
+    assert caught.value.command == "docker save"
+    assert caught.value.return_code == 1
+
+    _install_fake_popen(
+        monkeypatch,
+        [
+            {"rc": -13, "stderr": b"broken pipe"},
+            {"rc": 1, "stderr": b"compressor failed"},
+        ],
+    )
+    with pytest.raises(CommandError) as caught:
+        stream_image(
+            FakeStreamSsh(),
+            image,
+            executor=executor,
+        )
+    assert caught.value.command == "compress"
+    assert caught.value.return_code == 1
+
+    _install_fake_popen(
+        monkeypatch,
+        [
+            {"rc": -13, "stderr": b"broken pipe"},
+            {"rc": -13, "stderr": b"broken pipe"},
+        ],
+    )
+    remote = FakeStreamSsh(result=RunResult(7, "", ""))
+    with pytest.raises(CommandError) as caught:
+        stream_image(
+            remote,
+            image,
+            executor=executor,
+            remote_load_command="remote load failed",
+        )
+    assert caught.value.command == "remote load failed"
+    assert caught.value.return_code == 7
+
+
+def test_stream_image_preserves_remote_exception(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _install_fake_popen(monkeypatch, [{}, {}])
+    timeout = SshTimeoutError(30.0)
+    with pytest.raises(SshTimeoutError) as caught:
+        stream_image(
+            FakeStreamSsh(error=timeout),
+            IMAGE_REF,
+            executor=CommandExecutor(tmp_path),
+        )
+    assert caught.value is timeout
+
+
+def test_stream_image_reclaims_hanging_processes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _calls, processes = _install_fake_popen(
+        monkeypatch, [{"hanging": True}, {"hanging": True}]
+    )
+    with pytest.raises(CommandError):
+        stream_image(
+            FakeStreamSsh(),
+            IMAGE_REF,
+            executor=CommandExecutor(tmp_path),
+        )
+    assert len(processes) == 2
+    assert all(process.terminated for process in processes)
+    assert all(process.stdout.closed for process in processes)
+    assert all(process.stderr.closed for process in processes)
+    assert all(10 in process.waits for process in processes)

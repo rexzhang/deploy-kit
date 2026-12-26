@@ -5,7 +5,7 @@ import shlex
 from urllib.parse import urlsplit, urlunsplit
 
 from deploy_kit.paths import path_expr
-from deploy_kit.ssh import SshConnection
+from deploy_kit.ssh import SshSession
 
 
 def validate_env_key(key: str) -> str:
@@ -31,7 +31,7 @@ def redis_location_with_db(location: str, db: int) -> str:
     )
 
 
-def read_remote_env_value(conn: SshConnection, workpath: str, key: str) -> str:
+def read_remote_env_value(conn: SshSession, workpath: str, key: str) -> str:
     safe_key = validate_env_key(key)
     command = (
         f"cd {path_expr(workpath)} && " f"grep -m1 '^{safe_key}=' .env | cut -d= -f2-"

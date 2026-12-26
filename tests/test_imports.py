@@ -1,9 +1,34 @@
-"""Import-boundary checks for the shared deployment package."""
+"""Import-boundary checks for the installed shared deployment package."""
+
+from __future__ import annotations
 
 import ast
+import importlib.metadata
+import importlib.util
 from pathlib import Path
 
-PACKAGE_ROOT = Path(__file__).resolve().parents[1] / "src" / "deploy_kit"
+import deploy_kit
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SOURCE_ROOT = REPO_ROOT / "src"
+EXPECTED_VERSION = "0.2.0"
+EXPECTED_MODULES = frozenset(
+    {
+        "__init__.py",
+        "config.py",
+        "docker.py",
+        "envfile.py",
+        "errors.py",
+        "execution.py",
+        "paths.py",
+        "pipeline.py",
+        "postgres.py",
+        "registry.py",
+        "ssh.py",
+        "systemd.py",
+        "wheel.py",
+    }
+)
 FORBIDDEN_IMPORTS = frozenset(
     {
         "emo",
@@ -13,8 +38,20 @@ FORBIDDEN_IMPORTS = frozenset(
         "click",
         "dataclass_click",
         "django",
+        "runner",
     }
 )
+
+
+def _installed_package_root() -> Path:
+    spec = importlib.util.find_spec("deploy_kit")
+    assert spec is not None and spec.submodule_search_locations
+    roots = [Path(path).resolve() for path in spec.submodule_search_locations]
+    assert len(roots) == 1
+    return roots[0]
+
+
+PACKAGE_ROOT = _installed_package_root()
 
 
 def _imported_roots(path: Path) -> set[str]:
@@ -32,8 +69,23 @@ def _imported_roots(path: Path) -> set[str]:
 
 def test_package_has_no_project_or_cli_imports() -> None:
     violations: dict[str, set[str]] = {}
-    for path in sorted(PACKAGE_ROOT.glob("*.py")):
+    modules = sorted(PACKAGE_ROOT.glob("*.py"))
+    assert {path.name for path in modules} == EXPECTED_MODULES
+    for path in modules:
+        assert path.stat().st_size > 0
         found = _imported_roots(path) & FORBIDDEN_IMPORTS
         if found:
             violations[path.name] = found
     assert violations == {}
+
+
+def test_installed_package_and_marker_are_non_empty() -> None:
+    assert not PACKAGE_ROOT.is_relative_to(SOURCE_ROOT)
+    assert PACKAGE_ROOT.is_dir()
+    assert (PACKAGE_ROOT / "py.typed").is_file()
+    assert (PACKAGE_ROOT / "py.typed").stat().st_size >= 0
+
+
+def test_installed_metadata_matches_runtime_version() -> None:
+    assert deploy_kit.__version__ == EXPECTED_VERSION
+    assert importlib.metadata.version("deploy-kit") == EXPECTED_VERSION
