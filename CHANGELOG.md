@@ -6,8 +6,8 @@
     - docs: add AGENTS.md repository conventions
         - Document module boundaries, verification commands, protocol contracts and implementation invariants for AI coding agents
 - CI:
-    - ci: drop postgres18 label requirement for PostgreSQL integration runner
-        - Schedule the Docker-based integration job on available self-hosted Linux runners
+    - ci: temporarily disable PostgreSQL integration job
+        - Skip the Docker-based integration job until a Docker-capable self-hosted runner is available
 
 ## 0.2.0 - 20261226
 

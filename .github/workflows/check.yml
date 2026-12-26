@@ -89,6 +89,8 @@ jobs:
           python -m pip install "pre-commit~=4.7.0"
           pre-commit run --all-files
   postgres-integration:
+    # Temporarily disabled until a Docker-capable self-hosted runner is available.
+    if: ${{ false }}
     runs-on: [self-hosted, linux, docker]
     env:
       PIP_INDEX_URL: https://proxpi.h.rexzhang.com/index
