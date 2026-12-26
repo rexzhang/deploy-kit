@@ -89,7 +89,7 @@ jobs:
           python -m pip install "pre-commit~=4.7.0"
           pre-commit run --all-files
   postgres-integration:
-    runs-on: [self-hosted, linux, docker, postgres18]
+    runs-on: [self-hosted, linux, docker]
     env:
       PIP_INDEX_URL: https://proxpi.h.rexzhang.com/index
     steps:
