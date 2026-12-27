@@ -25,7 +25,7 @@
 - 嵌套字段改为项目具体子类（例如 `ContainerConfig.build`、`DeployConfig.container`、`EnvConfig.wheel`），否则加载结果是基类实例。
 - 项目新增字段必须写在具体配置类中。
 
-配置归属：registry 只来自顶层 `[container.registry]`；wheel 配置只位于选中环境 `[env.<env>.wheel]` 的 `dependencies`、`[env.<env>.wheel.build]` 与 `[env.<env>.wheel.delivery]`，通过 `DeployConfigAbc.wheel` 只读属性访问；systemd 配置位于 `[env.<env>.systemd]`；不提供顶层 wheel 或环境级 registry/wheel 覆盖字段。策略字段类型为 `PullPolicy`、`ReinstallMode`、`UninstallFailurePolicy` 等枚举，TOML 中仍填写其字符串值。
+配置归属：registry 默认来自顶层 `[container.registry]`；需要按环境使用不同 registry 时，在选中环境的 `[env.<env>.registry]` 提供完整 `host`/`namespace`/`image` 覆盖（可用 `[env.base.registry]` 共享基底），环境覆盖不与顶层字段级合并；未提供时回退顶层。wheel 配置只位于选中环境 `[env.<env>.wheel]` 的 `dependencies`、`[env.<env>.wheel.build]` 与 `[env.<env>.wheel.delivery]`，通过 `DeployConfigAbc.wheel` 只读属性访问；systemd 配置位于 `[env.<env>.systemd]`；不提供顶层 wheel 或环境级 wheel 覆盖字段。策略字段类型为 `PullPolicy`、`ReinstallMode`、`UninstallFailurePolicy` 等枚举，TOML 中仍填写其字符串值。
 
 ## 项目侧部署脚本布局
 

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import shlex
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +17,7 @@ from deploy_kit.docker import (
     ContainerSpec,
     ImageRef,
     build_image,
+    pull_image,
     push_image,
     recreate_container,
     render_run_command,
@@ -262,13 +262,12 @@ def deploy_env(
             )
             _emit(on_milestone, "stream")
         elif plan.pull and connection is not None:
-            pull_tokens = ["docker", "pull"]
-            if plan.config.container_delivery.remote_pull_platform:
-                pull_tokens.append(
-                    f"--platform={plan.config.container_delivery.remote_pull_platform}"
-                )
-            pull_tokens.append(image.full_name())
-            executor.remote(connection, shlex.join(pull_tokens), timeout=None)
+            pull_image(
+                connection,
+                image,
+                executor=executor,
+                platform=plan.config.container_delivery.remote_pull_platform,
+            )
             _emit(on_milestone, "pull")
         if plan.restart_command is not None:
             _execute_env_command(

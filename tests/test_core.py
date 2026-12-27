@@ -81,6 +81,10 @@ URI = f"postgresql://user:{SECRET}@db.example/app"
 REGISTRY_HOST = "registry.example.com"
 REGISTRY_NAMESPACE = "example"
 IMAGE_NAME = "demo"
+ENV_REGISTRY_HOST = "env-registry.example.com"
+ENV_REGISTRY_NAMESPACE = "env-example"
+ENV_REGISTRY_IMAGE = "env-demo"
+BASE_REGISTRY_NAMESPACE = "base-example"
 BASE_IMAGE = "python:3.15-alpine"
 PG_IMAGE = "postgres:18-alpine"
 SSH_HOST = "host.example.com"
@@ -604,6 +608,103 @@ image = "{IMAGE_NAME}"
         REGISTRY_NAMESPACE,
         IMAGE_NAME,
     )
+
+
+def test_config_env_registry_overrides_top_level(tmp_path: Path) -> None:
+    path = _write_config(
+        tmp_path,
+        f"""
+[container.registry]
+host = "{REGISTRY_HOST}"
+namespace = "{REGISTRY_NAMESPACE}"
+image = "{IMAGE_NAME}"
+
+[env.dev.registry]
+host = "{ENV_REGISTRY_HOST}"
+namespace = "{ENV_REGISTRY_NAMESPACE}"
+image = "{ENV_REGISTRY_IMAGE}"
+""",
+    )
+    project = DeployConfig.from_toml(path, env=DEV_ENV)
+    registry = project.registry
+    assert (registry.host, registry.namespace, registry.image) == (
+        ENV_REGISTRY_HOST,
+        ENV_REGISTRY_NAMESPACE,
+        ENV_REGISTRY_IMAGE,
+    )
+    assert project.image_ref == ImageRef(
+        ENV_REGISTRY_HOST, ENV_REGISTRY_NAMESPACE, ENV_REGISTRY_IMAGE, DEV_ENV
+    )
+    assert project.image_full_name == (
+        f"{ENV_REGISTRY_HOST}/{ENV_REGISTRY_NAMESPACE}/{ENV_REGISTRY_IMAGE}:{DEV_ENV}"
+    )
+
+
+def test_config_env_registry_without_top_level(tmp_path: Path) -> None:
+    path = _write_config(
+        tmp_path,
+        f"""
+[env.dev.registry]
+host = "{ENV_REGISTRY_HOST}"
+namespace = "{ENV_REGISTRY_NAMESPACE}"
+image = "{ENV_REGISTRY_IMAGE}"
+""",
+    )
+    project = DeployConfig.from_toml(path, env=DEV_ENV)
+    assert (
+        project.registry.host,
+        project.registry.namespace,
+        project.registry.image,
+    ) == (ENV_REGISTRY_HOST, ENV_REGISTRY_NAMESPACE, ENV_REGISTRY_IMAGE)
+
+
+def test_config_env_base_registry_merges_with_env_override(tmp_path: Path) -> None:
+    path = _write_config(
+        tmp_path,
+        f"""
+[container.registry]
+host = "{REGISTRY_HOST}"
+namespace = "{REGISTRY_NAMESPACE}"
+image = "{IMAGE_NAME}"
+
+[env.base.registry]
+namespace = "{BASE_REGISTRY_NAMESPACE}"
+image = "{IMAGE_NAME}"
+
+[env.dev.registry]
+host = "{ENV_REGISTRY_HOST}"
+""",
+    )
+    project = DeployConfig.from_toml(path, env=DEV_ENV)
+    registry = project.registry
+    assert (registry.host, registry.namespace, registry.image) == (
+        ENV_REGISTRY_HOST,
+        BASE_REGISTRY_NAMESPACE,
+        IMAGE_NAME,
+    )
+
+
+def test_config_env_registry_required_and_typed(tmp_path: Path) -> None:
+    path = _write_config(
+        tmp_path,
+        f"""
+[env.dev.registry]
+host = "{ENV_REGISTRY_HOST}"
+""",
+    )
+    project = DeployConfig.from_toml(path, env=DEV_ENV)
+    with pytest.raises(ConfigError, match=r"env\.dev\.registry\.namespace"):
+        _ = project.registry
+
+    invalid = _write_config(
+        tmp_path,
+        """
+[env.dev.registry]
+host = 123
+""",
+    )
+    with pytest.raises(ConfigError, match=r"env\.dev\.registry\.host"):
+        DeployConfig.from_toml(invalid, env=DEV_ENV)
 
 
 def test_config_base_merge_and_env_override(tmp_path: Path) -> None:

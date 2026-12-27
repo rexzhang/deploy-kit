@@ -39,6 +39,7 @@ from deploy_kit.docker import (
     one_shot_command,
     parse_container_stats,
     parse_container_statuses,
+    pull_image,
     recreate_container,
     remove_local_image_tags,
     render_run_command,
@@ -79,12 +80,22 @@ STRING_COMPRESSOR = "gzip"
 IMAGE_REPO = f"{REGISTRY_HOST}/{REGISTRY_NAMESPACE}/{IMAGE_NAME}"
 TAG_ONE = "dev-abc1234-20261227-1200"
 TAG_TWO = "dev-abc1234-20261227-1100"
+EXTRA_IMAGE_REF = ImageRef(REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME, VERSION_TAG)
+CUSTOM_PLATFORM = "linux/arm64"
+EMPTY_PLATFORM = ""
+PULL_TIMEOUT = 75.0
 
 
 class RecordingExecutor:
-    def __init__(self, local_results: Sequence[RunResult] | None = None) -> None:
+    def __init__(
+        self,
+        local_results: Sequence[RunResult] | None = None,
+        remote_results: Sequence[RunResult | BaseException] | None = None,
+    ) -> None:
         self.local_results = list(local_results or ())
+        self.remote_results = list(remote_results or ())
         self.calls: list[tuple[str, object, bool, bool]] = []
+        self.remote_timeouts: list[float | None] = []
         self.cwd = Path(".")
 
     def local(
@@ -122,9 +133,18 @@ class RecordingExecutor:
         quiet: bool = False,
         sudo: bool = False,
     ) -> RunResult:
-        del conn, timeout, sudo
+        del conn, sudo
+        self.remote_timeouts.append(timeout)
         self.calls.append(("remote", command, check, quiet))
-        return RunResult(0, "", "")
+        if self.remote_results:
+            result = self.remote_results.pop(0)
+            if isinstance(result, BaseException):
+                raise result
+        else:
+            result = RunResult(0, "", "")
+        if check and not result.ok:
+            raise CommandError(command, result.return_code)
+        return result
 
     def remote_output(
         self,
@@ -718,6 +738,61 @@ def test_stream_image_rejects_non_enum_compressor_before_start(
         )
     assert calls == []
     assert processes == []
+
+
+def test_pull_image_pulls_primary_and_extra_tags_in_order() -> None:
+    executor = RecordingExecutor()
+    pull_image(
+        RecordingSession(),
+        IMAGE_REF,
+        executor=executor,
+        extra_tags=(EXTRA_IMAGE_REF,),
+    )
+    platform = f"--platform={DEFAULT_CONTAINER_PLATFORM} "
+    assert executor.calls == [
+        ("remote", f"docker pull {platform}{IMAGE_REF.full_name()}", True, True),
+        ("remote", f"docker pull {platform}{EXTRA_IMAGE_REF.full_name()}", True, True),
+    ]
+    assert executor.remote_timeouts == [None, None]
+
+
+def test_pull_image_platform_and_options() -> None:
+    executor = RecordingExecutor()
+    pull_image(
+        RecordingSession(),
+        IMAGE_REF,
+        executor=executor,
+        platform=CUSTOM_PLATFORM,
+        timeout=PULL_TIMEOUT,
+        quiet=False,
+    )
+    assert executor.calls == [
+        (
+            "remote",
+            f"docker pull --platform={CUSTOM_PLATFORM} {IMAGE_REF.full_name()}",
+            True,
+            False,
+        )
+    ]
+    assert executor.remote_timeouts == [PULL_TIMEOUT]
+
+    empty_platform = RecordingExecutor()
+    pull_image(
+        RecordingSession(),
+        IMAGE_REF,
+        executor=empty_platform,
+        platform=EMPTY_PLATFORM,
+    )
+    assert empty_platform.calls == [
+        ("remote", f"docker pull {IMAGE_REF.full_name()}", True, True)
+    ]
+    assert empty_platform.remote_timeouts == [None]
+
+
+def test_pull_image_propagates_remote_failure() -> None:
+    executor = RecordingExecutor(remote_results=[RunResult(1, "", "denied")])
+    with pytest.raises(CommandError, match="rc=1"):
+        pull_image(RecordingSession(), IMAGE_REF, executor=executor)
 
 
 def test_local_image_tag_helpers() -> None:

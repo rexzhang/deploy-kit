@@ -32,7 +32,7 @@ from deploy_kit.errors import (
     SshError,
     ValidationError,
 )
-from deploy_kit.execution import Executor
+from deploy_kit.execution import Executor, run_checked
 from deploy_kit.paths import path_expr
 from deploy_kit.ssh import RunResult, SshSession
 
@@ -56,6 +56,7 @@ __all__ = [
     "one_shot_command",
     "parse_container_stats",
     "parse_container_statuses",
+    "pull_image",
     "push_image",
     "recreate_container",
     "remove_local_image_tags",
@@ -423,6 +424,31 @@ def push_image(
 ) -> None:
     for ref in (image, *extra_tags):
         executor.local(("docker", "push", ref.full_name()))
+
+
+def pull_image(
+    conn: SshSession,
+    image: ImageRef,
+    *,
+    executor: Executor,
+    extra_tags: Sequence[ImageRef] = (),
+    platform: str = DEFAULT_CONTAINER_PLATFORM,
+    timeout: float | None = None,
+    quiet: bool = True,
+) -> None:
+    """Pull an image and extra tags on a remote host."""
+    for ref in (image, *extra_tags):
+        tokens = ["docker", "pull"]
+        if platform:
+            tokens.append(f"--platform={platform}")
+        tokens.append(ref.full_name())
+        run_checked(
+            conn,
+            shlex.join(tokens),
+            executor=executor,
+            timeout=timeout,
+            quiet=quiet,
+        )
 
 
 @dataclass

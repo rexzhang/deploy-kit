@@ -427,6 +427,7 @@ class EnvConfigAbc(Generic[_TContainer]):
     containers: dict[str, _TContainer] = field(default_factory=dict)
     wheel: WheelConfigAbc = field(default_factory=WheelConfigAbc)
     post_deploy_commands: tuple[str, ...] = ()
+    registry: RegistryConfigAbc | None = None
 
     def to_ssh_target(self) -> SshTarget | None:
         ssh = self.ssh
@@ -489,6 +490,10 @@ class DeployConfigAbc(Generic[_TEnv]):
 
     @property
     def registry(self) -> RegistryConfigAbc:
+        env_registry = self.env.registry
+        if env_registry is not None:
+            env_registry.require_components(f"env.{self.env.name}.registry")
+            return env_registry
         registry = self.container.registry
         registry.require_components()
         return registry

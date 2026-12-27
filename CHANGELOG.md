@@ -6,6 +6,10 @@
   - refactor(config)!: move systemd temporary directory out of wheel delivery
     - Remove WheelDeliveryConfigAbc.tmp_dir and add SystemdConfigAbc nested under EnvConfigAbc.systemd with unit_dir and tmp_dir defaults
 - Features:
+  - feat(config): support per-environment registry overrides
+    - Resolve env.<env>.registry when set, falling back to container.registry, and merge env.base.registry into each env
+  - feat(docker): add remote pull_image helper
+    - Pull primary and extra image refs on the deploy host with platform, timeout and quiet options, and reuse it in the registry pipeline
   - feat(ssh): map sudo authentication failures to SshAuthError
     - Detect sudo authentication diagnostics on non-zero sudo commands and omit raw stderr from the raised error
   - feat(systemd): add unit validation, batch install and service pause helpers
