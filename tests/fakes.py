@@ -15,10 +15,13 @@ class RecordingSession:
         responses: Sequence[RunResult | BaseException] = (),
         *,
         get_files: Mapping[str, bytes] | None = None,
+        batch_responses: Sequence[RunResult] | None = None,
     ) -> None:
         self.responses = list(responses)
         self.get_files = dict(get_files or {})
+        self.batch_responses = list(batch_responses or ())
         self.runs: list[tuple[str, float | None, bool]] = []
+        self.batches: list[tuple[list[str], float | None]] = []
         self.puts: list[tuple[Path, str, bool, float | None]] = []
         self.gets: list[tuple[str, Path, float | None]] = []
         self.closed = False
@@ -62,7 +65,9 @@ class RecordingSession:
     def run_batch(
         self, commands: Sequence[str], *, timeout: float | None = 30.0
     ) -> list[RunResult]:
-        del timeout
+        self.batches.append((list(commands), timeout))
+        if self.batch_responses:
+            return list(self.batch_responses)
         return [RunResult(0, "", "") for _ in commands]
 
     def stream_to(

@@ -47,16 +47,20 @@ __all__ = [
     "ContainerSpec",
     "ContainerStat",
     "ContainerStatus",
+    "ContainerStop",
     "ImageRef",
     "build_image",
     "format_container_stats",
     "format_container_statuses",
+    "list_local_image_tags",
     "one_shot_command",
     "parse_container_stats",
     "parse_container_statuses",
     "push_image",
     "recreate_container",
+    "remove_local_image_tags",
     "render_run_command",
+    "stop_containers",
     "stream_image",
 ]
 
@@ -104,6 +108,18 @@ class ContainerStat:
     net_io: str
     block_io: str
     pids: str
+
+
+@dataclass(frozen=True, slots=True)
+class ContainerStop:
+    """Result of one container stop issued in a concurrent batch."""
+
+    name: str
+    result: RunResult
+
+    @property
+    def ok(self) -> bool:
+        return self.result.ok
 
 
 @dataclass(frozen=True, slots=True)
@@ -605,3 +621,69 @@ def stream_image(
             save_code,
             detail="local image export stopped after the remote stream closed",
         )
+
+
+def _validate_image_repo(image_repo: str) -> str:
+    if not image_repo or any(ch.isspace() for ch in image_repo):
+        raise ValidationError("invalid image repository")
+    return image_repo
+
+
+def list_local_image_tags(image_repo: str, *, executor: Executor) -> tuple[str, ...]:
+    """List local Docker tags for a fully qualified image repository."""
+    repo = _validate_image_repo(image_repo)
+    result = executor.local(
+        ["docker", "image", "ls", "--format", "{{.Tag}}", repo],
+        check=True,
+        quiet=True,
+    )
+    return tuple(result.stdout.split())
+
+
+def remove_local_image_tags(
+    image_repo: str,
+    tags: Sequence[str],
+    *,
+    executor: Executor,
+    check: bool = False,
+) -> tuple[str, ...]:
+    """Remove local Docker tags and return the tags removed successfully."""
+    repo = _validate_image_repo(image_repo)
+    for tag in tags:
+        if not tag or any(ch.isspace() for ch in tag):
+            raise ValidationError("invalid image tag")
+    removed: list[str] = []
+    for tag in tags:
+        result = executor.local(
+            ["docker", "image", "rm", f"{repo}:{tag}"],
+            check=check,
+            quiet=True,
+        )
+        if result.ok:
+            removed.append(tag)
+    return tuple(removed)
+
+
+def stop_containers(
+    conn: SshSession,
+    names: Sequence[str],
+    *,
+    timeout: float | None = 30.0,
+) -> tuple[ContainerStop, ...]:
+    """Stop containers concurrently and return every stop result in order."""
+    if not names:
+        return ()
+    checked_names: list[str] = []
+    commands: list[str] = []
+    for name in names:
+        if not name or any(ch.isspace() for ch in name):
+            raise ValidationError("invalid container name")
+        checked_names.append(name)
+        commands.append(f"docker container stop {shlex.quote(name)}")
+    results = conn.run_batch(commands, timeout=timeout)
+    if len(results) != len(commands):
+        raise DockerError("container stop batch returned unexpected result count")
+    return tuple(
+        ContainerStop(name, result)
+        for name, result in zip(checked_names, results, strict=True)
+    )

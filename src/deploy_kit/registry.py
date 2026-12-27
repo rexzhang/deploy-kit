@@ -7,16 +7,20 @@ import json
 import re
 import urllib.error
 import urllib.request
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 from deploy_kit.config import ImageRef
-from deploy_kit.errors import RegistryError
+from deploy_kit.errors import RegistryError, ValidationError
 
 __all__ = [
     "ImageRef",
     "RegistryV2Client",
+    "VersionTagPolicy",
     "prune_tags",
+    "prune_version_tags",
 ]
 
 _MANIFEST_TYPES = ", ".join(
@@ -181,3 +185,65 @@ def prune_tags(
         client.delete_manifest(digest)
         deleted_tags.extend(sorted(tags))
     return tuple(sorted(deleted_tags))
+
+
+_ENV_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+_COMMIT_RE = re.compile(r"^[0-9a-f]+$")
+_VERSION_TIME_FORMAT = "%Y%m%d-%H%M"
+
+
+@dataclass(frozen=True, slots=True)
+class VersionTagPolicy:
+    """Naming and retention policy for env-prefixed timestamped image tags."""
+
+    env: str
+    retain_count: int = 10
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.env, str) or not _ENV_NAME_RE.fullmatch(self.env):
+            raise ValidationError("invalid version tag env")
+        if (
+            isinstance(self.retain_count, bool)
+            or not isinstance(self.retain_count, int)
+            or self.retain_count < 0
+        ):
+            raise ValidationError("retain_count must be a non-negative integer")
+
+    def format(self, commit: str, built_at: datetime) -> str:
+        """Format ``<env>-<commit>-<YYYYmmdd-HHMM>`` from build identity."""
+        if not isinstance(commit, str) or not _COMMIT_RE.fullmatch(commit):
+            raise ValidationError("invalid version tag commit")
+        if built_at.tzinfo is None or built_at.utcoffset() is None:
+            raise ValidationError("built_at must be timezone-aware")
+        return f"{self.env}-{commit}-{built_at.strftime(_VERSION_TIME_FORMAT)}"
+
+    def select(self, tags: Iterable[str]) -> tuple[str, ...]:
+        """Select matching version tags, newest timestamp first."""
+        pattern = re.compile(rf"^{re.escape(self.env)}-([0-9a-f]+)-(\d{{8}}-\d{{4}})$")
+        matched = [
+            (tag, match.group(2))
+            for tag in tags
+            if (match := pattern.fullmatch(tag)) is not None
+        ]
+        matched.sort(key=lambda item: item[1], reverse=True)
+        return tuple(tag for tag, _ in matched)
+
+    def latest(self, tags: Iterable[str]) -> str | None:
+        """Return the newest matching version tag, if any."""
+        selected = self.select(tags)
+        return selected[0] if selected else None
+
+    def expired(self, tags: Iterable[str]) -> tuple[str, ...]:
+        """Return matching version tags outside the retained newest set."""
+        return self.select(tags)[self.retain_count :]
+
+
+def prune_version_tags(
+    client: RegistryV2Client,
+    policy: VersionTagPolicy,
+    *,
+    protect: Sequence[str] = (),
+) -> tuple[str, ...]:
+    """Delete expired version tags while protecting rolling/other tags."""
+    expired = policy.expired(client.list_tags())
+    return prune_tags(client, delete=expired, protect=protect)

@@ -2,6 +2,15 @@
 
 ## Next
 
+- Features:
+  - feat(registry): add version tag policy and registry retention pruning
+    - Format env-prefixed commit/timestamp tags, select matching tags newest first, and prune expired version tags through prune_tags while protecting supplied tags
+  - feat(docker): add local image tag helpers and concurrent container stop
+    - Expose list_local_image_tags, remove_local_image_tags and stop_containers returning per-container stop results
+- Fixes:
+  - fix(execution): invoke macOS say without shell interpolation
+    - Pass the redacted message as argv and ignore OSError when say is unavailable
+
 ## 0.3.0 - 20261227
 
 - Breaking change:

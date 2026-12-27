@@ -46,7 +46,10 @@ def say_it(message: str) -> None:
     print(message)
     if "pytest" in sys.modules:
         return
-    subprocess.run(f"say {message}", shell=True, check=False)
+    try:
+        subprocess.run(["say", message], check=False)
+    except OSError:
+        pass
 
 
 class Executor(Protocol):

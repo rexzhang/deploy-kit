@@ -35,11 +35,14 @@ from deploy_kit.docker import (
     build_image,
     format_container_stats,
     format_container_statuses,
+    list_local_image_tags,
     one_shot_command,
     parse_container_stats,
     parse_container_statuses,
     recreate_container,
+    remove_local_image_tags,
     render_run_command,
+    stop_containers,
     stream_image,
 )
 from deploy_kit.errors import (
@@ -51,6 +54,7 @@ from deploy_kit.errors import (
 )
 from deploy_kit.execution import CommandExecutor
 from deploy_kit.ssh import RunResult
+from tests.fakes import RecordingSession
 
 CONTAINER_NAME = "demo-dev-web"
 TASKS_NAME = "demo-dev-tasks"
@@ -72,10 +76,14 @@ INVALID_OUTPUT = "not-json\n"
 REQUIRED_ENV = (("A", "1"), ("B", "two"))
 INVALID_COMPRESSOR = "not-a-compressor"
 STRING_COMPRESSOR = "gzip"
+IMAGE_REPO = f"{REGISTRY_HOST}/{REGISTRY_NAMESPACE}/{IMAGE_NAME}"
+TAG_ONE = "dev-abc1234-20261227-1200"
+TAG_TWO = "dev-abc1234-20261227-1100"
 
 
 class RecordingExecutor:
-    def __init__(self) -> None:
+    def __init__(self, local_results: Sequence[RunResult] | None = None) -> None:
+        self.local_results = list(local_results or ())
         self.calls: list[tuple[str, object, bool, bool]] = []
         self.cwd = Path(".")
 
@@ -89,6 +97,8 @@ class RecordingExecutor:
     ) -> RunResult:
         del cwd
         self.calls.append(("local", command, check, quiet))
+        if self.local_results:
+            return self.local_results.pop(0)
         return RunResult(0, "", "")
 
     def local_warn(
@@ -708,3 +718,58 @@ def test_stream_image_rejects_non_enum_compressor_before_start(
         )
     assert calls == []
     assert processes == []
+
+
+def test_local_image_tag_helpers() -> None:
+    executor = RecordingExecutor([RunResult(0, f"{TAG_ONE}\n{TAG_TWO}\n", "")])
+    assert list_local_image_tags(IMAGE_REPO, executor=executor) == (TAG_ONE, TAG_TWO)
+    assert executor.calls[0] == (
+        "local",
+        ["docker", "image", "ls", "--format", "{{.Tag}}", IMAGE_REPO],
+        True,
+        True,
+    )
+    remove_executor = RecordingExecutor([RunResult(0, "", ""), RunResult(1, "", "")])
+    assert remove_local_image_tags(
+        IMAGE_REPO, (TAG_ONE, TAG_TWO), executor=remove_executor
+    ) == (TAG_ONE,)
+    assert remove_executor.calls[0] == (
+        "local",
+        ["docker", "image", "rm", f"{IMAGE_REPO}:{TAG_ONE}"],
+        False,
+        True,
+    )
+    assert remove_executor.calls[1] == (
+        "local",
+        ["docker", "image", "rm", f"{IMAGE_REPO}:{TAG_TWO}"],
+        False,
+        True,
+    )
+    with pytest.raises(ValidationError, match="image repository"):
+        list_local_image_tags("", executor=executor)
+    with pytest.raises(ValidationError, match="image tag"):
+        remove_local_image_tags(IMAGE_REPO, ("bad tag",), executor=remove_executor)
+
+
+def test_stop_containers_batches_stops_and_reports_failures() -> None:
+    session = RecordingSession(
+        batch_responses=[RunResult(0, "", ""), RunResult(1, "", "missing")]
+    )
+    results = stop_containers(session, (CONTAINER_NAME, TASKS_NAME), timeout=None)
+    assert session.batches == [
+        (
+            [
+                f"docker container stop {CONTAINER_NAME}",
+                f"docker container stop {TASKS_NAME}",
+            ],
+            None,
+        )
+    ]
+    assert [(item.name, item.ok) for item in results] == [
+        (CONTAINER_NAME, True),
+        (TASKS_NAME, False),
+    ]
+    assert stop_containers(session, ()) == ()
+    with pytest.raises(ValidationError, match="container name"):
+        stop_containers(session, ("bad name",))
+    assert len(session.batches) == 1

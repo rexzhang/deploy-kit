@@ -8,6 +8,7 @@ import re
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -42,7 +43,13 @@ from deploy_kit.config import (
     render_command_template,
 )
 from deploy_kit.docker import ImageRef
-from deploy_kit.errors import CommandError, ConfigError, RegistryError, SshError
+from deploy_kit.errors import (
+    CommandError,
+    ConfigError,
+    RegistryError,
+    SshError,
+    ValidationError,
+)
 from deploy_kit.execution import (
     CommandExecutor,
     redact_secrets,
@@ -53,7 +60,7 @@ from deploy_kit.execution import (
     run_warn,
 )
 from deploy_kit.pipeline import deploy_env, recreate_env_containers
-from deploy_kit.registry import prune_tags
+from deploy_kit.registry import VersionTagPolicy, prune_tags, prune_version_tags
 from deploy_kit.ssh import RunResult
 from deploy_kit.wheel import (
     UploadedWheel,
@@ -78,6 +85,12 @@ SSH_USER = "deploy"
 WORKPATH = "~/app"
 REMOTE_DIR = "/tmp/deploy"
 PIP_TIMEOUT = 35.0
+VERSION_ENV = "dev"
+VERSION_COMMIT = "abc1234"
+VERSION_TZ = timezone(timedelta(hours=8))
+VERSION_NEWEST = datetime(2026, 12, 27, 12, 30, tzinfo=VERSION_TZ)
+VERSION_MIDDLE = datetime(2026, 12, 27, 11, 15, tzinfo=VERSION_TZ)
+VERSION_OLDEST = datetime(2026, 12, 26, 9, 0, tzinfo=VERSION_TZ)
 COMMAND_TIMEOUT = 45.0
 DEFAULT_REMOTE_TIMEOUT = 30.0
 DEFAULT_OUTPUT_TIMEOUT = 60.0
@@ -954,9 +967,9 @@ def test_say_it_speaks_outside_pytest(
         lambda *args, **kwargs: calls.append((args, kwargs)),
     )
     execution.say_it(f"uri={URI}")
-    message = f"say uri={redact_secrets(URI)}"
-    assert capsys.readouterr().out == f"uri={redact_secrets(URI)}\n"
-    assert calls == [((message,), {"shell": True, "check": False})]
+    message = redact_secrets(URI)
+    assert capsys.readouterr().out == f"uri={message}\n"
+    assert calls == [((["say", f"uri={message}"],), {"check": False})]
 
 
 class FakeRegistry:
@@ -994,6 +1007,72 @@ def test_prune_tags_protects_shared_digests_and_aborts_before_delete() -> None:
     with pytest.raises(RegistryError, match="does not exist"):
         prune_tags(registry, delete=("old",), protect=("missing",))
     assert registry.deleted == []
+
+
+def _version_policy(retain_count: int = 2) -> VersionTagPolicy:
+    return VersionTagPolicy(env=VERSION_ENV, retain_count=retain_count)
+
+
+def test_version_tag_policy_formats_and_selects_newest_first() -> None:
+    policy = _version_policy()
+    newest = policy.format(VERSION_COMMIT, VERSION_NEWEST)
+    middle = policy.format(VERSION_COMMIT, VERSION_MIDDLE)
+    oldest = policy.format(VERSION_COMMIT, VERSION_OLDEST)
+    assert newest == "dev-abc1234-20261227-1230"
+    assert policy.select(
+        ["other-abc1234-20261227-1300", oldest, "dev-broken", middle, newest]
+    ) == (newest, middle, oldest)
+    assert policy.latest([oldest, newest]) == newest
+    assert policy.latest(["dev-broken"]) is None
+    assert policy.expired([oldest, newest, middle]) == (oldest,)
+    assert _version_policy(0).expired([newest, oldest]) == (newest, oldest)
+
+
+def test_version_tag_policy_validates_inputs() -> None:
+    with pytest.raises(ValidationError, match="env"):
+        VersionTagPolicy(env="")
+    with pytest.raises(ValidationError, match="commit"):
+        _version_policy().format("not-a-commit", VERSION_NEWEST)
+    with pytest.raises(ValidationError, match="timezone-aware"):
+        _version_policy().format(VERSION_COMMIT, datetime(2026, 12, 27, 12, 30))
+    with pytest.raises(ValidationError, match="retain_count"):
+        VersionTagPolicy(env=VERSION_ENV, retain_count=-1)
+    with pytest.raises(ValidationError, match="retain_count"):
+        VersionTagPolicy(env=VERSION_ENV, retain_count=True)
+
+
+def test_prune_version_tags_deletes_expired_and_protects_shared_digest() -> None:
+    policy = _version_policy(retain_count=2)
+    newest = policy.format(VERSION_COMMIT, VERSION_NEWEST)
+    middle = policy.format(VERSION_COMMIT, VERSION_MIDDLE)
+    oldest = policy.format(VERSION_COMMIT, VERSION_OLDEST)
+    registry = FakeRegistry(
+        {
+            newest: "sha256:new",
+            middle: "sha256:shared",
+            oldest: "sha256:old",
+            VERSION_ENV: "sha256:rolling",
+        }
+    )
+    deleted = prune_version_tags(registry, policy, protect=(VERSION_ENV,))
+    assert deleted == (oldest,)
+    assert registry.deleted == ["sha256:old"]
+    shared = FakeRegistry(
+        {
+            newest: "sha256:new",
+            middle: "sha256:rolling",
+            VERSION_ENV: "sha256:rolling",
+        }
+    )
+    assert (
+        prune_version_tags(
+            shared,
+            _version_policy(retain_count=1),
+            protect=(VERSION_ENV,),
+        )
+        == ()
+    )
+    assert shared.deleted == []
 
 
 def _wheel_config(

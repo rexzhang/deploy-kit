@@ -20,8 +20,8 @@ deploy-kit @ git+https://git.example/org/deploy-kit.git@<commit-sha>
 - `ssh`：同步 SSH/SFTP 门面、并发命令、文件下载上传与流式传输
 - `execution`：脱敏执行器、原始结果边界、统一项目运行器助手（`run_local`、`run_local_warn`、`run_checked`、`run_warn`、`remote_output`）与 `say_it` 里程碑输出
 - `config`：`deploy.toml` 嵌套配置模型（`*ConfigAbc` 基类 + 项目 `DeployConfig`）、`DeployConfigAbc.from_toml` 加载、`ImageRef`、严格校验与命令模板；提供 `DeployEnv`、`PullPolicy`、`ReinstallMode`、`UninstallFailurePolicy` 等策略枚举，`EnvConfigAbc` 内嵌 `WheelConfigAbc` 与 `PostgresConfigAbc`/`ClickHouseConfigAbc` 配置基类，以及承载项目/环境/容器与备份上下文的运行时 `DeploymentContext`
-- `registry`：镜像引用、Registry v2 读写与安全清理 tag
-- `docker`：容器规格、镜像构建/交付、状态观测与共享 Docker 命令/标签常量
+- `registry`：镜像引用、Registry v2 读写与安全清理 tag；`VersionTagPolicy` 负责环境前缀版本 tag 的格式化、筛选与保留策略，`prune_version_tags` 清理过期版本 tag 并保护滚动 tag
+- `docker`：容器规格、镜像构建/交付、状态观测与共享 Docker 命令/标签常量；`list_local_image_tags`/`remove_local_image_tags` 封装本机镜像 tag 查询与删除，`stop_containers` 并发停止容器并返回逐容器结果
 - `wheel`：wheel 构建、上传、安装与版本校验；上传超时由 `WheelDeliveryConfigAbc.upload_timeout` 配置
 - `systemd`：单元安装、重载与服务动作
 - `pipeline`：可组合的构建/交付/部署阶段

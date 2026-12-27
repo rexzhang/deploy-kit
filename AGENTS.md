@@ -44,6 +44,8 @@ DEPLOY_KIT_POSTGRES_INTEGRATION=1 .venv/bin/python -m pytest -q -m integration t
 - `clickhouse` 的公开模型使用 `env`（归档 JSON 键仍为 `stage`）、`ClickHouseTableKind`、`ClickHouseRestoreMode`（`EMPTY_TARGET`/`IN_PLACE`）与 `row_counts`；文件名校验函数为 `validate_backup_filename`。PostgreSQL 恢复模式由 `RestoreMode` 表达 staged、in-place 与 fresh-target，非法模式入参抛 `ValidationError`；fresh-target 必须确认目标数据库身份、空 schema、CREATE 权限和会话停机状态。备份文件上下传使用 `SshSession.get()`/`put()` 和统一的 `backup_dir_prelude` 路径前缀，执行文件名校验、原子临时文件替换和失败清理，跳板机连接由 `SshTarget.jump` 隧道统一承载。
 - 流水线在首次副作用前完成所有配置、模板、容器与 SSH 校验；registry 交付先 push 再连接拉取，只有实际远端动作才连接并最终关闭。镜像直传必须回收本地进程、管道、stderr 线程并按阶段归因失败。
 - wheel 上传先于卸载；`same_version`、`always`、`never` 语义保持明确，`warn` 只有在卸载失败后重新确认目标发行包未安装时才容忍，安装始终 checked。systemd 动作使用 `SystemdAction` 枚举，active 校验遍历全部服务且不隐式 sudo。
+- 版本 tag 生命周期由 `registry.VersionTagPolicy` 统一：`<env>-<commit>-<YYYYmmdd-HHMM>` 命名，`built_at` 必须带时区，`select` 按内嵌时间戳倒序返回匹配 tag，`expired` 按 `retain_count` 切分；`prune_version_tags` 复用 `prune_tags` 的共享 digest 保护并接受 `protect` 滚动 tag。本机镜像 tag 查询/删除由 `docker.list_local_image_tags`/`remove_local_image_tags` 提供，批量停机由 `docker.stop_containers` 并发调用 `SshSession.run_batch` 并返回逐容器结果；这些原语都通过 `Executor`/`SshSession` 注入，不依赖消费项目模块。
+- `execution.say_it` 通过 argv 列表调用 macOS `say`，不经 shell 解释消息，并在 `say` 不可用时忽略 `OSError`。
 - 测试优先使用被测代码常量或测试模块常量，公共测试替身放在 `tests/fakes.py`；不要通过模糊子串、跳过标记或削弱断言掩盖失败，测试替身需符合协议形参。
 
 ## 其他约定
