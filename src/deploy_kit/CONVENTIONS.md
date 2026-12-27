@@ -20,3 +20,14 @@
 - 修改默认值（例如 `base_image`、`prune`、项目名称）；若基类字段带 metadata（`choices`、`port`、`positive` 等），必须用 `field(default=..., metadata=...)` 一并保留，否则校验丢失。
 - 嵌套字段改为项目具体子类（例如 `ContainerConfig.build`、`DeployConfig.container`），否则加载结果是基类实例。
 - 项目新增字段必须写在具体配置类中。
+
+## 项目侧部署脚本布局
+
+deploy-kit 只提供共享部署原语与配置模型；消费项目的部署脚本采用薄入口加 `tools/deploy/` 项目包的结构：
+
+- 根目录 `deploy.py` 只保留解释器/虚拟环境重执行引导与调用 `tools.deploy.cli.main()`，不放配置模型、业务逻辑或 shell/SQL 拼接。
+- 实现模块放在根目录 `tools/deploy/` 包，不使用与入口同名的 `deploy/` 包：`config.py` 放配置模型，`runtime.py` 绑定 `Executor` 与运行器助手，`containers.py` 放容器规格与镜像交付，`remote.py` 放一次性远端容器命令，`operations.py` 放项目运维操作，`cli_args.py` 放参数 dataclass，`cli.py` 放命令注册与 handler。
+- 模块只通过 `runtime` 模块属性访问执行器与运行器助手，避免按值绑定导致测试替换失效；模块依赖保持单向，由 `cli` 聚合。
+- 重复的 `docker run ... ./manage.py ...` 命令、角色健康检查/环境变量计算和 SQL 构造应抽取为纯函数或统一命令构造器，CLI handler 只做参数校验、调用与输出。
+- 项目包纳入 mypy 检查范围；若 Docker 镜像复制整个仓库，将 `tools/` 加入 `.dockerignore`，避免部署工具实现进入应用镜像。
+- 测试从实际归属模块导入并 patch 符号，不依赖根入口脚本重新导出内部符号。

@@ -52,6 +52,9 @@
         - Document module boundaries, verification commands, protocol contracts and implementation invariants for AI coding agents
     - docs(config): document config inheritance and runtime mapping rules
         - Explain get_type_hints and fromdict field resolution, when concrete *Config subclasses and field redeclarations are required, and why env and containers must be redeclared at runtime
+    - docs(config): document project deploy tool package layout
+        - Describe thin deploy.py entrypoints and tools/deploy modules for config, runtime, containers, remote commands, operations and CLI
+        - Cover runtime attribute access, pure command builders, mypy scope, Docker ignore rules and test import targets
 - CI:
     - ci: temporarily disable PostgreSQL integration job
         - Skip the Docker-based integration job until a Docker-capable self-hosted runner is available

@@ -43,6 +43,10 @@ deploy-kit @ git+https://git.example/org/deploy-kit.git@<commit-sha>
 - 零参数派生值优先作为配置对象属性按需计算，带调用参数的行为使用方法（如 `deployment_context_for()`）；属性保持惰性校验，不把仅因项目不使用的配置成员声明为 Optional。
 - `ImageRef` 定义在 `deploy_kit.config`；`deploy_kit.docker` 与 `deploy_kit.registry` 导入并导出同一类。
 
+## 项目侧部署脚本布局
+
+消费项目推荐将根目录 `deploy.py` 作为薄入口，把实现放入根目录 `tools/deploy/` 包，按配置模型、运行时绑定、容器规格、远端命令、运维操作、CLI 参数与 handler 分层；完整约定见包内 `CONVENTIONS.md` 的 `项目侧部署脚本布局` 小节。
+
 ## 验证
 
 在仓库内创建非可编辑安装的虚拟环境（导入边界测试要求已安装包不在源码树中）：
