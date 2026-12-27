@@ -36,11 +36,13 @@ from deploy_kit.ssh import SshTarget, parse_ssh_jump
 __all__ = [
     "BuildConfigAbc",
     "Compressor",
+    "DEFAULT_BASE_IMAGE",
     "DEFAULT_CONTAINER_ENV_FILE",
     "DEFAULT_CONTAINER_NETWORK",
     "DEFAULT_CONTAINER_PLATFORM",
     "DEFAULT_CONTAINER_RESTART_POLICY",
     "DEFAULT_HEALTHCHECK_OPTIONS",
+    "DEFAULT_PG_IMAGE",
     "ContainerConfigAbc",
     "DbConfigAbc",
     "DeliveryMode",
@@ -60,6 +62,8 @@ __all__ = [
 
 _T = TypeVar("_T")
 _TConfig = TypeVar("_TConfig")
+DEFAULT_BASE_IMAGE = "python:3.15-alpine"
+DEFAULT_PG_IMAGE = "postgres:18-alpine"
 DEFAULT_HEALTHCHECK_OPTIONS = " --health-interval 60s --health-timeout 10s --health-retries 3 --health-start-period 60s"
 DEFAULT_CONTAINER_ENV_FILE = "container.env"
 DEFAULT_CONTAINER_NETWORK = "server"

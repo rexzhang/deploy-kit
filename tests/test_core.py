@@ -13,10 +13,12 @@ from pathlib import Path
 import pytest
 
 from deploy_kit.config import (
+    DEFAULT_BASE_IMAGE,
     DEFAULT_CONTAINER_ENV_FILE,
     DEFAULT_CONTAINER_NETWORK,
     DEFAULT_CONTAINER_PLATFORM,
     DEFAULT_CONTAINER_RESTART_POLICY,
+    DEFAULT_PG_IMAGE,
     BuildConfigAbc,
     ContainerConfigAbc,
     DeliveryMode,
@@ -64,6 +66,7 @@ REGISTRY_HOST = "registry.example.com"
 REGISTRY_NAMESPACE = "example"
 IMAGE_NAME = "demo"
 BASE_IMAGE = "python:3.15-alpine"
+PG_IMAGE = "postgres:18-alpine"
 SSH_HOST = "host.example.com"
 SSH_USER = "deploy"
 WORKPATH = "~/app"
@@ -640,6 +643,11 @@ image = "{IMAGE_NAME}"
 
 class FakeSsh(RecordingSession):
     pass
+
+
+def test_config_exports_shared_image_defaults() -> None:
+    assert DEFAULT_BASE_IMAGE == BASE_IMAGE
+    assert DEFAULT_PG_IMAGE == PG_IMAGE
 
 
 class RecordingExecutor:

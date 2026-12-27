@@ -25,7 +25,7 @@ deploy-kit @ git+https://git.example/org/deploy-kit.git@<commit-sha>
 
 ## 共享默认值与常量
 
-`config` 导出跨项目容器默认值 `DEFAULT_CONTAINER_ENV_FILE = "container.env"`、`DEFAULT_CONTAINER_NETWORK = "server"`、`DEFAULT_CONTAINER_PLATFORM = "linux/amd64"`、`DEFAULT_CONTAINER_RESTART_POLICY = "unless-stopped"`，并作为 `EnvConfigAbc`、`EnvContainerConfigAbc`、`ContainerSpec` 和 `PostgresConfig` 的默认值。`docker` 导出 `DOCKER_PULL_CMD`、`DOCKER_BUILD_CMD`、`WATCHTOWER_DISABLE_LABEL`。配置字段有明确默认值时不必声明为 Optional，避免把“某个仓库未使用”编码成 `None`。
+`config` 导出跨项目容器默认值 `DEFAULT_CONTAINER_ENV_FILE = "container.env"`、`DEFAULT_CONTAINER_NETWORK = "server"`、`DEFAULT_CONTAINER_PLATFORM = "linux/amd64"`、`DEFAULT_CONTAINER_RESTART_POLICY = "unless-stopped"`，并作为 `EnvConfigAbc`、`EnvContainerConfigAbc`、`ContainerSpec` 和 `PostgresConfig` 的默认值。`docker` 导出 `DOCKER_PULL_CMD`、`DOCKER_BUILD_CMD`、`WATCHTOWER_DISABLE_LABEL`。配置字段有明确默认值时不必声明为 Optional，避免把“某个仓库未使用”编码成 `None`。`config` 同时导出共享镜像默认值 `DEFAULT_BASE_IMAGE = "python:3.15-alpine"`、`DEFAULT_PG_IMAGE = "postgres:18-alpine"`。
 
 ## 配置模型继承约定
 
