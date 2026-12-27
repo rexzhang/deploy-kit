@@ -22,7 +22,7 @@ from deploy_kit.config import (
     BuildConfigAbc,
     Compressor,
     EnvContainerConfigAbc,
-    RegistryConfigAbc,
+    ImageRef,
 )
 from deploy_kit.errors import CommandError, ConfigError, SshError
 from deploy_kit.execution import Executor
@@ -97,49 +97,6 @@ class ContainerStat:
     net_io: str
     block_io: str
     pids: str
-
-
-@dataclass(frozen=True, slots=True)
-class ImageRef:
-    """Fully qualified image reference; an empty tag omits the colon."""
-
-    host: str
-    namespace: str
-    image: str
-    tag: str | None = None
-
-    def __post_init__(self) -> None:
-        for value in (self.host, self.namespace, self.image):
-            if not value or any(ch.isspace() or ch in "\x00'\";$`" for ch in value):
-                raise ValueError("invalid image reference component")
-        if self.tag is not None and (
-            not self.tag or any(ch.isspace() or ch in "\x00'\";$`" for ch in self.tag)
-        ):
-            raise ValueError("invalid image tag")
-
-    @classmethod
-    def for_env(
-        cls,
-        registry: RegistryConfigAbc,
-        env: str,
-        *,
-        tag: str | None = None,
-    ) -> ImageRef:
-        registry.require_components()
-        if tag is not None:
-            selected_tag: str | None = tag
-        elif env == registry.untagged_env:
-            selected_tag = None
-        else:
-            selected_tag = env
-        try:
-            return cls(registry.host, registry.namespace, registry.image, selected_tag)
-        except ValueError:
-            raise ConfigError("container.registry: invalid image reference") from None
-
-    def full_name(self) -> str:
-        base = f"{self.host}/{self.namespace}/{self.image}"
-        return base if self.tag is None else f"{base}:{self.tag}"
 
 
 @dataclass(frozen=True, slots=True)

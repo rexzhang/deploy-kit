@@ -35,9 +35,9 @@ DEPLOY_KIT_POSTGRES_INTEGRATION=1 .venv/bin/python -m pytest -q -m integration t
 ## 接口与实现约束
 
 - 共享原语的公开形参使用 `Executor` 与 `SshSession` 协议；只有默认构造入口可以使用 `CommandExecutor` 或 `SshConnection` 具体类型。`Executor` 暴露只读 `cwd`，`SshSession` 包含 `put()`、`get()`、`stream_to()` 与 `close()`。
-- 配置由 `tomllib` 解码，按嵌套表合并后以 `dataclass-wizard` `fromdict` 映射到项目传入的 `DeployConfig` 具体子类；共享模型以 `*ConfigAbc` 为基类、所有字段提供默认值。类型校验必须拒绝错误类型，不得让映射库把数字字符串、布尔或浮点数强转为正确类型。配置错误只包含键路径和固定原因，不打印原值、原始异常链或 TOML 文本；不做版本兼容别名，凭据字段隐藏。
-- 配置映射以运行时 `get_type_hints()` 的字段注解为准：未在具体类重声明的字段沿用基类注解和默认值，加载为基类实例；泛型参数不参与运行时替换，仓库必须在具体 `DeployConfig` 声明 `env: dict[str, EnvConfig]`，使用容器时在具体 `EnvConfig` 声明 `containers: dict[str, EnvContainerConfig]`。没有字段或默认值差异的 `*ConfigAbc` 可直接使用，无需定义空子类；需要项目行为时在每层包含类中重新声明字段。
-- 共享容器默认值由 `config` 导出，共享 Docker 命令与 Watchtower label 常量由 `docker` 导出；消费项目不得复制常量。配置字段有明确默认值时使用非 Optional 默认值，`None` 只保留给真实运行时缺省语义。
+- 配置由 `DeployConfigAbc.from_toml()` 读取 `deploy.toml`，经 `tomllib` 解码、嵌套表合并后以 `dataclass-wizard` `fromdict` 映射到具体 `DeployConfig` 子类；共享模型以 `*ConfigAbc` 为基类、所有字段提供默认值。类型校验必须拒绝错误类型，不得让映射库把数字字符串、布尔或浮点数强转为正确类型。配置错误只包含键路径和固定原因，不打印原值、原始异常链或 TOML 文本；不做版本兼容别名，凭据字段隐藏。
+- 配置映射以运行时 `get_type_hints()` 的字段注解为准：未在具体类重声明的字段沿用基类注解和默认值，加载为基类实例；泛型参数不参与运行时替换，仓库必须在具体 `DeployConfig` 声明 `env: dict[str, EnvConfig]`，使用容器时在具体 `EnvConfig` 声明 `containers: dict[str, EnvContainerConfig]`。没有字段或默认值差异的 `*ConfigAbc` 可直接使用，无需定义空子类；需要项目行为时在每层包含类中重新声明字段。零参数派生值优先作为配置属性按需计算，带调用参数的行为使用方法，配置属性保持惰性校验。
+- 共享容器默认值由 `config` 导出，共享 Docker 命令与 Watchtower label 常量由 `docker` 导出；消费项目不得复制常量。配置字段有明确默认值时使用非 Optional 默认值，`None` 只保留给真实运行时缺省语义。`ImageRef` 定义在 `config`，`docker` 与 `registry` 导出同一类；`DeployConfigAbc` 提供选中环境的 active 属性及 `image_ref`、`image_full_name` 派生属性，访问时惰性校验。
 - SSH 传输失败、缺失退出状态和超时抛出 `SshError` 子类，不得返回伪退出码；`run_batch` 任一失败时取消并等待其余任务收尾，不返回部分结果。普通日志和异常文本使用脱敏副本，原始输出只经 `remote_output` 返回。
 - PostgreSQL 恢复以 v2 清单的完整 schema 指纹、精确表行数、迁移账本、目标身份和会话停机状态为准；schema 指纹覆盖列、约束、索引、触发器、视图/物化视图、序列参数、函数/过程、类型/域/枚举定义，不包含集群、OID 等易变字段。v1 清单只允许恢复到空库或新库；写入异常按 `RestoreOutcomeUnknownError` 处理，不自动重试，不删除保护备份。admin URI、密码及 libpq 敏感参数值不得进入 repr 或普通日志。
 - PostgreSQL 恢复模式由 `RestoreMode` 表达 staged、in-place 与 fresh-target；fresh-target 必须确认目标数据库身份、空 schema、CREATE 权限和会话停机状态。备份文件上下传使用 `SshSession.get()`/`put()` 和统一的 `backup_dir_prelude` 路径前缀，执行文件名校验、原子临时文件替换和失败清理，跳板机连接由 `SshTarget.jump` 隧道统一承载。

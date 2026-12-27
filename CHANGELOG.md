@@ -15,6 +15,9 @@
         - Require non-Optional defaults for container registry/build, SSH settings, backup path, wheel paths and container fields
     - refactor(postgres)!: replace restore in_place flag with RestoreMode
         - Accept RestoreMode staged, in-place and fresh-target in preflight_restore and run_restore_container; RestorePreflight.mode uses RestoreMode
+    - refactor(config)!: move TOML loading into DeployConfigAbc
+        - Replace module-level load_config with DeployConfigAbc.from_toml and remove the old export without a compatibility wrapper
+        - Add active environment, registry and image properties and move ImageRef into deploy_kit.config while keeping docker and registry exports
 - Features:
     - feat(config): add shared DeployEnv enum
         - Define local, dev, test, uat and prd envs for shared CLI env selection

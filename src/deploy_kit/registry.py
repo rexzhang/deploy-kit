@@ -10,7 +10,7 @@ import urllib.request
 from collections.abc import Sequence
 from pathlib import Path
 
-from deploy_kit.docker import ImageRef
+from deploy_kit.config import ImageRef
 from deploy_kit.errors import RegistryError
 
 __all__ = [

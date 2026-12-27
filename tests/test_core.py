@@ -30,7 +30,7 @@ from deploy_kit.config import (
     WheelBuildConfigAbc,
     WheelConfigAbc,
     WheelDeliveryConfigAbc,
-    load_config,
+    _load_config,
     render_command_template,
 )
 from deploy_kit.docker import ImageRef
@@ -72,6 +72,10 @@ STAGING_TWO = "two"
 PRD_ENV = DeployEnv.PRD.value
 DEV_ENV = DeployEnv.DEV.value
 DEPLOY_CONFIG_NAME = "deploy.toml"
+CONFIG_OVERRIDE_NAME = "custom-deploy"
+ACTIVE_ENV_ERROR = "env: expected exactly one selected environment"
+REGISTRY_PATH_PATTERN = r"container\.registry"
+NON_DATACLASS_ERROR = "deploy: config class must be a dataclass"
 OLD_WHEEL_VERSION = "0.9.0"
 BUILD_ARGS_FILE = "pyproject.toml"
 EXPECTED_DEPLOY_ENVS = ("local", "dev", "test", "uat", "prd")
@@ -218,7 +222,7 @@ dist_name = "override"
 pip_timeout = {UPLOAD_TIMEOUT}
 """,
     )
-    project = load_config(path, config_cls=DeployConfig, env=DEV_ENV)
+    project = DeployConfig.from_toml(path, env=DEV_ENV)
     assert project.name == ""
     assert project.container.registry is not None
     assert project.container.registry.host == REGISTRY_HOST
@@ -255,11 +259,13 @@ secret_token = "bad"
 port = "broken"
 """,
     )
-    project = load_config(path, config_cls=DeployConfig, env=DEV_ENV)
+    project = DeployConfig.from_toml(path, env=DEV_ENV)
     assert set(project.env) == {DEV_ENV}
-    assert project.get_env(DEV_ENV).ssh.host == SSH_HOST
+    assert project.active_env_name == DEV_ENV
+    assert project.active_env is project.get_env(DEV_ENV)
+    assert project.active_env.ssh.host == SSH_HOST
     with pytest.raises(ConfigError, match="env.prd"):
-        load_config(path, config_cls=DeployConfig)
+        DeployConfig.from_toml(path)
 
 
 def test_config_strict_types_unknown_keys_and_no_compat_aliases(
@@ -279,23 +285,23 @@ def test_config_strict_types_unknown_keys_and_no_compat_aliases(
     for content, expected in snippets:
         path = _write_config(tmp_path, content)
         with pytest.raises(ConfigError, match=re.escape(expected)):
-            load_config(path, config_cls=DeployConfig, env=DEV_ENV)
+            DeployConfig.from_toml(path, env=DEV_ENV)
 
 
 def test_config_secret_repr_and_error_do_not_leak_values(tmp_path: Path) -> None:
     path = _write_config(tmp_path, f'[env.dev]\nsecret_token = "{SECRET}"\n')
-    project = load_config(path, config_cls=DeployConfig, env=DEV_ENV)
+    project = DeployConfig.from_toml(path, env=DEV_ENV)
     assert SECRET not in repr(project)
     path.write_text(f'[env.dev.ssh]\nport = "{SECRET}"\n', encoding="utf-8")
     with pytest.raises(ConfigError) as caught:
-        load_config(path, config_cls=DeployConfig, env=DEV_ENV)
+        DeployConfig.from_toml(path, env=DEV_ENV)
     assert SECRET not in str(caught.value)
     assert caught.value.__cause__ is None
 
 
 def test_config_defaults_allow_missing_optional_sections(tmp_path: Path) -> None:
     path = _write_config(tmp_path, "[env.dev]\n")
-    project = load_config(path, config_cls=DeployConfig, env=DEV_ENV)
+    project = DeployConfig.from_toml(path, env=DEV_ENV)
     env = project.get_env(DEV_ENV)
     assert isinstance(project.container.registry, RegistryConfig)
     assert project.container.registry.host == ""
@@ -317,8 +323,28 @@ def test_config_defaults_allow_missing_optional_sections(tmp_path: Path) -> None
     assert env.containers == {}
     with pytest.raises(ConfigError, match="unknown env"):
         project.get_env("missing")
-    with pytest.raises(ConfigError, match=r"container\.registry"):
+    with pytest.raises(ConfigError, match=REGISTRY_PATH_PATTERN):
         project.resolve_registry(DEV_ENV)
+    with pytest.raises(ConfigError, match=REGISTRY_PATH_PATTERN):
+        _ = project.active_registry
+    with pytest.raises(ConfigError, match=REGISTRY_PATH_PATTERN):
+        _ = project.image_ref
+    with pytest.raises(ConfigError, match=REGISTRY_PATH_PATTERN):
+        _ = project.image_full_name
+
+
+def test_config_from_toml_defaults_to_current_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_config(tmp_path, f"[env.{DEV_ENV}]\n")
+    monkeypatch.chdir(tmp_path)
+    project = DeployConfig.from_toml(env=DEV_ENV)
+    assert project.active_env_name == DEV_ENV
+
+
+def test_config_load_rejects_non_dataclass_target(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError, match=NON_DATACLASS_ERROR):
+        _load_config(object, tmp_path / DEPLOY_CONFIG_NAME)
 
 
 def test_config_allows_explicit_empty_strings(tmp_path: Path) -> None:
@@ -350,7 +376,7 @@ web_publish = ""
 secret_token = ""
 """,
     )
-    project = load_config(path, config_cls=DeployConfig, env=DEV_ENV)
+    project = DeployConfig.from_toml(path, env=DEV_ENV)
     env = project.get_env(DEV_ENV)
     assert (
         project.container.registry is not None and project.container.registry.host == ""
@@ -371,20 +397,20 @@ secret_token = ""
 def test_config_rejects_ssh_port_out_of_range(tmp_path: Path, port: int) -> None:
     path = _write_config(tmp_path, f"[env.dev]\n[env.dev.ssh]\nport = {port}\n")
     with pytest.raises(ConfigError, match=r"env\.dev\.ssh\.port"):
-        load_config(path, config_cls=DeployConfig, env=DEV_ENV)
+        DeployConfig.from_toml(path, env=DEV_ENV)
 
 
 @pytest.mark.parametrize("port", [1, 65535])
 def test_config_accepts_ssh_port_boundaries(tmp_path: Path, port: int) -> None:
     path = _write_config(tmp_path, f"[env.dev]\n[env.dev.ssh]\nport = {port}\n")
-    env = load_config(path, config_cls=DeployConfig, env=DEV_ENV).get_env(DEV_ENV)
+    env = DeployConfig.from_toml(path, env=DEV_ENV).get_env(DEV_ENV)
     assert env.ssh.port == port
 
 
 def test_config_rejects_non_integer_ssh_port(tmp_path: Path) -> None:
     path = _write_config(tmp_path, '[env.dev]\n[env.dev.ssh]\nport = "22"\n')
     with pytest.raises(ConfigError, match=r"env\.dev\.ssh\.port"):
-        load_config(path, config_cls=DeployConfig, env=DEV_ENV)
+        DeployConfig.from_toml(path, env=DEV_ENV)
 
 
 def test_config_policy_error_paths_use_nested_keys(tmp_path: Path) -> None:
@@ -418,7 +444,7 @@ def test_config_policy_error_paths_use_nested_keys(tmp_path: Path) -> None:
     for content, pattern in cases:
         path = _write_config(tmp_path, content)
         with pytest.raises(ConfigError, match=pattern):
-            load_config(path, config_cls=DeployConfig, env=DEV_ENV)
+            DeployConfig.from_toml(path, env=DEV_ENV)
 
 
 def test_config_rejects_non_table_env_fields(tmp_path: Path) -> None:
@@ -429,7 +455,7 @@ def test_config_rejects_non_table_env_fields(tmp_path: Path) -> None:
     for content, pattern in cases:
         path = _write_config(tmp_path, content)
         with pytest.raises(ConfigError, match=pattern):
-            load_config(path, config_cls=DeployConfig, env=DEV_ENV)
+            DeployConfig.from_toml(path, env=DEV_ENV)
 
 
 def test_config_programmatic_policy_errors_use_nested_paths() -> None:
@@ -449,7 +475,7 @@ namespace = "{REGISTRY_NAMESPACE}"
 image = "{IMAGE_NAME}"
 """
     path = _write_config(tmp_path, f"{base}\n[env.dev]\n[env.dev.container_registry]\n")
-    project = load_config(path, config_cls=DeployConfig, env=DEV_ENV)
+    project = DeployConfig.from_toml(path, env=DEV_ENV)
     registry = project.resolve_registry(DEV_ENV)
     assert (registry.host, registry.namespace, registry.image) == (
         REGISTRY_HOST,
@@ -465,9 +491,9 @@ namespace = "envns"
 image = "envimg"
 """
     path = _write_config(tmp_path, override)
-    registry = load_config(path, config_cls=DeployConfig, env=DEV_ENV).resolve_registry(
-        DEV_ENV
-    )
+    project = DeployConfig.from_toml(path, env=DEV_ENV)
+    registry = project.resolve_registry(DEV_ENV)
+    assert project.active_registry == registry
     assert (registry.host, registry.namespace, registry.image) == (
         "env-registry.example.com",
         "envns",
@@ -481,9 +507,7 @@ host = "env-registry.example.com"
 """
     path = _write_config(tmp_path, partial)
     with pytest.raises(ConfigError, match=r"container\.registry\.namespace"):
-        load_config(path, config_cls=DeployConfig, env=DEV_ENV).resolve_registry(
-            DEV_ENV
-        )
+        DeployConfig.from_toml(path, env=DEV_ENV).resolve_registry(DEV_ENV)
 
 
 def test_config_base_merge_and_env_override(tmp_path: Path) -> None:
@@ -504,7 +528,7 @@ port = 2222
 name = "dev-web"
 """,
     )
-    env = load_config(path, config_cls=DeployConfig, env=DEV_ENV).get_env(DEV_ENV)
+    env = DeployConfig.from_toml(path, env=DEV_ENV).get_env(DEV_ENV)
     assert env.ssh.host == SSH_HOST
     assert env.ssh.port == 2222
     assert env.ssh.user == SSH_USER
@@ -519,7 +543,7 @@ def test_config_empty_client_keys_uses_default_ssh_config(tmp_path: Path) -> Non
         tmp_path,
         f'[env.dev.ssh]\nhost = "{SSH_HOST}"\nuser = "{SSH_USER}"\nclient_keys = []\n',
     )
-    env = load_config(path, config_cls=DeployConfig, env=DEV_ENV).get_env(DEV_ENV)
+    env = DeployConfig.from_toml(path, env=DEV_ENV).get_env(DEV_ENV)
     assert env.ssh.client_keys == ()
     target = env.to_ssh_target()
     assert target is not None and target.client_keys is None
@@ -527,7 +551,7 @@ def test_config_empty_client_keys_uses_default_ssh_config(tmp_path: Path) -> Non
 
 def test_config_template_rendering_and_unknown_placeholder(tmp_path: Path) -> None:
     path = _write_config(tmp_path, '[env.dev.containers.web]\nname = "demo-dev-web"\n')
-    project = load_config(path, config_cls=DeployConfig, env=DEV_ENV)
+    project = DeployConfig.from_toml(path, env=DEV_ENV)
     env = project.get_env(DEV_ENV)
     rendered = render_command_template(
         "cd {workpath} && ./run {image} {container:web} ${HOME}",
@@ -551,12 +575,57 @@ def test_config_template_rendering_and_unknown_placeholder(tmp_path: Path) -> No
 
 def test_config_display_rendering_and_unknown_env(tmp_path: Path) -> None:
     path = _write_config(tmp_path, "[env.base]\n[env.dev]\n")
-    project = load_config(path, config_cls=DeployConfig, env=DEV_ENV)
+    project = DeployConfig.from_toml(path, env=DEV_ENV)
     assert set(project.env) == {DEV_ENV}
     with pytest.raises(ConfigError, match="env.missing"):
-        load_config(path, config_cls=DeployConfig, env="missing")
+        DeployConfig.from_toml(path, env="missing")
     with pytest.raises(ConfigError, match="unknown env"):
         project.get_env("missing")
+
+
+def test_config_active_properties_and_image_ref(tmp_path: Path) -> None:
+    path = _write_config(
+        tmp_path,
+        f"""
+[container.registry]
+host = "{REGISTRY_HOST}"
+namespace = "{REGISTRY_NAMESPACE}"
+image = "{IMAGE_NAME}"
+
+[env.dev]
+[env.prd]
+""",
+    )
+    project = DeployConfig.from_toml(path, env=DEV_ENV)
+    assert project.active_env_name == DEV_ENV
+    assert project.active_env.name == DEV_ENV
+    assert project.active_registry == project.container.registry
+    assert project.image_ref == ImageRef(
+        REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME, DEV_ENV
+    )
+    assert project.image_full_name == (
+        f"{REGISTRY_HOST}/{REGISTRY_NAMESPACE}/{IMAGE_NAME}:{DEV_ENV}"
+    )
+
+    prd = DeployConfig.from_toml(path, env=PRD_ENV)
+    assert prd.image_ref == ImageRef(
+        REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME, None
+    )
+    assert prd.image_full_name == f"{REGISTRY_HOST}/{REGISTRY_NAMESPACE}/{IMAGE_NAME}"
+    named = DeployConfig.from_toml(path, env=DEV_ENV, name=CONFIG_OVERRIDE_NAME)
+    assert named.name == CONFIG_OVERRIDE_NAME
+
+    from deploy_kit.config import ImageRef as ConfigImageRef
+    from deploy_kit.registry import ImageRef as RegistryImageRef
+
+    assert ImageRef is ConfigImageRef is RegistryImageRef
+
+    with pytest.raises(ConfigError, match=ACTIVE_ENV_ERROR):
+        _ = DeployConfig().active_env
+    with pytest.raises(ConfigError, match=ACTIVE_ENV_ERROR):
+        _ = DeployConfig.from_toml(path).active_env
+    with pytest.raises(ConfigError, match=ACTIVE_ENV_ERROR):
+        _ = DeployConfig.from_toml(path).active_env_name
 
 
 class FakeSsh(RecordingSession):

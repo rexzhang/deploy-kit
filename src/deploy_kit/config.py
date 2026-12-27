@@ -16,7 +16,16 @@ from dataclasses import (
 )
 from enum import Enum, StrEnum
 from pathlib import Path
-from typing import Any, Generic, TypeVar, Union, get_args, get_origin, get_type_hints
+from typing import (
+    Any,
+    Generic,
+    Self,
+    TypeVar,
+    Union,
+    get_args,
+    get_origin,
+    get_type_hints,
+)
 
 from dataclass_wizard import fromdict
 
@@ -41,11 +50,11 @@ __all__ = [
     "EnvContainerConfigAbc",
     "EnvContainerDeliveryConfigAbc",
     "EnvSshConfigAbc",
+    "ImageRef",
     "RegistryConfigAbc",
     "WheelBuildConfigAbc",
     "WheelConfigAbc",
     "WheelDeliveryConfigAbc",
-    "load_config",
     "render_command_template",
 ]
 
@@ -94,6 +103,49 @@ class RegistryConfigAbc:
             raise ConfigError(f"{path}.namespace: required")
         if not self.image:
             raise ConfigError(f"{path}.image: required")
+
+
+@dataclass(frozen=True, slots=True)
+class ImageRef:
+    """Fully qualified image reference; an empty tag omits the colon."""
+
+    host: str
+    namespace: str
+    image: str
+    tag: str | None = None
+
+    def __post_init__(self) -> None:
+        for value in (self.host, self.namespace, self.image):
+            if not value or any(ch.isspace() or ch in "\x00'\";$`" for ch in value):
+                raise ValueError("invalid image reference component")
+        if self.tag is not None and (
+            not self.tag or any(ch.isspace() or ch in "\x00'\";$`" for ch in self.tag)
+        ):
+            raise ValueError("invalid image tag")
+
+    @classmethod
+    def for_env(
+        cls,
+        registry: RegistryConfigAbc,
+        env: str,
+        *,
+        tag: str | None = None,
+    ) -> "ImageRef":
+        registry.require_components()
+        if tag is not None:
+            selected_tag: str | None = tag
+        elif env == registry.untagged_env:
+            selected_tag = None
+        else:
+            selected_tag = env
+        try:
+            return cls(registry.host, registry.namespace, registry.image, selected_tag)
+        except ValueError:
+            raise ConfigError("container.registry: invalid image reference") from None
+
+    def full_name(self) -> str:
+        base = f"{self.host}/{self.namespace}/{self.image}"
+        return base if self.tag is None else f"{base}:{self.tag}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -304,6 +356,42 @@ class DeployConfigAbc(Generic[_TEnv]):
     container: ContainerConfigAbc = field(default_factory=ContainerConfigAbc)
     wheel: WheelConfigAbc = field(default_factory=WheelConfigAbc)
     env: dict[str, _TEnv] = field(default_factory=dict)
+
+    @classmethod
+    def from_toml(
+        cls,
+        path: Path | str = "deploy.toml",
+        *,
+        name: str | None = None,
+        env: str | None = None,
+    ) -> Self:
+        """Load deploy.toml into this concrete configuration class."""
+        return _load_config(cls, path, name=name, env=env)
+
+    def _selected_env(self) -> tuple[str, _TEnv]:
+        if len(self.env) != 1:
+            raise ConfigError("env: expected exactly one selected environment")
+        return next(iter(self.env.items()))
+
+    @property
+    def active_env_name(self) -> str:
+        return self._selected_env()[0]
+
+    @property
+    def active_env(self) -> _TEnv:
+        return self._selected_env()[1]
+
+    @property
+    def active_registry(self) -> RegistryConfigAbc:
+        return self.resolve_registry(self.active_env_name)
+
+    @property
+    def image_ref(self) -> ImageRef:
+        return ImageRef.for_env(self.active_registry, self.active_env_name)
+
+    @property
+    def image_full_name(self) -> str:
+        return self.image_ref.full_name()
 
     def get_env(self, name: str) -> _TEnv:
         try:
@@ -662,16 +750,15 @@ def _read_toml(config_path: Path) -> dict[str, object]:
     return {str(key): value for key, value in decoded.items()}
 
 
-def load_config(
+def _load_config(
+    config_cls: type[_TConfig],
     path: Path | str = "deploy.toml",
     *,
-    config_cls: type[_TConfig],
     name: str | None = None,
     env: str | None = None,
 ) -> _TConfig:
-    """Load deploy.toml into the concrete project configuration class."""
     if not is_dataclass(config_cls):
-        raise ConfigError("deploy: config_cls must be a dataclass")
+        raise ConfigError("deploy: config class must be a dataclass")
     config_path = Path(path)
     root = _read_toml(config_path)
     hints = get_type_hints(config_cls)
