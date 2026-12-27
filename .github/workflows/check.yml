@@ -49,10 +49,10 @@ jobs:
       - name: Build and install wheel in isolated environment
         run: |
           python -m build --wheel --outdir /tmp/dist
-          ls /tmp/dist/deploy_kit-0.2.0-*.whl
+          ls /tmp/dist/deploy_kit-0.3.0-*.whl
           python -m venv /tmp/wheel-env
           /tmp/wheel-env/bin/python -m pip install -r requirements.d/mypy.txt
-          /tmp/wheel-env/bin/python -m pip install /tmp/dist/deploy_kit-0.2.0-*.whl
+          /tmp/wheel-env/bin/python -m pip install /tmp/dist/deploy_kit-0.3.0-*.whl
       - name: Pytest installed wheel
         run: /tmp/wheel-env/bin/python -m pytest -q
       - name: Strict mypy

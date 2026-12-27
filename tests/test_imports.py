@@ -11,7 +11,7 @@ import deploy_kit
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SOURCE_ROOT = REPO_ROOT / "src"
-EXPECTED_VERSION = "0.2.0"
+EXPECTED_VERSION = "0.3.0"
 EXPECTED_MODULES = frozenset(
     {
         "__init__.py",
