@@ -34,7 +34,7 @@ DEPLOY_KIT_POSTGRES_INTEGRATION=1 .venv/bin/python -m pytest -q -m integration t
 
 ## 接口与实现约束
 
-- 共享原语的公开形参使用 `Executor` 与 `SshSession` 协议；只有默认构造入口可以使用 `CommandExecutor` 或 `SshConnection` 具体类型。`Executor` 暴露只读 `cwd`，`SshSession` 包含 `put()`、`get()`、`stream_to()` 与 `close()`。
+- 共享原语的公开形参使用 `Executor` 与 `SshSession` 协议；只有默认构造入口可以使用 `CommandExecutor` 或 `SshConnection` 具体类型。`Executor` 暴露只读 `cwd`，`SshSession` 包含 `put()`、`get()`、`stream_to()` 与 `close()`。统一项目运行器助手 `run_local`、`run_local_warn`、`run_checked`、`run_warn`、`remote_output` 位于 `execution`，遵循相同协议参数与仅关键字 `executor` 约定。
 - 配置由 `DeployConfigAbc.from_toml()` 读取 `deploy.toml`，经 `tomllib` 解码、嵌套表合并后以 `dataclass-wizard` `fromdict` 映射到具体 `DeployConfig` 子类；共享模型以 `*ConfigAbc` 为基类、所有字段提供默认值。类型校验必须拒绝错误类型，不得让映射库把数字字符串、布尔或浮点数强转为正确类型。配置错误只包含键路径和固定原因，不打印原值、原始异常链或 TOML 文本；不做版本兼容别名，凭据字段隐藏。
 - 配置映射以运行时 `get_type_hints()` 的字段注解为准：未在具体类重声明的字段沿用基类注解和默认值，加载为基类实例；泛型参数不参与运行时替换，仓库必须在具体 `DeployConfig` 声明 `env: dict[str, EnvConfig]`，使用容器时在具体 `EnvConfig` 声明 `containers: dict[str, EnvContainerConfig]`。没有字段或默认值差异的 `*ConfigAbc` 可直接使用，无需定义空子类；需要项目行为时在每层包含类中重新声明字段。零参数派生值优先作为配置属性按需计算，带调用参数的行为使用方法，配置属性保持惰性校验。
 - 共享容器默认值由 `config` 导出，共享 Docker 命令与 Watchtower label 常量由 `docker` 导出；消费项目不得复制常量。配置字段有明确默认值时使用非 Optional 默认值，`None` 只保留给真实运行时缺省语义。`ImageRef` 定义在 `config`，`docker` 与 `registry` 导出同一类；`DeployConfigAbc` 提供选中环境的 active 属性及 `image_ref`、`image_full_name` 派生属性，访问时惰性校验。

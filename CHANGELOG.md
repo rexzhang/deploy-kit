@@ -28,6 +28,8 @@
     - feat(postgres): promote fresh-target restore and backup file transfer helpers
         - Move fresh-target preflight and restore flow into deploy_kit.postgres with verified empty target checks and RestoreMode
         - Add download_remote_backup, upload_remote_backup and backup_dir_prelude with validated filenames, atomic transfers and custom backup paths
+    - feat(execution): add shared project runner helpers
+        - Add run_local, run_local_warn, run_checked, run_warn and remote_output accepting Executor and SshSession protocols with keyword-only executor
 - Docs:
     - docs: add AGENTS.md repository conventions
         - Document module boundaries, verification commands, protocol contracts and implementation invariants for AI coding agents

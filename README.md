@@ -14,7 +14,7 @@ deploy-kit @ git+https://git.example/org/deploy-kit.git@<commit-sha>
 
 - `errors`：公共异常层级与兼容别名
 - `ssh`：同步 SSH/SFTP 门面、并发命令、文件下载上传与流式传输
-- `execution`：脱敏执行器与原始结果边界
+- `execution`：脱敏执行器、原始结果边界与统一项目运行器助手（`run_local`、`run_local_warn`、`run_checked`、`run_warn`、`remote_output`）
 - `config`：`deploy.toml` 嵌套配置模型（`*ConfigAbc` 基类 + 项目 `DeployConfig`）、`DeployConfigAbc.from_toml` 加载、`ImageRef`、严格校验与命令模板；提供 `DeployEnv` 标准环境枚举
 - `registry`：镜像引用、Registry v2 读写与安全清理 tag
 - `docker`：容器规格、镜像构建/交付、状态观测与共享 Docker 命令/标签常量

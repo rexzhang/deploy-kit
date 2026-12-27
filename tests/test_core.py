@@ -35,7 +35,15 @@ from deploy_kit.config import (
 )
 from deploy_kit.docker import ImageRef
 from deploy_kit.errors import CommandError, ConfigError, SshError
-from deploy_kit.execution import CommandExecutor, redact_secrets
+from deploy_kit.execution import (
+    CommandExecutor,
+    redact_secrets,
+    remote_output,
+    run_checked,
+    run_local,
+    run_local_warn,
+    run_warn,
+)
 from deploy_kit.pipeline import deploy_env, recreate_env_containers
 from deploy_kit.registry import prune_tags
 from deploy_kit.ssh import RunResult
@@ -62,6 +70,8 @@ WORKPATH = "~/app"
 REMOTE_DIR = "/tmp/deploy"
 PIP_TIMEOUT = 35.0
 COMMAND_TIMEOUT = 45.0
+DEFAULT_REMOTE_TIMEOUT = 30.0
+DEFAULT_OUTPUT_TIMEOUT = 60.0
 UPLOAD_TIMEOUT = 600.0
 WHEEL_NAME = "demo-1.2.0-py3-none-any.whl"
 WHEEL_VERSION = "1.2.0"
@@ -632,6 +642,57 @@ class FakeSsh(RecordingSession):
     pass
 
 
+class RecordingExecutor:
+    def __init__(self) -> None:
+        self.cwd = Path(".")
+        self.calls: list[tuple[object, ...]] = []
+
+    def local(
+        self,
+        command: str | Sequence[str],
+        *,
+        check: bool = True,
+        quiet: bool = False,
+        cwd: Path | None = None,
+    ) -> RunResult:
+        self.calls.append(("local", command, check, quiet, cwd))
+        return RunResult(0, "", "")
+
+    def local_warn(
+        self,
+        command: str | Sequence[str],
+        *,
+        quiet: bool = False,
+        cwd: Path | None = None,
+    ) -> RunResult:
+        self.calls.append(("local_warn", command, quiet, cwd))
+        return RunResult(0, "", "")
+
+    def remote(
+        self,
+        conn: object,
+        command: str,
+        *,
+        timeout: float | None = 30.0,
+        check: bool = True,
+        quiet: bool = False,
+        sudo: bool = False,
+    ) -> RunResult:
+        self.calls.append(("remote", conn, command, timeout, check, quiet, sudo))
+        return RunResult(0, "", "")
+
+    def remote_output(
+        self,
+        conn: object,
+        command: str,
+        *,
+        timeout: float | None = 60.0,
+        sudo: bool = False,
+    ) -> str:
+        self.calls.append(("remote_output", conn, command, timeout, sudo))
+        return ""
+
+
 def test_execution_keeps_raw_result_but_redacts_logs(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -657,6 +718,81 @@ def test_execution_remote_output_failure_has_no_raw_output() -> None:
         executor.remote_output(ssh, f"cat {URI}")
     assert SECRET not in str(caught.value)
     assert caught.value.command == "[redacted command]"
+
+
+def test_project_runner_helpers_delegate_to_executor() -> None:
+    executor = RecordingExecutor()
+    ssh = FakeSsh()
+    workdir = Path(REMOTE_DIR)
+
+    assert run_local(
+        "echo local",
+        executor=executor,
+        check=False,
+        quiet=True,
+        cwd=workdir,
+    ) == RunResult(0, "", "")
+    assert executor.calls[-1] == ("local", "echo local", False, True, workdir)
+
+    assert run_local_warn(
+        ["echo", "warn"],
+        executor=executor,
+        quiet=True,
+        cwd=workdir,
+    ) == RunResult(0, "", "")
+    assert executor.calls[-1] == (
+        "local_warn",
+        ["echo", "warn"],
+        True,
+        workdir,
+    )
+
+    assert run_checked(ssh, "echo checked", executor=executor) == RunResult(0, "", "")
+    assert executor.calls[-1] == (
+        "remote",
+        ssh,
+        "echo checked",
+        DEFAULT_REMOTE_TIMEOUT,
+        True,
+        False,
+        False,
+    )
+
+    run_warn(
+        ssh,
+        "echo warn",
+        executor=executor,
+        timeout=COMMAND_TIMEOUT,
+        quiet=True,
+        sudo=True,
+    )
+    assert executor.calls[-1] == (
+        "remote",
+        ssh,
+        "echo warn",
+        COMMAND_TIMEOUT,
+        False,
+        True,
+        True,
+    )
+
+    assert remote_output(ssh, "echo output", executor=executor) == ""
+    assert executor.calls[-1] == (
+        "remote_output",
+        ssh,
+        "echo output",
+        DEFAULT_OUTPUT_TIMEOUT,
+        False,
+    )
+
+    remote_output(ssh, "echo custom", executor=executor, timeout=PIP_TIMEOUT, sudo=True)
+    assert executor.calls[-1] == (
+        "remote_output",
+        ssh,
+        "echo custom",
+        PIP_TIMEOUT,
+        True,
+    )
 
 
 class FakeRegistry:
