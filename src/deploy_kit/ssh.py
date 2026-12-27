@@ -30,6 +30,21 @@ __all__ = [
 
 _T = TypeVar("_T")
 _INVALID_JUMP_VALUE = "invalid jump value; expected user@host[:port]"
+_SUDO_AUTH_FAILURE_MARKERS = (
+    "a password is required",
+    "no password was provided",
+    "incorrect password",
+)
+
+
+def _sudo_auth_failed(stderr: str) -> bool:
+    for line in stderr.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("sudo:") and any(
+            marker in stripped for marker in _SUDO_AUTH_FAILURE_MARKERS
+        ):
+            return True
+    return False
 
 
 class SshSession(Protocol):
@@ -305,11 +320,14 @@ class SshConnection:
         exit_status = result.exit_status
         if exit_status is None:
             raise SshConnectError("SSH command channel closed without exit status")
-        return RunResult(
+        run_result = RunResult(
             return_code=exit_status,
             stdout=_decode(result.stdout),
             stderr=_decode(result.stderr),
         )
+        if sudo and not run_result.ok and _sudo_auth_failed(run_result.stderr):
+            raise SshAuthError("sudo authentication failed")
+        return run_result
 
     def run(
         self,

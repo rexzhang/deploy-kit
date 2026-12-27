@@ -2,7 +2,16 @@
 
 ## Next
 
+- Breaking change:
+  - refactor(config)!: move systemd temporary directory out of wheel delivery
+    - Remove WheelDeliveryConfigAbc.tmp_dir and add SystemdConfigAbc nested under EnvConfigAbc.systemd with unit_dir and tmp_dir defaults
 - Features:
+  - feat(ssh): map sudo authentication failures to SshAuthError
+    - Detect sudo authentication diagnostics on non-zero sudo commands and omit raw stderr from the raised error
+  - feat(systemd): add unit validation, batch install and service pause helpers
+    - Validate units before remote side effects, stage units in random private directories with cleanup, and expose pause_services, resume_services and services_paused with state verification and warning-only restoration failures
+  - feat(wheel): add dependency wheels and local deployment planning
+    - Add WheelConfigAbc.dependencies and plan_wheels to validate delivery settings and select ordered dependency and primary wheels before connecting
   - feat(registry): add version tag policy and registry retention pruning
     - Format env-prefixed commit/timestamp tags, select matching tags newest first, and prune expired version tags through prune_tags while protecting supplied tags
   - feat(docker): add local image tag helpers and concurrent container stop

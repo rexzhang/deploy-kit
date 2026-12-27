@@ -8,9 +8,16 @@ from types import SimpleNamespace
 
 import pytest
 
-from deploy_kit.errors import SshError, SshTimeoutError, ValidationError
+from deploy_kit.errors import SshAuthError, SshError, SshTimeoutError, ValidationError
 from deploy_kit.ssh import SshConnection, SshTarget, parse_ssh_jump
 
+SUDO_SECRET = "sudo-secret"
+SUDO_COMMAND = "systemctl is-active demo.service"
+SUDO_DIAGNOSTICS = (
+    "sudo: a password is required\n",
+    "sudo: no password was provided\n",
+    "sudo: 1 incorrect password attempt\n",
+)
 JUMP_HOST = "jump.example.com"
 JUMP_USER = "jump-user"
 JUMP_PORT = 23232
@@ -327,3 +334,115 @@ def test_ssh_sftp_download_and_error_mapping(
     finally:
         connection.close()
     assert fake.closed
+
+
+def _open_connection_with_target(
+    monkeypatch: pytest.MonkeyPatch,
+    fake: FakeChannelConnection,
+    target: SshTarget,
+) -> SshConnection:
+    import asyncssh
+
+    async def fake_connect(*args: object, **kwargs: object) -> FakeChannelConnection:
+        del args, kwargs
+        return fake
+
+    monkeypatch.setattr(asyncssh, "connect", fake_connect)
+    return SshConnection(target)
+
+
+@pytest.mark.parametrize("with_sudo_secret", [False, True])
+@pytest.mark.parametrize("diagnostic", SUDO_DIAGNOSTICS)
+def test_ssh_sudo_auth_failures_raise(
+    monkeypatch: pytest.MonkeyPatch,
+    with_sudo_secret: bool,
+    diagnostic: str,
+) -> None:
+    async def handler(command: str, kwargs: dict[str, object]) -> object:
+        del command, kwargs
+        return _exit_result(1, "", diagnostic)
+
+    fake = FakeChannelConnection(handler)
+    target = SshTarget(
+        host=APP_HOST,
+        port=APP_PORT,
+        user=APP_USER,
+        known_hosts=KNOWN_HOSTS_IGNORE,
+        sudo_password=SUDO_SECRET if with_sudo_secret else None,
+    )
+    connection = _open_connection_with_target(monkeypatch, fake, target)
+    try:
+        with pytest.raises(SshAuthError) as caught:
+            connection.run(SUDO_COMMAND, sudo=True)
+        assert diagnostic.strip() not in str(caught.value)
+    finally:
+        connection.close()
+    expected_prefix = "sudo -S -p '' " if with_sudo_secret else "sudo -n "
+    assert fake.calls == [expected_prefix + SUDO_COMMAND]
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    (
+        "",
+        "error: a password is required\n",
+        "sudo: command not found\n",
+    ),
+)
+def test_ssh_sudo_non_auth_failures_return_result(
+    monkeypatch: pytest.MonkeyPatch,
+    stderr: str,
+) -> None:
+    async def handler(command: str, kwargs: dict[str, object]) -> object:
+        del command, kwargs
+        return _exit_result(1, "out", stderr)
+
+    fake = FakeChannelConnection(handler)
+    connection = _open_fake_connection(monkeypatch, fake)
+    try:
+        result = connection.run(SUDO_COMMAND, sudo=True)
+        assert result.return_code == 1
+        assert result.stdout == "out"
+        assert result.stderr == stderr
+    finally:
+        connection.close()
+
+
+def test_ssh_non_sudo_diagnostic_line_is_not_auth_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    diagnostic = SUDO_DIAGNOSTICS[0]
+
+    async def handler(command: str, kwargs: dict[str, object]) -> object:
+        del command, kwargs
+        return _exit_result(1, "", diagnostic)
+
+    fake = FakeChannelConnection(handler)
+    connection = _open_fake_connection(monkeypatch, fake)
+    try:
+        result = connection.run(SUDO_COMMAND)
+        assert result.return_code == 1
+    finally:
+        connection.close()
+
+
+def test_ssh_sudo_success_returns_result(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def handler(command: str, kwargs: dict[str, object]) -> object:
+        del command, kwargs
+        return _exit_result(0, "active\n", "")
+
+    fake = FakeChannelConnection(handler)
+    target = SshTarget(
+        host=APP_HOST,
+        port=APP_PORT,
+        user=APP_USER,
+        known_hosts=KNOWN_HOSTS_IGNORE,
+        sudo_password=SUDO_SECRET,
+    )
+    connection = _open_connection_with_target(monkeypatch, fake, target)
+    try:
+        result = connection.run(SUDO_COMMAND, sudo=True)
+        assert result.ok
+        assert result.stdout == "active\n"
+    finally:
+        connection.close()

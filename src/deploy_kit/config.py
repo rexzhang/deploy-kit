@@ -59,6 +59,7 @@ __all__ = [
     "ImageRef",
     "PostgresConfigAbc",
     "RegistryConfigAbc",
+    "SystemdConfigAbc",
     "WheelBuildConfigAbc",
     "WheelConfigAbc",
     "WheelDeliveryConfigAbc",
@@ -93,6 +94,40 @@ def _is_positive_number(value: object) -> bool:
         return False
     number = float(value)
     return math.isfinite(number) and number > 0
+
+
+_DIST_NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$")
+
+
+def _normalize_dist_name(value: str) -> str:
+    return value.lower().replace("-", "_").replace(".", "_")
+
+
+def _validate_wheel_dependencies(
+    raw: object,
+    *,
+    dist_name: str,
+    path: str,
+) -> tuple[str, ...]:
+    if not isinstance(raw, (list, tuple)):
+        raise ConfigError(f"{path}: must be an array")
+    dependencies: list[str] = []
+    seen: set[str] = set()
+    primary = _normalize_dist_name(dist_name) if dist_name else ""
+    for index, item in enumerate(raw):
+        item_path = f"{path}[{index}]"
+        if not isinstance(item, str):
+            raise ConfigError(f"{item_path}: must be a string")
+        if not _DIST_NAME_RE.fullmatch(item):
+            raise ConfigError(f"{item_path}: invalid distribution name")
+        normalized = _normalize_dist_name(item)
+        if normalized in seen or (primary and normalized == primary):
+            raise ConfigError(f"{item_path}: duplicate distribution name")
+        seen.add(normalized)
+        dependencies.append(item)
+    if dependencies and not dist_name:
+        raise ConfigError("wheel.build.dist_name: required when dependencies are set")
+    return tuple(dependencies)
 
 
 class DeliveryMode(StrEnum):
@@ -288,12 +323,17 @@ class EnvContainerDeliveryConfigAbc:
 
 
 @dataclass(frozen=True, slots=True)
+class SystemdConfigAbc:
+    unit_dir: str = "/etc/systemd/system"
+    tmp_dir: str = "/tmp"
+
+
+@dataclass(frozen=True, slots=True)
 class WheelDeliveryConfigAbc:
     remote_dir: str = ""
     remote_python: str = "python3"
     venv_path: str = ""
     pip_command: tuple[str, ...] | None = None
-    tmp_dir: str = ""
     pip_args: tuple[str, ...] = ()
     reinstall: ReinstallMode = ReinstallMode.SAME_VERSION
     uninstall_failure: UninstallFailurePolicy = UninstallFailurePolicy.ABORT
@@ -337,6 +377,15 @@ class WheelBuildConfigAbc:
 class WheelConfigAbc:
     build: WheelBuildConfigAbc = field(default_factory=WheelBuildConfigAbc)
     delivery: WheelDeliveryConfigAbc = field(default_factory=WheelDeliveryConfigAbc)
+    dependencies: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        dependencies = _validate_wheel_dependencies(
+            self.dependencies,
+            dist_name=self.build.dist_name,
+            path="wheel.dependencies",
+        )
+        object.__setattr__(self, "dependencies", dependencies)
 
 
 @dataclass(frozen=True, slots=True)
@@ -374,6 +423,7 @@ class EnvConfigAbc(Generic[_TContainer]):
     backups_dir_name: str = "backups"
     postgres: PostgresConfigAbc = field(default_factory=PostgresConfigAbc)
     clickhouse: ClickHouseConfigAbc = field(default_factory=ClickHouseConfigAbc)
+    systemd: SystemdConfigAbc = field(default_factory=SystemdConfigAbc)
     containers: dict[str, _TContainer] = field(default_factory=dict)
     wheel: WheelConfigAbc = field(default_factory=WheelConfigAbc)
     post_deploy_commands: tuple[str, ...] = ()
@@ -907,6 +957,8 @@ def _normalize_env_section(
         }
     if "ssh" in merged:
         merged["ssh"] = _as_table(merged["ssh"], f"{env_path}.ssh")
+    if "systemd" in merged:
+        merged["systemd"] = _as_table(merged["systemd"], f"{env_path}.systemd")
     if "wheel" in merged:
         wheel_data = _as_table(merged["wheel"], f"{env_path}.wheel")
         if "build" in wheel_data:
@@ -914,6 +966,18 @@ def _normalize_env_section(
                 wheel_data["build"],
                 base_dir=base_dir,
                 path=f"{env_path}.wheel.build",
+            )
+        if "dependencies" in wheel_data:
+            build_data = wheel_data.get("build")
+            dist_name = (
+                str(build_data.get("dist_name", ""))
+                if isinstance(build_data, Mapping)
+                else ""
+            )
+            wheel_data["dependencies"] = _validate_wheel_dependencies(
+                wheel_data["dependencies"],
+                dist_name=dist_name,
+                path=f"{env_path}.wheel.dependencies",
             )
         merged["wheel"] = wheel_data
 

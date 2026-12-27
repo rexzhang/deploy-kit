@@ -35,6 +35,7 @@ from deploy_kit.config import (
     PullPolicy,
     RegistryConfigAbc,
     ReinstallMode,
+    SystemdConfigAbc,
     UninstallFailurePolicy,
     WheelBuildConfigAbc,
     WheelConfigAbc,
@@ -64,10 +65,12 @@ from deploy_kit.registry import VersionTagPolicy, prune_tags, prune_version_tags
 from deploy_kit.ssh import RunResult
 from deploy_kit.wheel import (
     UploadedWheel,
+    WheelPlanItem,
     build_wheel,
     deploy_remote_wheel,
     deploy_wheel,
     find_wheel,
+    plan_wheels,
     remote_version,
     upload_wheel,
 )
@@ -450,7 +453,6 @@ repo_dir = ""
 [env.dev.wheel.delivery]
 remote_dir = ""
 venv_path = ""
-tmp_dir = ""
 """,
     )
     project = DeployConfig.from_toml(path, env=DEV_ENV)
@@ -1725,3 +1727,268 @@ def test_pipeline_pull_platform_can_be_disabled() -> None:
         "remote",
         f"docker pull {REGISTRY_HOST}/{REGISTRY_NAMESPACE}/{IMAGE_NAME}",
     ) in executor.calls
+
+
+SYSTEMD_UNIT_DIR = "/srv/systemd/system"
+SYSTEMD_TMP_DIR = "/var/tmp/systemd-units"
+DEPENDENCY_DIST = "cryptoauthlib"
+SECOND_DEPENDENCY_DIST = "helper"
+DEPENDENCY_OLD_WHEEL = "cryptoauthlib-1.0.0-py3-none-any.whl"
+DEPENDENCY_NEW_WHEEL = "cryptoauthlib-1.1.0-py3-none-any.whl"
+DEPENDENCY_TIE_WHEEL = "cryptoauthlib-1.2.0-py3-none-any.whl"
+SECOND_DEPENDENCY_WHEEL = "helper-1.0.0-py3-none-any.whl"
+
+
+def _write_wheel_file(dist_dir: Path, name: str, stamp: float) -> Path:
+    dist_dir.mkdir(parents=True, exist_ok=True)
+    path = dist_dir / name
+    path.write_bytes(b"wheel")
+    os.utime(path, (stamp, stamp))
+    return path
+
+
+def test_config_loads_systemd_defaults_and_overrides(tmp_path: Path) -> None:
+    path = _write_config(
+        tmp_path,
+        f"""
+[env.base.systemd]
+unit_dir = "{SYSTEMD_UNIT_DIR}"
+
+[env.dev.systemd]
+tmp_dir = "{SYSTEMD_TMP_DIR}"
+""",
+    )
+    project = DeployConfig.from_toml(path, env=DEV_ENV)
+    assert isinstance(project.env.systemd, SystemdConfigAbc)
+    assert project.env.systemd.unit_dir == SYSTEMD_UNIT_DIR
+    assert project.env.systemd.tmp_dir == SYSTEMD_TMP_DIR
+    assert SystemdConfigAbc().unit_dir == "/etc/systemd/system"
+    assert SystemdConfigAbc().tmp_dir == "/tmp"
+
+    _write_config(tmp_path, "[env.dev]\n")
+    defaults = DeployConfig.from_toml(path, env=DEV_ENV)
+    assert defaults.env.systemd == SystemdConfigAbc()
+
+
+def test_config_rejects_removed_wheel_tmp_dir_and_invalid_systemd_types(
+    tmp_path: Path,
+) -> None:
+    path = _write_config(
+        tmp_path,
+        f'[env.dev.wheel.delivery]\ntmp_dir = "{SYSTEMD_TMP_DIR}"\n',
+    )
+    with pytest.raises(ConfigError, match=r"env\.dev\.wheel\.delivery\.tmp_dir"):
+        DeployConfig.from_toml(path, env=DEV_ENV)
+
+    _write_config(tmp_path, "[env.dev.systemd]\nunit_dir = 1\n")
+    with pytest.raises(ConfigError, match=r"env\.dev\.systemd\.unit_dir"):
+        DeployConfig.from_toml(path, env=DEV_ENV)
+
+
+def test_config_loads_wheel_dependencies_and_base_override(tmp_path: Path) -> None:
+    path = _write_config(
+        tmp_path,
+        f"""
+[env.base.wheel]
+dependencies = ["{DEPENDENCY_DIST}"]
+
+[env.base.wheel.build]
+dist_name = "{IMAGE_NAME}"
+
+[env.base.wheel.delivery]
+remote_dir = "{REMOTE_DIR}"
+
+[env.dev]
+""",
+    )
+    project = DeployConfig.from_toml(path, env=DEV_ENV)
+    assert project.wheel.dependencies == (DEPENDENCY_DIST,)
+
+    path.write_text(
+        f"""
+[env.base.wheel]
+dependencies = ["{DEPENDENCY_DIST}"]
+
+[env.base.wheel.build]
+dist_name = "{IMAGE_NAME}"
+
+[env.dev.wheel]
+dependencies = ["{SECOND_DEPENDENCY_DIST}"]
+""",
+        encoding="utf-8",
+    )
+    overridden = DeployConfig.from_toml(path, env=DEV_ENV)
+    assert overridden.wheel.dependencies == (SECOND_DEPENDENCY_DIST,)
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    (
+        (
+            '[env.dev.wheel]\ndependencies = "x"\n',
+            r"env\.dev\.wheel\.dependencies",
+        ),
+        (
+            '[env.dev.wheel]\ndependencies = [""]\n',
+            r"env\.dev\.wheel\.dependencies\[0\]",
+        ),
+        (
+            '[env.dev.wheel]\ndependencies = ["bad name"]\n',
+            r"env\.dev\.wheel\.dependencies\[0\]",
+        ),
+        (
+            f'[env.dev.wheel]\ndependencies = ["foo-bar", "foo_bar"]\n'
+            f'[env.dev.wheel.build]\ndist_name = "{IMAGE_NAME}"\n',
+            r"env\.dev\.wheel\.dependencies\[1\]",
+        ),
+        (
+            f'[env.dev.wheel]\ndependencies = ["{IMAGE_NAME}"]\n'
+            f'[env.dev.wheel.build]\ndist_name = "{IMAGE_NAME}"\n',
+            r"env\.dev\.wheel\.dependencies\[0\]",
+        ),
+        (
+            '[env.dev.wheel]\ndependencies = ["copied"]\n',
+            r"wheel\.build\.dist_name",
+        ),
+    ),
+)
+def test_config_rejects_invalid_wheel_dependencies(
+    tmp_path: Path,
+    content: str,
+    expected: str,
+) -> None:
+    path = _write_config(tmp_path, content)
+    with pytest.raises(ConfigError, match=expected):
+        DeployConfig.from_toml(path, env=DEV_ENV)
+
+
+def test_wheel_dependencies_direct_construction_validates() -> None:
+    assert WheelConfigAbc().dependencies == ()
+    config = WheelConfigAbc(
+        build=WheelBuildConfigAbc(dist_name=IMAGE_NAME),
+        dependencies=[DEPENDENCY_DIST],  # type: ignore[arg-type]
+    )
+    assert config.dependencies == (DEPENDENCY_DIST,)
+    bad_cases = (
+        (WheelBuildConfigAbc(dist_name=IMAGE_NAME), ("",)),
+        (WheelBuildConfigAbc(dist_name=IMAGE_NAME), ("bad name",)),
+        (
+            WheelBuildConfigAbc(dist_name=IMAGE_NAME),
+            ("foo-bar", "foo_bar"),
+        ),
+        (WheelBuildConfigAbc(dist_name="demo-pkg"), ("demo_pkg",)),
+        (WheelBuildConfigAbc(dist_name=""), ("copied",)),
+    )
+    for build, dependencies in bad_cases:
+        with pytest.raises(ConfigError):
+            WheelConfigAbc(build=build, dependencies=dependencies)
+
+
+def _plan_wheel_config(
+    *,
+    repo_dir: Path | None = None,
+    dependencies: tuple[str, ...] = (DEPENDENCY_DIST, SECOND_DEPENDENCY_DIST),
+    delivery: WheelDeliveryConfig | None = None,
+) -> WheelConfig:
+    return WheelConfig(
+        build=WheelBuildConfig(dist_name=IMAGE_NAME, repo_dir=repo_dir),
+        delivery=delivery
+        or WheelDeliveryConfig(
+            remote_dir=REMOTE_DIR,
+            pip_command=("python3", "-m", "pip"),
+        ),
+        dependencies=dependencies,
+    )
+
+
+def test_plan_wheels_orders_dependencies_and_selects_latest(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    dist = repo / "dist"
+    dep_old = _write_wheel_file(dist, DEPENDENCY_OLD_WHEEL, 1000)
+    _write_wheel_file(dist, DEPENDENCY_NEW_WHEEL, 2000)
+    dep_tie = _write_wheel_file(dist, DEPENDENCY_TIE_WHEEL, 2000)
+    second = _write_wheel_file(dist, SECOND_DEPENDENCY_WHEEL, 1500)
+    _write_wheel_file(dist, "demo-0.9.0-py3-none-any.whl", 1000)
+    primary = _write_wheel_file(dist, WHEEL_NAME, 3000)
+    _write_wheel_file(dist, "broken.whl", 9999)
+    (dist / "helper-9.9.9-py3-none-any.whl").mkdir()
+    (dist / "not-a-wheel.txt").write_text("ignored", encoding="utf-8")
+
+    config = _plan_wheel_config(repo_dir=repo)
+    plan = plan_wheels(config, repo_root=tmp_path)
+    assert [type(item) for item in plan] == [WheelPlanItem] * 3
+    assert [item.config.build.dist_name for item in plan] == [
+        DEPENDENCY_DIST,
+        SECOND_DEPENDENCY_DIST,
+        IMAGE_NAME,
+    ]
+    assert [item.wheel for item in plan] == [dep_tie, second, primary]
+    assert all(item.wheel.is_file() for item in plan)
+    assert all(isinstance(item.config, WheelConfig) for item in plan)
+    assert all(item.config.dependencies == () for item in plan)
+    assert all(item.config.delivery is config.delivery for item in plan)
+    assert all(item.config.build.repo_dir == repo for item in plan)
+    assert dep_old.exists()
+
+
+def test_plan_wheels_uses_repo_root_when_repo_dir_missing(tmp_path: Path) -> None:
+    dist = tmp_path / "dist"
+    dep = _write_wheel_file(dist, DEPENDENCY_NEW_WHEEL, 1000)
+    primary = _write_wheel_file(dist, WHEEL_NAME, 2000)
+    config = _plan_wheel_config(dependencies=(DEPENDENCY_DIST,))
+    plan = plan_wheels(config, repo_root=tmp_path)
+    assert [item.wheel for item in plan] == [dep, primary]
+
+
+def test_plan_wheels_missing_and_invalid_config_fail_locally(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    dist = repo / "dist"
+    primary = _write_wheel_file(dist, WHEEL_NAME, 1000)
+    config = _plan_wheel_config(repo_dir=repo, dependencies=(DEPENDENCY_DIST,))
+    with pytest.raises(ConfigError) as missing:
+        plan_wheels(config, repo_root=tmp_path)
+    message = str(missing.value)
+    assert DEPENDENCY_DIST in message and "no wheel matches" in message
+    assert missing.value.__cause__ is None
+
+    only_primary = _plan_wheel_config(repo_dir=repo, dependencies=())
+    assert plan_wheels(only_primary, repo_root=tmp_path)[0].wheel == primary
+
+    invalid_delivery = _plan_wheel_config(
+        repo_dir=repo,
+        dependencies=(DEPENDENCY_DIST,),
+        delivery=WheelDeliveryConfig(remote_dir=""),
+    )
+    with pytest.raises(ConfigError, match=rf"wheel package {DEPENDENCY_DIST}") as bad:
+        plan_wheels(invalid_delivery, repo_root=tmp_path)
+    assert "remote_dir" in str(bad.value)
+
+    invalid_primary = WheelConfigAbc(
+        build=WheelBuildConfigAbc(dist_name="bad name"),
+        delivery=WheelDeliveryConfig(remote_dir=REMOTE_DIR, pip_command=("pip",)),
+    )
+    with pytest.raises(ConfigError, match="invalid distribution name"):
+        plan_wheels(invalid_primary, repo_root=tmp_path)
+
+
+def test_deploy_wheel_rejects_unexpanded_dependencies_before_put(
+    tmp_path: Path,
+) -> None:
+    wheel = _write_wheel_file(tmp_path, WHEEL_NAME, 1000)
+    config = WheelConfigAbc(
+        build=WheelBuildConfigAbc(dist_name=IMAGE_NAME),
+        delivery=WheelDeliveryConfig(
+            remote_dir=REMOTE_DIR,
+            pip_command=("python3", "-m", "pip"),
+        ),
+        dependencies=(DEPENDENCY_DIST,),
+    )
+    ssh = FakeSsh()
+    with pytest.raises(ConfigError, match=r"wheel\.dependencies"):
+        deploy_wheel(ssh, wheel, config, executor=CommandExecutor(tmp_path))
+    assert ssh.puts == []
+    assert ssh.runs == []

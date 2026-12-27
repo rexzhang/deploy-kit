@@ -8,10 +8,16 @@ import subprocess
 import sys
 import uuid
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
-from deploy_kit.config import ReinstallMode, UninstallFailurePolicy, WheelConfigAbc
+from deploy_kit.config import (
+    _DIST_NAME_RE,
+    ReinstallMode,
+    UninstallFailurePolicy,
+    WheelConfigAbc,
+    _normalize_dist_name,
+)
 from deploy_kit.errors import CommandError, ConfigError
 from deploy_kit.execution import Executor
 from deploy_kit.ssh import RunResult, SshSession
@@ -19,10 +25,12 @@ from deploy_kit.systemd import require_active
 
 __all__ = [
     "UploadedWheel",
+    "WheelPlanItem",
     "build_wheel",
     "deploy_remote_wheel",
     "deploy_wheel",
     "find_wheel",
+    "plan_wheels",
     "remote_version",
     "upload_wheel",
 ]
@@ -35,18 +43,34 @@ class UploadedWheel:
     version: str
 
 
+@dataclass(frozen=True, slots=True)
+class WheelPlanItem:
+    config: WheelConfigAbc
+    wheel: Path
+
+
 def _normalize_dist(value: str) -> str:
-    return value.lower().replace("-", "_").replace(".", "_")
+    return _normalize_dist_name(value)
 
 
 def _require_dist_name(config: WheelConfigAbc) -> str:
     dist_name = config.build.dist_name
     if not dist_name:
         raise ConfigError("wheel.build.dist_name: required")
+    if not _DIST_NAME_RE.fullmatch(dist_name):
+        raise ConfigError("wheel.build.dist_name: invalid distribution name")
     return dist_name
 
 
+def _require_plan_expanded(config: WheelConfigAbc) -> None:
+    if config.dependencies:
+        raise ConfigError(
+            "wheel.dependencies: expand with plan_wheels before deploying"
+        )
+
+
 def _require_upload_config(config: WheelConfigAbc) -> str:
+    _require_plan_expanded(config)
     dist_name = _require_dist_name(config)
     if not config.delivery.remote_dir:
         raise ConfigError("wheel.delivery.remote_dir: required")
@@ -54,6 +78,7 @@ def _require_upload_config(config: WheelConfigAbc) -> str:
 
 
 def _require_install_config(config: WheelConfigAbc) -> tuple[str, list[str]]:
+    _require_plan_expanded(config)
     dist_name = _require_dist_name(config)
     return dist_name, _pip_prefix(config)
 
@@ -67,16 +92,67 @@ def _wheel_identity(wheel: Path) -> tuple[str, str]:
 
 
 def find_wheel(dist_dir: Path, pattern: str, *, dist_name: str | None = None) -> Path:
-    matches = sorted(dist_dir.glob(pattern), key=lambda path: path.stat().st_mtime)
-    if dist_name is not None:
-        matches = [
-            path
-            for path in matches
-            if _normalize_dist(_wheel_identity(path)[0]) == _normalize_dist(dist_name)
-        ]
+    try:
+        paths = list(dist_dir.glob(pattern))
+    except OSError:
+        raise ConfigError(f"{dist_dir}: failed to scan wheels") from None
+    matches: list[tuple[float, str, Path]] = []
+    for path in paths:
+        if path.suffix != ".whl" or not path.is_file():
+            continue
+        try:
+            dist, _ = _wheel_identity(path)
+            stamp = path.stat().st_mtime
+        except (ConfigError, OSError):
+            continue
+        if dist_name is not None and _normalize_dist(dist) != _normalize_dist(
+            dist_name
+        ):
+            continue
+        matches.append((stamp, path.name, path))
     if not matches:
-        raise ConfigError(f"{dist_dir}: no wheel matches {pattern}")
-    return matches[-1]
+        detail = f"{dist_dir}: no wheel matches {pattern}"
+        if dist_name is not None:
+            detail = f"{detail} for {dist_name}"
+        raise ConfigError(detail)
+    matches.sort(key=lambda item: (item[0], item[1]))
+    return matches[-1][2]
+
+
+def _resolve_wheel_configs(config: WheelConfigAbc) -> tuple[WheelConfigAbc, ...]:
+    configs: list[WheelConfigAbc] = []
+    for dependency in config.dependencies:
+        configs.append(
+            replace(
+                config,
+                build=replace(config.build, dist_name=dependency),
+                dependencies=(),
+            )
+        )
+    primary = replace(config, dependencies=()) if config.dependencies else config
+    configs.append(primary)
+    return tuple(configs)
+
+
+def plan_wheels(
+    config: WheelConfigAbc,
+    *,
+    repo_root: Path,
+    pattern: str = "*.whl",
+) -> tuple[WheelPlanItem, ...]:
+    dist_dir = (config.build.repo_dir or Path(repo_root)) / "dist"
+    items: list[WheelPlanItem] = []
+    for entry in _resolve_wheel_configs(config):
+        dist_name = entry.build.dist_name
+        try:
+            _require_upload_config(entry)
+            _require_install_config(entry)
+            wheel = find_wheel(dist_dir, pattern, dist_name=dist_name)
+        except ConfigError as exc:
+            label = dist_name or "primary"
+            raise ConfigError(f"wheel package {label}: {exc}") from None
+        items.append(WheelPlanItem(entry, wheel))
+    return tuple(items)
 
 
 def build_wheel(

@@ -17,13 +17,13 @@ deploy-kit @ git+https://git.example/org/deploy-kit.git@<commit-sha>
 ## 模块
 
 - `errors`：公共异常层级；所有公开异常继承 `DeployError` 且仅由本模块导出
-- `ssh`：同步 SSH/SFTP 门面、并发命令、文件下载上传与流式传输
+- `ssh`：同步 SSH/SFTP 门面、并发命令、文件下载上传与流式传输；sudo 认证失败映射为 `SshAuthError`
 - `execution`：脱敏执行器、原始结果边界、统一项目运行器助手（`run_local`、`run_local_warn`、`run_checked`、`run_warn`、`remote_output`）与 `say_it` 里程碑输出
-- `config`：`deploy.toml` 嵌套配置模型（`*ConfigAbc` 基类 + 项目 `DeployConfig`）、`DeployConfigAbc.from_toml` 加载、`ImageRef`、严格校验与命令模板；提供 `DeployEnv`、`PullPolicy`、`ReinstallMode`、`UninstallFailurePolicy` 等策略枚举，`EnvConfigAbc` 内嵌 `WheelConfigAbc` 与 `PostgresConfigAbc`/`ClickHouseConfigAbc` 配置基类，以及承载项目/环境/容器与备份上下文的运行时 `DeploymentContext`
+- `config`：`deploy.toml` 嵌套配置模型（`*ConfigAbc` 基类 + 项目 `DeployConfig`）、`DeployConfigAbc.from_toml` 加载、`ImageRef`、严格校验与命令模板；提供 `DeployEnv`、`PullPolicy`、`ReinstallMode`、`UninstallFailurePolicy` 等策略枚举，`EnvConfigAbc` 内嵌 `SystemdConfigAbc`、`WheelConfigAbc` 与 `PostgresConfigAbc`/`ClickHouseConfigAbc` 配置基类，以及承载项目/环境/容器与备份上下文的运行时 `DeploymentContext`
 - `registry`：镜像引用、Registry v2 读写与安全清理 tag；`VersionTagPolicy` 负责环境前缀版本 tag 的格式化、筛选与保留策略，`prune_version_tags` 清理过期版本 tag 并保护滚动 tag
 - `docker`：容器规格、镜像构建/交付、状态观测与共享 Docker 命令/标签常量；`list_local_image_tags`/`remove_local_image_tags` 封装本机镜像 tag 查询与删除，`stop_containers` 并发停止容器并返回逐容器结果
-- `wheel`：wheel 构建、上传、安装与版本校验；上传超时由 `WheelDeliveryConfigAbc.upload_timeout` 配置
-- `systemd`：单元安装、重载与服务动作
+- `wheel`：wheel 构建、上传、安装与版本校验；`WheelConfigAbc.dependencies` 声明先于主包安装的同批 wheel，`plan_wheels` 在连接前校验配置并按依赖顺序选择本地最新 wheel；上传超时由 `WheelDeliveryConfigAbc.upload_timeout` 配置
+- `systemd`：单元校验与整批安装（`validate_units`、`install_units`）、重载、服务动作与运行中服务的暂停恢复原语（`pause_services`、`resume_services`、`services_paused`）；服务选择、标签和提示由调用方提供
 - `pipeline`：可组合的构建/交付/部署阶段
 - `clickhouse`：ClickHouse 整库备份、归档/清单校验、恢复预检与显式恢复；使用 `env`、`ClickHouseTableKind` 与 `ClickHouseRestoreMode` 表达配置与恢复模式，通过 `ClickHouseSession`、`ClickHouseQueryResult`、`RawClickHouseClient` 协议注入驱动
 - `paths`、`envfile`、`postgres`：远端路径、环境文件与 PostgreSQL 整库备份恢复（含 fresh-target 恢复和备份文件上下传）；PostgreSQL 提供 `BackupManifest`（内嵌 `DatabaseIdentity` 与 `BackupArchive`）、`BackupToc`、`LoadedBackup`、`RestorePreflight` 等模型，helper 使用 `PostgresConfigAbc` 与 `DeploymentContext`
@@ -34,11 +34,11 @@ deploy-kit @ git+https://git.example/org/deploy-kit.git@<commit-sha>
 
 ## 共享默认值与常量
 
-`config` 导出跨项目容器默认值 `DEFAULT_CONTAINER_ENV_FILE = "container.env"`、`DEFAULT_CONTAINER_NETWORK = "server"`、`DEFAULT_CONTAINER_PLATFORM = "linux/amd64"`、`DEFAULT_CONTAINER_RESTART_POLICY = "unless-stopped"`，并作为 `EnvConfigAbc`、`EnvContainerConfigAbc`、`ContainerSpec` 和 `DeploymentContext` 的默认值。`docker` 导出 `DOCKER_PULL_CMD`、`DOCKER_BUILD_CMD`、`WATCHTOWER_DISABLE_LABEL`。配置字段有明确默认值时不必声明为 Optional，避免把“某个仓库未使用”编码成 `None`。`config` 同时导出共享镜像默认值 `DEFAULT_BASE_IMAGE = "python:3.15-alpine"`、`DEFAULT_PG_IMAGE = "postgres:18-alpine"`。
+`config` 导出跨项目容器默认值 `DEFAULT_CONTAINER_ENV_FILE = "container.env"`、`DEFAULT_CONTAINER_NETWORK = "server"`、`DEFAULT_CONTAINER_PLATFORM = "linux/amd64"`、`DEFAULT_CONTAINER_RESTART_POLICY = "unless-stopped"`，并作为 `EnvConfigAbc`、`EnvContainerConfigAbc`、`ContainerSpec` 和 `DeploymentContext` 的默认值。`docker` 导出 `DOCKER_PULL_CMD`、`DOCKER_BUILD_CMD`、`WATCHTOWER_DISABLE_LABEL`。配置字段有明确默认值时不必声明为 Optional，避免把“某个仓库未使用”编码成 `None`。`config` 同时导出共享镜像默认值 `DEFAULT_BASE_IMAGE = "python:3.15-alpine"`、`DEFAULT_PG_IMAGE = "postgres:18-alpine"`。`SystemdConfigAbc` 的 `unit_dir` 默认 `/etc/systemd/system`，`tmp_dir` 默认 `/tmp`。
 
 ## 配置模型继承约定
 
-`DeployConfigAbc.from_toml()` 通过运行时 `get_type_hints()` 读取调用类（如项目 `DeployConfig`）的字段注解，再由 `dataclass_wizard.fromdict` 实例化配置；字段使用的类型来自字段注解本身，不会根据泛型参数或同名子类推断。指定 `env` 时只加载并校验该环境；未传 `env` 且只有一个具名环境时自动选中，否则报错并列出可用环境。`env` 保存选中的单个环境对象；`registry`、`image_ref` 与 `image_full_name` 基于顶层 `[container.registry]` 计算，wheel 配置唯一位于选中环境的 `env.wheel`（TOML `[env.<env>.wheel.build]` 与 `[env.<env>.wheel.delivery]`），`ssh_target` 从环境 SSH 配置派生；`container_name()` 与 `deployment_context_for()` 提供环境相关的命名与运行时上下文，`DeploymentContext.env_name` 保存环境名字符串。`from_toml` 不接受 `name` 覆盖参数。
+`DeployConfigAbc.from_toml()` 通过运行时 `get_type_hints()` 读取调用类（如项目 `DeployConfig`）的字段注解，再由 `dataclass_wizard.fromdict` 实例化配置；字段使用的类型来自字段注解本身，不会根据泛型参数或同名子类推断。指定 `env` 时只加载并校验该环境；未传 `env` 且只有一个具名环境时自动选中，否则报错并列出可用环境。`env` 保存选中的单个环境对象；`registry`、`image_ref` 与 `image_full_name` 基于顶层 `[container.registry]` 计算，wheel 配置唯一位于选中环境的 `env.wheel`（TOML `[env.<env>.wheel.build]`、`[env.<env>.wheel.delivery]` 与 `[env.<env>.wheel].dependencies`），systemd 配置位于 `[env.<env>.systemd]`，`ssh_target` 从环境 SSH 配置派生；`container_name()` 与 `deployment_context_for()` 提供环境相关的命名与运行时上下文，`DeploymentContext.env_name` 保存环境名字符串。`from_toml` 不接受 `name` 覆盖参数。
 
 - `*ConfigAbc` 是带默认值的具体 dataclass 基类，可直接实例化和加载。仓库不需要某字段的项目行为时，可以直接使用基类，不定义空的 `*Config` 子类；需要新增字段、修改默认值或收窄嵌套类型时，定义具体子类，并在包含它的配置类中用该子类重新声明字段。
 - 字段未在具体类中重新声明时，沿用基类注解和基类默认值。上层字段注解为基类时，加载结果也是基类实例；要得到项目具体子类，需在各层配置类中逐层声明对应字段，否则子类新增字段不会被映射。
