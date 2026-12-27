@@ -16,7 +16,7 @@
 
 必须重新声明的情况：
 
-- 泛型字段具体化（例如 `EnvConfig.containers`、`DeployConfig.env`）；重新声明后 dataclass 会丢失基类默认值，必须同时重复 `field(default_factory=dict)`，否则字段变成必填。
+- 泛型字段具体化（例如 `EnvConfig.containers`、`DeployConfig.env`）；`containers` 重新声明时需重复 `field(default_factory=dict)`，`DeployConfig.env` 声明为单个具体环境类型并提供 `field(default_factory=<EnvConfig>)`，否则字段变成必填。
 - 修改默认值（例如 `base_image`、`prune`、项目名称）；若基类字段带 metadata（`choices`、`port`、`positive` 等），必须用 `field(default=..., metadata=...)` 一并保留，否则校验丢失。
 - 嵌套字段改为项目具体子类（例如 `ContainerConfig.build`、`DeployConfig.container`），否则加载结果是基类实例。
 - 项目新增字段必须写在具体配置类中。

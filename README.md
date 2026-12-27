@@ -34,13 +34,13 @@ deploy-kit @ git+https://git.example/org/deploy-kit.git@<commit-sha>
 
 ## 配置模型继承约定
 
-`DeployConfigAbc.from_toml()` 通过运行时 `get_type_hints()` 读取调用类（如项目 `DeployConfig`）的字段注解，再由 `dataclass_wizard.fromdict` 实例化配置；字段使用的类型来自字段注解本身，不会根据泛型参数或同名子类推断。指定 `env` 时只加载并校验该环境；`env=None` 时加载全部环境。`active_env_name`、`active_env`、`active_registry`、`image_ref` 与 `image_full_name` 是选中环境的按需属性，映射为空或包含多个环境时访问选中环境属性会报错；`get_env()` 与 `resolve_registry()` 也支持显式环境访问。
+`DeployConfigAbc.from_toml()` 通过运行时 `get_type_hints()` 读取调用类（如项目 `DeployConfig`）的字段注解，再由 `dataclass_wizard.fromdict` 实例化配置；字段使用的类型来自字段注解本身，不会根据泛型参数或同名子类推断。指定 `env` 时只加载并校验该环境；未传 `env` 且只有一个具名环境时自动选中，否则报错并列出可用环境。`env` 保存选中的单个环境对象；`registry`、`ssh_target`、`image_ref` 与 `image_full_name` 是按需计算的派生属性，`container_name()` 与 `deployment_context_for()` 提供环境相关的命名与运行时上下文。
 
 - `*ConfigAbc` 是带默认值的具体 dataclass 基类，可直接实例化和加载。仓库不需要某字段的项目行为时，可以直接使用基类，不定义空的 `*Config` 子类；需要新增字段、修改默认值或收窄嵌套类型时，定义具体子类，并在包含它的配置类中用该子类重新声明字段。
 - 字段未在具体类中重新声明时，沿用基类注解和基类默认值。上层字段注解为基类时，加载结果也是基类实例；要得到项目具体子类，需在各层配置类中逐层声明对应字段，否则子类新增字段不会被映射。
-- 泛型参数只用于静态类型检查，运行时 `get_type_hints()` 不会替换 `TypeVar`。`DeployConfig.env` 必须声明为 `dict[str, EnvConfig]`；使用容器配置时，具体 `EnvConfig` 必须声明 `containers: dict[str, EnvContainerConfig]`（或对应的项目容器类），否则加载会报注解类型错误。
+- 泛型参数只用于静态类型检查，运行时 `get_type_hints()` 不会替换 `TypeVar`。`DeployConfig.env` 必须声明为具体环境配置类型（如 `EnvConfig`）并提供默认工厂；`DeployConfigAbc.env` 本身没有基类默认值。使用容器配置时，具体 `EnvConfig` 必须声明 `containers: dict[str, EnvContainerConfig]`（或对应的项目容器类），否则加载会报注解类型错误。
 - 基类已有字段且项目不改变类型、默认值或行为时无需重复声明；项目新增字段（如 `db`、`roles`）或修改默认值时必须在具体类中声明。
-- 零参数派生值优先作为配置对象属性按需计算，带调用参数的行为使用方法；属性保持惰性校验，不把仅因项目不使用的配置成员声明为 Optional。
+- 零参数派生值优先作为配置对象属性按需计算，带调用参数的行为使用方法（如 `deployment_context_for()`）；属性保持惰性校验，不把仅因项目不使用的配置成员声明为 Optional。
 - `ImageRef` 定义在 `deploy_kit.config`；`deploy_kit.docker` 与 `deploy_kit.registry` 导入并导出同一类。
 
 ## 验证

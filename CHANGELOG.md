@@ -3,6 +3,9 @@
 ## Next
 
 - Breaking change:
+    - refactor(config)!: collapse DeployConfig to a single selected environment
+        - Replace the env mapping and active_env/get_env/resolve_registry accessors with a single selected env object, rename active_registry to registry, and select a lone environment automatically when from_toml env is omitted
+        - Move ssh_target, container_name and deployment_context_for onto DeployConfigAbc; remove env string parameters from pipeline build_env and deploy_env
     - refactor(config)!: rename deployment stage naming to env
         - Rename DeployStage to DeployEnv and StageConfig to EnvConfig, update ProjectConfig envs/env, load_config env keyword, pipeline env helpers, container for_env, template {env} placeholder and PostgreSQL env fields
         - Keep deploy.toml [env.*] tables, CLI --env, backup manifest STAGE wire key and staged restore terminology unchanged

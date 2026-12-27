@@ -89,16 +89,13 @@ def _emit(callback: Milestone | None, event: str) -> None:
 
 def build_env(
     project: DeployConfigAbc[Any],
-    env: str,
     *,
     executor: Executor,
     extra_build_args: Mapping[str, str] | None = None,
     extra_tags: Sequence[ImageRef] = (),
     on_milestone: Milestone | None = None,
 ) -> ImageRef:
-    project.get_env(env)
-    registry = project.resolve_registry(env)
-    image = ImageRef.for_env(registry, env)
+    image = ImageRef.for_env(project.registry, project.env.name)
     build_image(
         project.container.build,
         image,
@@ -174,10 +171,9 @@ def _render(
 
 def _build_env_plan(
     project: DeployConfigAbc[Any],
-    env: str,
     image: ImageRef,
 ) -> _EnvPlan:
-    config = project.get_env(env)
+    config = project.env
     behaviour = _delivery_behaviour(config)
     pull = behaviour.pull and config.container_delivery.remote_pull
     specs = (
@@ -204,7 +200,7 @@ def _build_env_plan(
     )
     target = config.to_ssh_target() if needs_remote else None
     if needs_remote and target is None:
-        raise ConfigError(f"env.{env}: SSH target is required")
+        raise ConfigError(f"env.{config.name}: SSH target is required")
     return _EnvPlan(
         project=project,
         config=config,
@@ -242,14 +238,13 @@ def _execute_env_command(
 
 def deploy_env(
     project: DeployConfigAbc[Any],
-    env: str,
     image: ImageRef,
     *,
     executor: Executor,
     connect: Callable[[SshTarget], SshSession] = SshConnection,
     on_milestone: Milestone | None = None,
 ) -> None:
-    plan = _build_env_plan(project, env, image)
+    plan = _build_env_plan(project, image)
     if plan.behaviour.push:
         push_image(image, executor=executor)
         _emit(on_milestone, "push")

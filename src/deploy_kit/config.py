@@ -5,7 +5,7 @@ import re
 import shlex
 import tomllib
 import types
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import (
     MISSING,
     dataclass,
@@ -190,6 +190,10 @@ class ClickHouseConfigAbc:
     restore_timeout: float = field(default=7200.0, metadata={"positive": True})
 
 
+def _deployment_container_name(app_name: str, env: str, role: str) -> str:
+    return f"{app_name}-{env}-{role}"
+
+
 @dataclass(frozen=True, slots=True)
 class DeploymentContext:
     app_name: str
@@ -202,7 +206,7 @@ class DeploymentContext:
     backups_dir_name: str = "backups"
 
     def container_name(self, role: str) -> str:
-        return f"{self.app_name}-{self.env}-{role}"
+        return _deployment_container_name(self.app_name, self.env, role)
 
 
 @dataclass(frozen=True, slots=True)
@@ -385,10 +389,10 @@ def _registry_is_empty(registry: RegistryConfigAbc) -> bool:
 
 @dataclass(frozen=True, slots=True)
 class DeployConfigAbc(Generic[_TEnv]):
+    env: _TEnv
     name: str = ""
     container: ContainerConfigAbc = field(default_factory=ContainerConfigAbc)
     wheel: WheelConfigAbc = field(default_factory=WheelConfigAbc)
-    env: dict[str, _TEnv] = field(default_factory=dict)
 
     @classmethod
     def from_toml(
@@ -401,43 +405,9 @@ class DeployConfigAbc(Generic[_TEnv]):
         """Load deploy.toml into this concrete configuration class."""
         return _load_config(cls, path, name=name, env=env)
 
-    def _selected_env(self) -> tuple[str, _TEnv]:
-        if len(self.env) != 1:
-            raise ConfigError("env: expected exactly one selected environment")
-        return next(iter(self.env.items()))
-
     @property
-    def active_env_name(self) -> str:
-        return self._selected_env()[0]
-
-    @property
-    def active_env(self) -> _TEnv:
-        return self._selected_env()[1]
-
-    @property
-    def active_registry(self) -> RegistryConfigAbc:
-        return self.resolve_registry(self.active_env_name)
-
-    @property
-    def image_ref(self) -> ImageRef:
-        return ImageRef.for_env(self.active_registry, self.active_env_name)
-
-    @property
-    def image_full_name(self) -> str:
-        return self.image_ref.full_name()
-
-    def get_env(self, name: str) -> _TEnv:
-        try:
-            return self.env[name]
-        except KeyError:
-            available = ", ".join(sorted(self.env)) or "(none)"
-            raise ConfigError(
-                f"env.{name}: unknown env; available: {available}"
-            ) from None
-
-    def resolve_registry(self, env: str) -> RegistryConfigAbc:
-        selected = self.get_env(env)
-        env_registry = selected.container_registry
+    def registry(self) -> RegistryConfigAbc:
+        env_registry = self.env.container_registry
         registry = (
             env_registry
             if not _registry_is_empty(env_registry)
@@ -447,6 +417,39 @@ class DeployConfigAbc(Generic[_TEnv]):
             raise ConfigError("container.registry: required")
         registry.require_components()
         return registry
+
+    @property
+    def image_ref(self) -> ImageRef:
+        return ImageRef.for_env(self.registry, self.env.name)
+
+    @property
+    def image_full_name(self) -> str:
+        return self.image_ref.full_name()
+
+    @property
+    def ssh_target(self) -> SshTarget:
+        target = self.env.to_ssh_target()
+        if target is None:
+            raise ConfigError(f"env.{self.env.name}.ssh.host: required")
+        return target
+
+    def container_name(self, role: str) -> str:
+        return _deployment_container_name(self.name, self.env.name, role)
+
+    def deployment_context_for(
+        self, application_containers: Sequence[str] = ()
+    ) -> DeploymentContext:
+        env = self.env
+        return DeploymentContext(
+            app_name=self.name,
+            env=env.name,
+            workpath=env.workpath,
+            network=env.container_network,
+            env_file=env.container_env_file,
+            application_containers=tuple(application_containers),
+            backups_path=env.backups_path,
+            backups_dir_name=env.backups_dir_name,
+        )
 
 
 def _error(path: str, reason: str) -> ConfigError:
@@ -644,7 +647,13 @@ def _validate_value(
     raise _error(path, "invalid field type")
 
 
-def _validate_dataclass(cls: type[Any], value: object, path: str) -> None:
+def _validate_dataclass(
+    cls: type[Any],
+    value: object,
+    path: str,
+    *,
+    skip: frozenset[str] = frozenset(),
+) -> None:
     if not isinstance(value, Mapping):
         raise _error(path, "must be a table")
     hints = get_type_hints(cls)
@@ -654,6 +663,8 @@ def _validate_dataclass(cls: type[Any], value: object, path: str) -> None:
             raise _error(f"{path}.{raw_key}", "unknown key")
     mapping: Mapping[object, object] = value
     for item in fields(cls):
+        if item.name in skip:
+            continue
         if item.name in mapping:
             field_value = mapping[item.name]
             choices_raw = item.metadata.get("choices")
@@ -689,14 +700,14 @@ def _from_mapping(cls: type[_T], values: object, path: str) -> _T:
         raise _error(path, "invalid field type") from None
 
 
-def _validate_env_mapping_annotation(annotation: object) -> None:
-    origin = get_origin(annotation)
-    args = get_args(annotation)
-    if origin not in (dict, Mapping) or len(args) != 2:
-        raise ConfigError("deploy.env: must be a mapping field")
-    value_type = args[1]
-    if not (isinstance(value_type, type) and is_dataclass(value_type)):
-        raise ConfigError("deploy.env: invalid environment config type")
+def _env_config_type(annotation: object) -> type[EnvConfigAbc[Any]]:
+    if (
+        isinstance(annotation, type)
+        and is_dataclass(annotation)
+        and issubclass(annotation, EnvConfigAbc)
+    ):
+        return annotation
+    raise ConfigError("deploy.env: invalid environment config type")
 
 
 def _deep_merge(base: dict[str, Any], overlay: Mapping[str, Any]) -> dict[str, Any]:
@@ -796,8 +807,8 @@ def _load_config(
     root = _read_toml(config_path)
     hints = get_type_hints(config_cls)
     if "env" not in hints:
-        raise ConfigError("deploy.env: required mapping field")
-    _validate_env_mapping_annotation(hints["env"])
+        raise ConfigError("deploy.env: required environment config field")
+    env_cls = _env_config_type(hints["env"])
     field_names = frozenset(item.name for item in fields(config_cls))
     _reject_unknown(root, field_names, "deploy")
     base_dir = config_path.resolve().parent
@@ -834,46 +845,53 @@ def _load_config(
         if env == "base" or env not in env_table:
             available = ", ".join(sorted(env_names)) or "(none)"
             raise ConfigError(f"env.{env}: unknown env; available: {available}")
-        env_names = [env]
-    envs: dict[str, object] = {}
-    for env_name in env_names:
-        section = _as_table(env_table[env_name], f"env.{env_name}")
-        merged = _deep_merge(dict(base_table), section)
-        merged["name"] = env_name
-        if "containers" in merged:
-            containers_raw = _as_table(
-                merged["containers"], f"env.{env_name}.containers"
-            )
-            normalized_containers: dict[str, object] = {}
-            for container_name, raw_container in containers_raw.items():
-                normalized_containers[container_name] = _normalize_container(
-                    container_name,
-                    raw_container,
-                    f"env.{env_name}.containers.{container_name}",
-                )
-            merged["containers"] = normalized_containers
-        if "ssh" in merged:
-            merged["ssh"] = _as_table(merged["ssh"], f"env.{env_name}.ssh")
-        if "wheel_build" in merged:
-            env_wheel_build_table = _as_table(
-                merged.pop("wheel_build"), f"env.{env_name}.wheel_build"
-            )
-        else:
-            env_wheel_build_table = {}
-        if "wheel_delivery" in merged:
-            env_wheel_delivery_table = _as_table(
-                merged.pop("wheel_delivery"), f"env.{env_name}.wheel_delivery"
-            )
-        else:
-            env_wheel_delivery_table = {}
-        effective_build = _deep_merge(top_wheel_build, env_wheel_build_table)
-        effective_delivery = _deep_merge(top_wheel_delivery, env_wheel_delivery_table)
-        merged["wheel_build"] = _normalize_wheel_build(
-            effective_build, base_dir=base_dir, path=f"env.{env_name}.wheel_build"
+        selected_env = env
+    elif len(env_names) == 1:
+        selected_env = env_names[0]
+    else:
+        available = ", ".join(sorted(env_names)) or "(none)"
+        raise ConfigError(
+            "env: expected a single environment; "
+            f"pass env explicitly; available: {available}"
         )
-        merged["wheel_delivery"] = effective_delivery
-        envs[env_name] = merged
-    payload["env"] = envs
+    section = _as_table(env_table[selected_env], f"env.{selected_env}")
+    merged = _deep_merge(dict(base_table), section)
+    merged["name"] = selected_env
+    if "containers" in merged:
+        containers_raw = _as_table(
+            merged["containers"], f"env.{selected_env}.containers"
+        )
+        normalized_containers: dict[str, object] = {}
+        for container_name, raw_container in containers_raw.items():
+            normalized_containers[container_name] = _normalize_container(
+                container_name,
+                raw_container,
+                f"env.{selected_env}.containers.{container_name}",
+            )
+        merged["containers"] = normalized_containers
+    if "ssh" in merged:
+        merged["ssh"] = _as_table(merged["ssh"], f"env.{selected_env}.ssh")
+    if "wheel_build" in merged:
+        env_wheel_build_table = _as_table(
+            merged.pop("wheel_build"), f"env.{selected_env}.wheel_build"
+        )
+    else:
+        env_wheel_build_table = {}
+    if "wheel_delivery" in merged:
+        env_wheel_delivery_table = _as_table(
+            merged.pop("wheel_delivery"), f"env.{selected_env}.wheel_delivery"
+        )
+    else:
+        env_wheel_delivery_table = {}
+    effective_build = _deep_merge(top_wheel_build, env_wheel_build_table)
+    effective_delivery = _deep_merge(top_wheel_delivery, env_wheel_delivery_table)
+    merged["wheel_build"] = _normalize_wheel_build(
+        effective_build, base_dir=base_dir, path=f"env.{selected_env}.wheel_build"
+    )
+    merged["wheel_delivery"] = effective_delivery
+    _validate_dataclass(config_cls, payload, "deploy", skip=frozenset({"env"}))
+    _validate_dataclass(env_cls, merged, f"env.{selected_env}")
+    payload["env"] = merged
     config = _from_mapping(config_cls, payload, "deploy")
     if name is not None:
         return replace(config, name=name)
