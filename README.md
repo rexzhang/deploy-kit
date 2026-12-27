@@ -25,6 +25,7 @@ deploy-kit @ git+https://git.example/org/deploy-kit.git@<commit-sha>
 - `wheel`：wheel 构建、上传、安装与版本校验；上传超时由 `WheelDeliveryConfigAbc.upload_timeout` 配置
 - `systemd`：单元安装、重载与服务动作
 - `pipeline`：可组合的构建/交付/部署阶段
+- `clickhouse`：ClickHouse 整库备份、归档/清单校验、恢复预检与显式恢复；通过 `ClickHouseSession`、`ClickHouseQueryResult`、`RawClickHouseClient` 协议注入驱动
 - `paths`、`envfile`、`postgres`：远端路径、环境文件与 PostgreSQL 整库备份恢复（含 fresh-target 恢复和备份文件上下传）；PostgreSQL helper 使用 `PostgresConfigAbc` 与 `DeploymentContext`
 
 ## 共享默认值与常量

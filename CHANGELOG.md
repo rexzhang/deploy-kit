@@ -42,6 +42,8 @@
         - Bundle CONVENTIONS.md in the package and read it through deploy_kit.read_conventions for consuming projects
     - feat(execution): add say_it milestone helper
         - Move the redacted print and macOS say helper from eve-map-online into deploy_kit.execution, skipping speech under pytest
+    - feat(clickhouse): add ClickHouse backup and restore helpers
+        - Move ClickHouse whole-database archive backup, manifest verification and restore preflight/apply helpers into deploy_kit.clickhouse with driver protocols
 - Docs:
     - docs: add AGENTS.md repository conventions
         - Document module boundaries, verification commands, protocol contracts and implementation invariants for AI coding agents

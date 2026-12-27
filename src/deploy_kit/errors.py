@@ -4,6 +4,7 @@ from __future__ import annotations
 
 __all__ = [
     "AuthFailure",
+    "ClickHouseBackupError",
     "CommandError",
     "CommandTimedOut",
     "ConfigError",
@@ -24,6 +25,10 @@ class DeployError(RuntimeError):
 
 class ConfigError(DeployError):
     """Configuration is missing, malformed or violates a constraint."""
+
+
+class ClickHouseBackupError(DeployError):
+    """ClickHouse backup or restore validation failed."""
 
 
 class CommandError(DeployError):

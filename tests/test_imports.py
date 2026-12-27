@@ -15,6 +15,7 @@ EXPECTED_VERSION = "0.2.0"
 EXPECTED_MODULES = frozenset(
     {
         "__init__.py",
+        "clickhouse.py",
         "config.py",
         "docker.py",
         "envfile.py",
@@ -38,6 +39,8 @@ FORBIDDEN_IMPORTS = frozenset(
         "click",
         "dataclass_click",
         "django",
+        "django_vises",
+        "clickhouse_connect",
         "runner",
     }
 )

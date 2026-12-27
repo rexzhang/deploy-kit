@@ -1,0 +1,358 @@
+"""ClickHouse 全库备份与恢复纯逻辑测试 (fake client, 不连真实 ClickHouse)."""
+
+import gzip
+import io
+import re
+import tarfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, BinaryIO
+
+import pytest
+
+from deploy_kit.clickhouse import (
+    BACKUP_FORMAT,
+    ClickHouseBackupError,
+    apply_clickhouse_restore,
+    create_clickhouse_backup,
+    load_backup_manifest,
+    plan_clickhouse_restore,
+    verify_backup_archive,
+)
+
+CH_VERSION = "26.12.7.8"
+SOURCE_DB = "emo"
+TARGET_DB = "emo_restore"
+SOLAR_TABLE = "statistics_history_solar_system"
+ALLIANCE_TABLE = "statistics_history_alliance"
+VIEW_NAME = "stats_view"
+SOLAR_ROWS = 2
+ALLIANCE_ROWS = 1
+SOLAR_DATA = b"native-solar"
+ALLIANCE_DATA = b"native-alliance"
+TABLE_REF_RE = re.compile(r"`([^`]+)`\.`([^`]+)`")
+
+
+@dataclass
+class FakeResult:
+    rows: list[tuple[Any, ...]]
+
+
+class FakeConnection:
+    def __init__(self) -> None:
+        self.databases: set[str] = set()
+        self.db_tables: dict[str, dict[str, str]] = {}
+        self.ddl: dict[tuple[str, str], str] = {}
+        self.raw_data: dict[tuple[str, str], bytes] = {}
+        self.row_counts: dict[tuple[str, str], int] = {}
+        self.insert_rows: dict[tuple[str, str], int] = {}
+        self.parts: dict[str, list[tuple[str, int, int, int]]] = {}
+        self.commands: list[str] = []
+        self.inserts: list[tuple[str, bytes]] = []
+        self.stream_queries: list[str] = []
+        self.insert_fmt: list[str | None] = []
+
+    def _table_ref(self, text: str, *, required: bool = True) -> tuple[str, str] | None:
+        match = TABLE_REF_RE.search(text)
+        if match is None:
+            if required:
+                raise AssertionError(f"no table ref in: {text}")
+            return None
+        return match.group(1), match.group(2)
+
+    def query(self, sql: str, parameters: dict[str, Any] | None = None) -> FakeResult:
+        params = parameters or {}
+        if sql == "SELECT version()":
+            return FakeResult([(CH_VERSION,)])
+        if "FROM system.tables" in sql:
+            db = str(params["database"])
+            rows = [
+                (name, engine)
+                for name, engine in sorted(self.db_tables.get(db, {}).items())
+            ]
+            return FakeResult(rows)
+        if sql.startswith("SHOW CREATE TABLE"):
+            db, table = self._table_ref(sql)
+            return FakeResult([(self.ddl[(db, table)],)])
+        if sql.startswith("SELECT count() FROM"):
+            db, table = self._table_ref(sql)
+            return FakeResult([(self.row_counts.get((db, table), 0),)])
+        if "FROM system.databases" in sql:
+            db = str(params["database"])
+            return FakeResult([(db,)] if db in self.databases else [])
+        if "FROM system.parts" in sql:
+            db = str(params["database"])
+            return FakeResult(self.parts.get(db, []))
+        raise AssertionError(f"unexpected query: {sql}")
+
+    def command(self, sql: str, parameters: dict[str, Any] | None = None) -> str:
+        del parameters
+        self.commands.append(sql)
+        if sql.startswith("CREATE DATABASE"):
+            match = re.search(r"`([^`]+)`", sql)
+            assert match is not None
+            self.databases.add(match.group(1))
+            return ""
+        if sql.startswith("DROP TABLE"):
+            ref = self._table_ref(sql)
+            assert ref is not None
+            db, table = ref
+            self.db_tables.setdefault(db, {}).pop(table, None)
+            self.row_counts.pop((db, table), None)
+            return ""
+        if sql.startswith("CREATE"):
+            ref = self._table_ref(sql)
+            assert ref is not None
+            db, table = ref
+            engine = (
+                "View"
+                if sql.upper().startswith("CREATE VIEW")
+                else "ReplacingMergeTree"
+            )
+            self.db_tables.setdefault(db, {})[table] = engine
+            return ""
+        raise AssertionError(f"unexpected command: {sql}")
+
+    def raw_client(self) -> "FakeConnection":
+        return self
+
+    def raw_stream(self, query: str, *, fmt: str | None = None) -> BinaryIO:
+        assert fmt == "Native"
+        self.stream_queries.append(query)
+        ref = self._table_ref(query)
+        assert ref is not None
+        return io.BytesIO(self.raw_data[ref])
+
+    def raw_insert(
+        self,
+        table: str,
+        *,
+        insert_block: BinaryIO | None = None,
+        fmt: str | None = None,
+    ) -> object:
+        assert fmt == "Native"
+        assert insert_block is not None
+        ref = self._table_ref(table)
+        assert ref is not None
+        self.insert_fmt.append(fmt)
+        self.inserts.append((table, insert_block.read()))
+        self.row_counts[ref] = self.insert_rows.get(ref, 0)
+        return None
+
+
+def _source_connection() -> FakeConnection:
+    conn = FakeConnection()
+    conn.databases = {SOURCE_DB}
+    conn.db_tables = {
+        SOURCE_DB: {
+            SOLAR_TABLE: "ReplacingMergeTree",
+            ALLIANCE_TABLE: "ReplacingMergeTree",
+            VIEW_NAME: "View",
+        }
+    }
+    conn.ddl = {
+        (SOURCE_DB, SOLAR_TABLE): (
+            f"CREATE TABLE `{SOURCE_DB}`.`{SOLAR_TABLE}` (ts DateTime) "
+            "ENGINE = ReplacingMergeTree(ver, is_deleted)"
+        ),
+        (SOURCE_DB, ALLIANCE_TABLE): (
+            f"CREATE TABLE `{SOURCE_DB}`.`{ALLIANCE_TABLE}` (ts DateTime) "
+            "ENGINE = ReplacingMergeTree(ver, is_deleted)"
+        ),
+        (SOURCE_DB, VIEW_NAME): (
+            f"CREATE VIEW `{SOURCE_DB}`.`{VIEW_NAME}` AS SELECT 1"
+        ),
+    }
+    conn.raw_data = {
+        (SOURCE_DB, SOLAR_TABLE): SOLAR_DATA,
+        (SOURCE_DB, ALLIANCE_TABLE): ALLIANCE_DATA,
+    }
+    conn.row_counts = {
+        (SOURCE_DB, SOLAR_TABLE): SOLAR_ROWS,
+        (SOURCE_DB, ALLIANCE_TABLE): ALLIANCE_ROWS,
+    }
+    return conn
+
+
+def test_backup_creates_full_archive_and_manifest(tmp_path: Path) -> None:
+    source = _source_connection()
+    manifest = create_clickhouse_backup(
+        source,
+        app="emo",
+        stage="dev",
+        output_dir=tmp_path,
+        database=SOURCE_DB,
+    )
+
+    assert manifest.format_version == BACKUP_FORMAT
+    assert manifest.archive_name.startswith("emo-dev-clickhouse-")
+    assert manifest.archive_name.endswith(".tar.gz")
+    archive = tmp_path / manifest.archive_name
+    sidecar = tmp_path / f"{manifest.archive_name}.manifest"
+    assert archive.is_file() and sidecar.is_file()
+    assert manifest.archive_bytes == archive.stat().st_size
+    tables = {table.name: table for table in manifest.tables}
+    assert set(tables) == {SOLAR_TABLE, ALLIANCE_TABLE, VIEW_NAME}
+    assert tables[SOLAR_TABLE].kind == "table"
+    assert tables[SOLAR_TABLE].rows == SOLAR_ROWS
+    assert tables[VIEW_NAME].kind == "view"
+    assert tables[VIEW_NAME].data_file is None
+    assert tables[SOLAR_TABLE].data_sha256 is not None
+    assert source.stream_queries
+    assert all("FORMAT" not in query for query in source.stream_queries)
+
+    with tarfile.open(archive, "r:gz") as tar:
+        names = set(tar.getnames())
+        assert "manifest.json" in names
+        for table in manifest.tables:
+            assert table.sql_file in names
+            if table.data_file is not None:
+                assert table.data_file in names
+        data_file = tables[SOLAR_TABLE].data_file
+        assert data_file is not None
+        extracted = tar.extractfile(data_file)
+        assert extracted is not None
+        with gzip.GzipFile(fileobj=extracted) as stream:
+            assert stream.read() == SOLAR_DATA
+
+    loaded = load_backup_manifest(tmp_path, manifest.archive_name)
+    assert loaded == manifest
+    verify_backup_archive(tmp_path, manifest)
+
+
+def test_verify_backup_rejects_missing_manifest_and_tampered_archive(
+    tmp_path: Path,
+) -> None:
+    source = _source_connection()
+    manifest = create_clickhouse_backup(
+        source,
+        app="emo",
+        stage="dev",
+        output_dir=tmp_path,
+        database=SOURCE_DB,
+    )
+    archive = tmp_path / manifest.archive_name
+    archive.write_bytes(archive.read_bytes() + b"x")
+    with pytest.raises(ClickHouseBackupError):
+        verify_backup_archive(tmp_path, manifest)
+
+    (tmp_path / f"{manifest.archive_name}.manifest").unlink()
+    with pytest.raises(ClickHouseBackupError):
+        load_backup_manifest(tmp_path, manifest.archive_name)
+
+
+def test_restore_plan_and_apply_to_empty_target(tmp_path: Path) -> None:
+    source = _source_connection()
+    manifest = create_clickhouse_backup(
+        source,
+        app="emo",
+        stage="dev",
+        output_dir=tmp_path,
+        database=SOURCE_DB,
+    )
+    target = FakeConnection()
+    target.insert_rows = {
+        (TARGET_DB, SOLAR_TABLE): SOLAR_ROWS,
+        (TARGET_DB, ALLIANCE_TABLE): ALLIANCE_ROWS,
+    }
+    plan = plan_clickhouse_restore(
+        target,
+        tmp_path,
+        manifest.archive_name,
+        target_database=TARGET_DB,
+        in_place=False,
+    )
+    assert plan.target_exists is False
+    assert plan.existing_tables == ()
+    assert len(plan.fingerprint) == 64
+
+    before = list(target.commands)
+    with pytest.raises(ClickHouseBackupError):
+        apply_clickhouse_restore(
+            target, backup_dir=tmp_path, plan=plan, confirm="wrong"
+        )
+    assert target.commands == before
+
+    result = apply_clickhouse_restore(
+        target, backup_dir=tmp_path, plan=plan, confirm=plan.fingerprint
+    )
+    assert result.target_database == TARGET_DB
+    assert result.rows == ((ALLIANCE_TABLE, ALLIANCE_ROWS), (SOLAR_TABLE, SOLAR_ROWS))
+    assert any("CREATE DATABASE" in command for command in target.commands)
+    assert all("DROP TABLE" not in command for command in target.commands)
+    inserted = {ref: data for ref, data in target.inserts}
+    assert inserted[f"`{TARGET_DB}`.`{SOLAR_TABLE}`"] == SOLAR_DATA
+    assert inserted[f"`{TARGET_DB}`.`{ALLIANCE_TABLE}`"] == ALLIANCE_DATA
+    create_commands = [c for c in target.commands if c.startswith("CREATE TABLE")]
+    view_commands = [c for c in target.commands if c.startswith("CREATE VIEW")]
+    assert len(create_commands) == 2
+    assert len(view_commands) == 1
+    assert f"`{TARGET_DB}`" in create_commands[0]
+    assert f"`{TARGET_DB}`" in view_commands[0]
+
+
+def test_restore_in_place_requires_matching_table_set_and_drops_views_first(
+    tmp_path: Path,
+) -> None:
+    source = _source_connection()
+    manifest = create_clickhouse_backup(
+        source,
+        app="emo",
+        stage="dev",
+        output_dir=tmp_path,
+        database=SOURCE_DB,
+    )
+    target = FakeConnection()
+    target.databases = {SOURCE_DB}
+    target.db_tables = {
+        SOURCE_DB: {
+            SOLAR_TABLE: "ReplacingMergeTree",
+            ALLIANCE_TABLE: "ReplacingMergeTree",
+            VIEW_NAME: "View",
+        }
+    }
+    target.row_counts = {
+        (SOURCE_DB, SOLAR_TABLE): SOLAR_ROWS,
+        (SOURCE_DB, ALLIANCE_TABLE): ALLIANCE_ROWS,
+    }
+    target.insert_rows = dict(target.row_counts)
+    with pytest.raises(ClickHouseBackupError):
+        plan_clickhouse_restore(
+            target,
+            tmp_path,
+            manifest.archive_name,
+            target_database=SOURCE_DB,
+            in_place=False,
+        )
+    plan = plan_clickhouse_restore(
+        target,
+        tmp_path,
+        manifest.archive_name,
+        target_database=SOURCE_DB,
+        in_place=True,
+    )
+    assert plan.target_exists is True
+    result = apply_clickhouse_restore(
+        target, backup_dir=tmp_path, plan=plan, confirm=plan.fingerprint
+    )
+    assert result.rows == ((ALLIANCE_TABLE, ALLIANCE_ROWS), (SOLAR_TABLE, SOLAR_ROWS))
+    drop_indexes = [
+        index
+        for index, command in enumerate(target.commands)
+        if command.startswith("DROP TABLE")
+    ]
+    assert len(drop_indexes) == 3
+    assert "stats_view" in target.commands[drop_indexes[0]]
+
+
+def test_backup_rejects_missing_database_tables(tmp_path: Path) -> None:
+    conn = FakeConnection()
+    conn.databases = {SOURCE_DB}
+    with pytest.raises(ClickHouseBackupError):
+        create_clickhouse_backup(
+            conn,
+            app="emo",
+            stage="dev",
+            output_dir=tmp_path,
+            database=SOURCE_DB,
+        )

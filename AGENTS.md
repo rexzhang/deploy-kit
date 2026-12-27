@@ -6,7 +6,7 @@
 
 - `deploy-kit` 是 Python 3.11+ 的共享部署原语库，发布包名为 `deploy-kit`，导入名为 `deploy_kit`。
 - 只维护可复用的部署原语和配置模型；CLI、服务拓扑、数据库迁移流程、设备停服与通知等策略保留在消费项目侧。
-- 模块集合固定为 `errors`、`config`、`execution`、`ssh`、`registry`、`docker`、`wheel`、`systemd`、`pipeline`、`paths`、`envfile`、`postgres`；不要引入 click、dataclass-click、Django 或项目模块依赖。
+- 模块集合固定为 `errors`、`config`、`clickhouse`、`execution`、`ssh`、`registry`、`docker`、`wheel`、`systemd`、`pipeline`、`paths`、`envfile`、`postgres`；不要引入 click、dataclass-click、Django 或项目模块依赖。
 - `tests/test_imports.py` 按安装后的包检查模块清单、`py.typed`、版本元数据和禁用导入；新增或重命名模块时同步更新该契约定和验证边界。
 - 运行时依赖只使用 `asyncssh~=2.24.2` 与 `dataclass-wizard~=1.0.0`；依赖声明保持 `~=` 风格，开发与类型工具分别放在 `requirements.d/dev.txt` 和 `requirements.d/mypy.txt`。
 
