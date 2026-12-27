@@ -17,6 +17,7 @@ from deploy_kit.errors import RestoreOutcomeUnknownError, SshTimeoutError
 from deploy_kit.execution import CommandExecutor
 from deploy_kit.postgres import (
     PostgresConfig,
+    RestoreMode,
     _backup_dir_expr,
     perform_restore,
     preflight_restore,
@@ -140,6 +141,9 @@ class LocalShellSession:
         return RunResult(result.returncode, result.stdout, result.stderr)
 
     def put(self, *args: object, **kwargs: object) -> None:
+        raise NotImplementedError
+
+    def get(self, *args: object, **kwargs: object) -> None:
         raise NotImplementedError
 
     def run_batch(self, *args: object, **kwargs: object) -> list[RunResult]:
@@ -419,7 +423,7 @@ def test_postgres_restore_roundtrip_and_safety(
         session,
         ctx,
         filename,
-        in_place=True,
+        mode=RestoreMode.IN_PLACE,
         executor=executor,
     )
     assert preflight.mode == "in-place"
@@ -438,7 +442,7 @@ def test_postgres_restore_roundtrip_and_safety(
             session,
             ctx,
             filename,
-            in_place=True,
+            mode=RestoreMode.IN_PLACE,
             executor=executor,
         )
     _sql(cluster.container, SOURCE_DB, f"ALTER TABLE {WIDGETS_TABLE} DROP COLUMN note;")
@@ -451,7 +455,7 @@ def test_postgres_restore_roundtrip_and_safety(
                     session,
                     ctx,
                     filename,
-                    in_place=True,
+                    mode=RestoreMode.IN_PLACE,
                     executor=executor,
                 )
         finally:
@@ -495,7 +499,7 @@ def test_postgres_restore_roundtrip_and_safety(
             session,
             ctx,
             filename,
-            in_place=True,
+            mode=RestoreMode.IN_PLACE,
             executor=executor,
         )
     _sql(
@@ -514,7 +518,7 @@ def test_postgres_restore_roundtrip_and_safety(
         session,
         ctx,
         filename,
-        in_place=True,
+        mode=RestoreMode.IN_PLACE,
         executor=executor,
     )
     time.sleep(1.1)
@@ -524,7 +528,7 @@ def test_postgres_restore_roundtrip_and_safety(
         filename,
         apply=True,
         confirm=preflight.fingerprint,
-        in_place=True,
+        mode=RestoreMode.IN_PLACE,
         executor=executor,
     )
     capsys.readouterr()
@@ -537,7 +541,7 @@ def test_postgres_restore_roundtrip_and_safety(
         session,
         staged_ctx,
         filename,
-        in_place=False,
+        mode=RestoreMode.STAGED,
         executor=executor,
     )
     assert run_restore_container(
@@ -546,7 +550,7 @@ def test_postgres_restore_roundtrip_and_safety(
         filename,
         apply=True,
         confirm=staged.fingerprint,
-        in_place=False,
+        mode=RestoreMode.STAGED,
         executor=executor,
     )
     capsys.readouterr()
@@ -559,7 +563,7 @@ def test_postgres_restore_roundtrip_and_safety(
             session,
             ctx,
             legacy_filename,
-            in_place=True,
+            mode=RestoreMode.IN_PLACE,
             executor=executor,
         )
     _create_empty_database(cluster.container, LEGACY_DB)
@@ -568,7 +572,7 @@ def test_postgres_restore_roundtrip_and_safety(
         session,
         legacy_ctx,
         legacy_filename,
-        in_place=False,
+        mode=RestoreMode.STAGED,
         executor=executor,
     )
     assert run_restore_container(
@@ -577,7 +581,7 @@ def test_postgres_restore_roundtrip_and_safety(
         legacy_filename,
         apply=True,
         confirm=legacy_preflight.fingerprint,
-        in_place=False,
+        mode=RestoreMode.STAGED,
         executor=executor,
     )
     capsys.readouterr()
@@ -589,7 +593,7 @@ def test_postgres_restore_roundtrip_and_safety(
         session,
         prewrite_ctx,
         filename,
-        in_place=False,
+        mode=RestoreMode.STAGED,
         executor=executor,
     )
     _sql(
@@ -611,7 +615,7 @@ def test_postgres_restore_roundtrip_and_safety(
         session,
         interrupt_ctx,
         filename,
-        in_place=False,
+        mode=RestoreMode.STAGED,
         executor=executor,
     )
     interrupted = InterruptingRestoreSession()
@@ -634,7 +638,7 @@ def test_postgres_restore_roundtrip_and_safety(
         session,
         mutate_ctx,
         filename,
-        in_place=False,
+        mode=RestoreMode.STAGED,
         executor=executor,
     )
 
@@ -663,7 +667,7 @@ def test_postgres_restore_roundtrip_and_safety(
         session,
         schema_mutate_ctx,
         filename,
-        in_place=False,
+        mode=RestoreMode.STAGED,
         executor=executor,
     )
 

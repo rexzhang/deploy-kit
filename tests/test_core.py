@@ -13,6 +13,10 @@ from pathlib import Path
 import pytest
 
 from deploy_kit.config import (
+    DEFAULT_CONTAINER_ENV_FILE,
+    DEFAULT_CONTAINER_NETWORK,
+    DEFAULT_CONTAINER_PLATFORM,
+    DEFAULT_CONTAINER_RESTART_POLICY,
     BuildConfigAbc,
     ContainerConfigAbc,
     DeliveryMode,
@@ -85,8 +89,8 @@ class BuildConfig(BuildConfigAbc):
 
 @dataclass(frozen=True, slots=True)
 class ContainerConfig(ContainerConfigAbc):
-    registry: RegistryConfig | None = None
-    build: BuildConfig | None = None
+    registry: RegistryConfig = field(default_factory=RegistryConfig)
+    build: BuildConfig = field(default_factory=BuildConfig)
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,7 +127,7 @@ class EnvContainerConfig(EnvContainerConfigAbc):
 @dataclass(frozen=True, slots=True)
 class EnvConfig(EnvConfigAbc[EnvContainerConfig]):
     ssh: EnvSshConfig = field(default_factory=EnvSshConfig)
-    container_registry: RegistryConfig | None = None
+    container_registry: RegistryConfig = field(default_factory=RegistryConfig)
     container_delivery: EnvContainerDeliveryConfig = field(
         default_factory=EnvContainerDeliveryConfig
     )
@@ -293,9 +297,20 @@ def test_config_defaults_allow_missing_optional_sections(tmp_path: Path) -> None
     path = _write_config(tmp_path, "[env.dev]\n")
     project = load_config(path, config_cls=DeployConfig, env=DEV_ENV)
     env = project.get_env(DEV_ENV)
-    assert project.container.registry is None
-    assert project.container.build is None
-    assert env.ssh.host is None
+    assert isinstance(project.container.registry, RegistryConfig)
+    assert project.container.registry.host == ""
+    assert isinstance(project.container.build, BuildConfig)
+    assert project.container.build.base_image == ""
+    assert env.ssh.host == ""
+    assert env.ssh.known_hosts == ""
+    assert env.ssh.client_keys == ()
+    assert env.container_env_file == DEFAULT_CONTAINER_ENV_FILE
+    assert env.container_network == DEFAULT_CONTAINER_NETWORK
+    assert env.container_platform == DEFAULT_CONTAINER_PLATFORM
+    assert env.container_restart_policy == DEFAULT_CONTAINER_RESTART_POLICY
+    assert env.backups_path == ""
+    assert env.unit_dir == ""
+    assert isinstance(env.container_registry, RegistryConfig)
     assert env.container_delivery.mode is DeliveryMode.REGISTRY
     assert env.wheel_build.dist_name == ""
     assert env.wheel_delivery.remote_dir == ""
@@ -499,7 +514,7 @@ name = "dev-web"
     assert (target.host, target.port, target.user) == (SSH_HOST, 2222, SSH_USER)
 
 
-def test_config_empty_client_keys_disables_defaults(tmp_path: Path) -> None:
+def test_config_empty_client_keys_uses_default_ssh_config(tmp_path: Path) -> None:
     path = _write_config(
         tmp_path,
         f'[env.dev.ssh]\nhost = "{SSH_HOST}"\nuser = "{SSH_USER}"\nclient_keys = []\n',
@@ -507,7 +522,7 @@ def test_config_empty_client_keys_disables_defaults(tmp_path: Path) -> None:
     env = load_config(path, config_cls=DeployConfig, env=DEV_ENV).get_env(DEV_ENV)
     assert env.ssh.client_keys == ()
     target = env.to_ssh_target()
-    assert target is not None and target.client_keys == ()
+    assert target is not None and target.client_keys is None
 
 
 def test_config_template_rendering_and_unknown_placeholder(tmp_path: Path) -> None:
@@ -1020,6 +1035,9 @@ class FakeConnection:
     def put(self, *args: object, **kwargs: object) -> None:
         pass
 
+    def get(self, *args: object, **kwargs: object) -> None:
+        pass
+
     def run_batch(
         self, commands: Sequence[str], *, timeout: float | None = 30.0
     ) -> list[RunResult]:
@@ -1138,7 +1156,8 @@ def test_pipeline_connects_lazily_only_after_successful_push() -> None:
     assert len(created) == 1 and created[0].closed
     assert (
         "remote",
-        f"docker pull {REGISTRY_HOST}/{REGISTRY_NAMESPACE}/{IMAGE_NAME}",
+        f"docker pull --platform={DEFAULT_CONTAINER_PLATFORM} "
+        f"{REGISTRY_HOST}/{REGISTRY_NAMESPACE}/{IMAGE_NAME}",
     ) in executor.calls
 
 
@@ -1220,3 +1239,44 @@ def test_recreate_env_containers_validates_all_before_stop() -> None:
             conn=connection,
         )
     assert connection.runs == []
+
+
+def test_container_delivery_defaults_use_shared_values() -> None:
+    delivery = EnvContainerDeliveryConfigAbc()
+    assert delivery.remote_load_command == ""
+    assert delivery.remote_pull_platform == DEFAULT_CONTAINER_PLATFORM
+
+
+def test_registry_empty_untagged_env_tags_every_env() -> None:
+    registry = RegistryConfigAbc(
+        REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME, untagged_env=""
+    )
+    assert ImageRef.for_env(registry, PRD_ENV).full_name() == (
+        f"{REGISTRY_HOST}/{REGISTRY_NAMESPACE}/{IMAGE_NAME}:{PRD_ENV}"
+    )
+
+
+def test_pipeline_pull_platform_can_be_disabled() -> None:
+    executor = SilentExecutor()
+    env = EnvConfig(
+        name=PRD_ENV,
+        ssh=EnvSshConfig(host=SSH_HOST, user=SSH_USER),
+        container_delivery=EnvContainerDeliveryConfig(
+            mode=DeliveryMode.REGISTRY,
+            remote_pull=True,
+            remote_pull_platform="",
+        ),
+    )
+    project = _project_with(env)
+    image = ImageRef(REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME, None)
+    deploy_env(
+        project,
+        PRD_ENV,
+        image,
+        executor=executor,
+        connect=lambda _target: FakeConnection(),
+    )
+    assert (
+        "remote",
+        f"docker pull {REGISTRY_HOST}/{REGISTRY_NAMESPACE}/{IMAGE_NAME}",
+    ) in executor.calls

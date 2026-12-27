@@ -13,15 +13,28 @@ deploy-kit @ git+https://git.example/org/deploy-kit.git@<commit-sha>
 ## 模块
 
 - `errors`：公共异常层级与兼容别名
-- `ssh`：同步 SSH/SFTP 门面、并发命令与流式传输
+- `ssh`：同步 SSH/SFTP 门面、并发命令、文件下载上传与流式传输
 - `execution`：脱敏执行器与原始结果边界
 - `config`：`deploy.toml` 嵌套配置模型（`*ConfigAbc` 基类 + 项目 `DeployConfig`）、严格校验与命令模板；提供 `DeployEnv` 标准环境枚举
 - `registry`：镜像引用、Registry v2 读写与安全清理 tag
-- `docker`：容器规格、镜像构建/交付与状态观测
+- `docker`：容器规格、镜像构建/交付、状态观测与共享 Docker 命令/标签常量
 - `wheel`：wheel 构建、上传、安装与版本校验；上传超时由 `WheelDeliveryConfigAbc.upload_timeout` 配置
 - `systemd`：单元安装、重载与服务动作
 - `pipeline`：可组合的构建/交付/部署阶段
-- `paths`、`envfile`、`postgres`：远端路径、环境文件与 PostgreSQL 整库备份恢复
+- `paths`、`envfile`、`postgres`：远端路径、环境文件与 PostgreSQL 整库备份恢复（含 fresh-target 恢复和备份文件上下传）
+
+## 共享默认值与常量
+
+`config` 导出跨项目容器默认值 `DEFAULT_CONTAINER_ENV_FILE = "container.env"`、`DEFAULT_CONTAINER_NETWORK = "server"`、`DEFAULT_CONTAINER_PLATFORM = "linux/amd64"`、`DEFAULT_CONTAINER_RESTART_POLICY = "unless-stopped"`，并作为 `EnvConfigAbc`、`EnvContainerConfigAbc`、`ContainerSpec` 和 `PostgresConfig` 的默认值。`docker` 导出 `DOCKER_PULL_CMD`、`DOCKER_BUILD_CMD`、`WATCHTOWER_DISABLE_LABEL`。配置字段有明确默认值时不必声明为 Optional，避免把“某个仓库未使用”编码成 `None`。
+
+## 配置模型继承约定
+
+`load_config` 通过运行时 `get_type_hints()` 读取传入 `DeployConfig` 类的字段注解，再由 `dataclass_wizard.fromdict` 实例化配置；字段使用的类型来自字段注解本身，不会根据泛型参数或同名子类推断。
+
+- `*ConfigAbc` 是带默认值的具体 dataclass 基类，可直接实例化和加载。仓库不需要某字段的项目行为时，可以直接使用基类，不定义空的 `*Config` 子类；需要新增字段、修改默认值或收窄嵌套类型时，定义具体子类，并在包含它的配置类中用该子类重新声明字段。
+- 字段未在具体类中重新声明时，沿用基类注解和基类默认值。上层字段注解为基类时，加载结果也是基类实例；要得到项目具体子类，需在各层配置类中逐层声明对应字段，否则子类新增字段不会被映射。
+- 泛型参数只用于静态类型检查，运行时 `get_type_hints()` 不会替换 `TypeVar`。`DeployConfig.env` 必须声明为 `dict[str, EnvConfig]`；使用容器配置时，具体 `EnvConfig` 必须声明 `containers: dict[str, EnvContainerConfig]`（或对应的项目容器类），否则加载会报注解类型错误。
+- 基类已有字段且项目不改变类型、默认值或行为时无需重复声明；项目新增字段（如 `db`、`roles`）或修改默认值时必须在具体类中声明。
 
 ## 验证
 

@@ -11,11 +11,20 @@ from pathlib import Path
 import pytest
 
 from deploy_kit.config import (
+    DEFAULT_CONTAINER_ENV_FILE,
+    DEFAULT_CONTAINER_NETWORK,
+    DEFAULT_CONTAINER_PLATFORM,
+    DEFAULT_CONTAINER_RESTART_POLICY,
+)
+from deploy_kit.config import (
     DEFAULT_HEALTHCHECK_OPTIONS as CONFIG_DEFAULT_HEALTHCHECK_OPTIONS,
 )
 from deploy_kit.config import BuildConfigAbc, EnvContainerConfigAbc, RegistryConfigAbc
 from deploy_kit.docker import (
     DEFAULT_HEALTHCHECK_OPTIONS,
+    DOCKER_BUILD_CMD,
+    DOCKER_PULL_CMD,
+    WATCHTOWER_DISABLE_LABEL,
     ContainerSpec,
     ImageRef,
     build_image,
@@ -44,7 +53,6 @@ VERSION_TAG = "v1"
 IMAGE = f"{REGISTRY_HOST}/{REGISTRY_NAMESPACE}/{IMAGE_NAME}:{ENV_NAME}"
 IMAGE_REF = ImageRef(REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME, ENV_NAME)
 NETWORK = "server"
-WATCHTOWER_LABEL = "com.centurylinklabs.watchtower.enable=false"
 WORKDIR = "/srv/app"
 PUBLISH = "0.0.0.0:20101:8000"
 HEALTHCHECK_CMD = "python -m scripts.healthcheck_web"
@@ -117,7 +125,7 @@ def test_render_long_and_one_shot_commands() -> None:
         publish=PUBLISH,
         env_file=".env",
         env_vars=REQUIRED_ENV,
-        labels=(WATCHTOWER_LABEL,),
+        labels=(WATCHTOWER_DISABLE_LABEL,),
         volumes=("/data:/data",),
         healthcheck_cmd=HEALTHCHECK_CMD,
     )
@@ -129,7 +137,7 @@ def test_render_long_and_one_shot_commands() -> None:
     assert f"--health-cmd '{HEALTHCHECK_CMD}'" in command
     assert "--health-interval 60s" in command
     assert "--env-file .env -e A=1 -e B=two" in command
-    assert f"--name {CONTAINER_NAME} --label {WATCHTOWER_LABEL}" in command
+    assert f"--name {CONTAINER_NAME} --label {WATCHTOWER_DISABLE_LABEL}" in command
     assert "-v /data:/data" in command
     assert command.endswith(f" {IMAGE} web instance")
     one_shot = one_shot_command(
@@ -328,7 +336,7 @@ def test_container_spec_from_config_maps_all_runtime_fields() -> None:
         publish=PUBLISH,
         env_file=".env.custom",
         env_vars=REQUIRED_ENV,
-        labels=(WATCHTOWER_LABEL,),
+        labels=(WATCHTOWER_DISABLE_LABEL,),
         volumes=("/data:/data",),
         network=NETWORK,
         platform="linux/amd64",
@@ -346,7 +354,7 @@ def test_container_spec_from_config_maps_all_runtime_fields() -> None:
         publish=PUBLISH,
         env_file=".env.custom",
         env_vars=REQUIRED_ENV,
-        labels=(WATCHTOWER_LABEL,),
+        labels=(WATCHTOWER_DISABLE_LABEL,),
         volumes=("/data:/data",),
         healthcheck_cmd=HEALTHCHECK_CMD,
         healthcheck_options=" --health-interval 5s",
@@ -364,7 +372,7 @@ def test_render_command_golden_bytes() -> None:
         publish=PUBLISH,
         env_file=".env",
         env_vars=REQUIRED_ENV,
-        labels=(WATCHTOWER_LABEL,),
+        labels=(WATCHTOWER_DISABLE_LABEL,),
         volumes=("/data:/data",),
         healthcheck_cmd=HEALTHCHECK_CMD,
     )
@@ -373,7 +381,7 @@ def test_render_command_golden_bytes() -> None:
         f"--network {NETWORK} -p {PUBLISH} "
         f"--health-cmd '{HEALTHCHECK_CMD}'{DEFAULT_HEALTHCHECK_OPTIONS} "
         "--env-file .env -e A=1 -e B=two "
-        f"--name {CONTAINER_NAME} --label {WATCHTOWER_LABEL} "
+        f"--name {CONTAINER_NAME} --label {WATCHTOWER_DISABLE_LABEL} "
         f"-v /data:/data {IMAGE} web instance"
     )
     assert render_run_command(spec) == expected
@@ -388,7 +396,8 @@ def test_render_command_golden_bytes() -> None:
     )
     assert one_shot == (
         f"cd {WORKDIR} && docker run --rm --network {NETWORK} "
-        f"--platform=linux/amd64 {IMAGE} manage.py migrate"
+        f"--platform=linux/amd64 --env-file container.env "
+        f"{IMAGE} manage.py migrate"
     )
 
 
@@ -468,6 +477,10 @@ class FakeStreamSsh:
         raise NotImplementedError
 
     def put(self, *args: object, **kwargs: object) -> None:
+        del args, kwargs
+        raise NotImplementedError
+
+    def get(self, *args: object, **kwargs: object) -> None:
         del args, kwargs
         raise NotImplementedError
 
@@ -639,3 +652,28 @@ def test_stream_image_reclaims_hanging_processes(
     assert all(process.stdout.closed for process in processes)
     assert all(process.stderr.closed for process in processes)
     assert all(10 in process.waits for process in processes)
+
+
+def test_shared_container_defaults_and_docker_constants() -> None:
+    assert DOCKER_PULL_CMD == f"docker pull --platform={DEFAULT_CONTAINER_PLATFORM}"
+    assert DOCKER_BUILD_CMD == (
+        f"docker buildx build --platform={DEFAULT_CONTAINER_PLATFORM}"
+    )
+    assert WATCHTOWER_DISABLE_LABEL == ("com.centurylinklabs.watchtower.enable=false")
+    container = EnvContainerConfigAbc()
+    assert container.env_file == DEFAULT_CONTAINER_ENV_FILE
+    assert container.network == DEFAULT_CONTAINER_NETWORK
+    assert container.platform == DEFAULT_CONTAINER_PLATFORM
+    assert container.restart_policy == DEFAULT_CONTAINER_RESTART_POLICY
+    spec = ContainerSpec(image=IMAGE)
+    assert spec.name == ""
+    assert spec.network == DEFAULT_CONTAINER_NETWORK
+    assert spec.platform == DEFAULT_CONTAINER_PLATFORM
+    assert spec.env_file == DEFAULT_CONTAINER_ENV_FILE
+    assert spec.publish == ""
+    assert spec.healthcheck_cmd == ""
+    assert spec.restart_policy == DEFAULT_CONTAINER_RESTART_POLICY
+    mapped = ContainerSpec.from_config(
+        EnvContainerConfigAbc(name=CONTAINER_NAME), image=IMAGE
+    )
+    assert mapped == ContainerSpec(image=IMAGE, name=CONTAINER_NAME)

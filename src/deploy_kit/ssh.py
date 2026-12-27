@@ -55,6 +55,14 @@ class SshSession(Protocol):
         timeout: float | None = None,
     ) -> None: ...
 
+    def get(
+        self,
+        remote_path: str,
+        local_path: Path,
+        *,
+        timeout: float | None = None,
+    ) -> None: ...
+
     def run_batch(
         self,
         commands: Sequence[str],
@@ -396,6 +404,42 @@ class SshConnection:
         wait = None if timeout is None else timeout + 5
         self._submit(
             self._put(path, remote_path, mkdir=mkdir, timeout=timeout),
+            timeout=wait,
+        )
+
+    async def _get(
+        self,
+        remote_path: str,
+        local_path: Path,
+        *,
+        timeout: float | None,
+    ) -> None:
+        conn = self._connection()
+
+        async def transfer() -> None:
+            async with conn.start_sftp_client() as sftp:
+                await sftp.get(remote_path, str(local_path))
+
+        try:
+            if timeout is None:
+                await transfer()
+            else:
+                await asyncio.wait_for(transfer(), timeout=timeout)
+        except TimeoutError:
+            raise SshTimeoutError(timeout) from None
+        except (OSError, asyncssh.Error):
+            raise SshError("SFTP download failed") from None
+
+    def get(
+        self,
+        remote_path: str,
+        local_path: Path,
+        *,
+        timeout: float | None = None,
+    ) -> None:
+        wait = None if timeout is None else timeout + 5
+        self._submit(
+            self._get(remote_path, Path(local_path), timeout=timeout),
             timeout=wait,
         )
 

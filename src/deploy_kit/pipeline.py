@@ -97,8 +97,6 @@ def build_env(
     on_milestone: Milestone | None = None,
 ) -> ImageRef:
     project.get_env(env)
-    if project.container.build is None:
-        raise ConfigError("container.build: build configuration is required")
     registry = project.resolve_registry(env)
     image = ImageRef.for_env(registry, env)
     build_image(

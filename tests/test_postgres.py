@@ -1,22 +1,32 @@
 """Tests for PostgreSQL backup/restore helpers."""
 
+import json
+import re
 import shlex
 from dataclasses import replace
+from pathlib import Path
 from urllib.parse import urlencode
 
 import pytest
 
 from deploy_kit import postgres as postgres_module
+from deploy_kit.config import (
+    DEFAULT_CONTAINER_ENV_FILE,
+    DEFAULT_CONTAINER_NETWORK,
+)
 from deploy_kit.errors import CommandError, RestoreOutcomeUnknownError, SshTimeoutError
 from deploy_kit.postgres import (
     DatabaseCredentials,
     DatabaseIdentity,
     PostgresConfig,
+    RestoreMode,
     RestorePreflight,
     _backup_dir_expr,
     _env_file_expr,
     _verify_restored_database,
+    backup_dir_prelude,
     backup_prune_cmd,
+    download_remote_backup,
     load_remote_backup,
     parse_database_uri,
     parse_manifest,
@@ -26,9 +36,12 @@ from deploy_kit.postgres import (
     psql_query_command,
     require_admin_database_uri,
     run_backup_container,
+    run_restore_container,
     schema_fingerprint,
+    upload_remote_backup,
     validate_backup_filename,
 )
+from deploy_kit.ssh import RunResult
 
 APP_NAME = "demo"
 ENV_NAME = "dev"
@@ -132,6 +145,30 @@ def test_context_validation_and_container_name() -> None:
         require_admin_database_uri(_context(admin_database_uri=""))
 
 
+def test_postgres_config_uses_shared_defaults() -> None:
+    ctx = PostgresConfig(
+        app_name=APP_NAME,
+        env=ENV_NAME,
+        workpath=WORKPATH,
+        pg_image=PG_IMAGE,
+        admin_database_uri=ADMIN_DATABASE_URI,
+        application_containers=APPLICATION_CONTAINERS,
+    )
+    assert ctx.network == DEFAULT_CONTAINER_NETWORK
+    assert ctx.env_file == DEFAULT_CONTAINER_ENV_FILE
+    assert ctx.restore_target_db == ""
+    assert ctx.backups_path == ""
+
+
+def test_backup_dir_prelude_uses_configured_path() -> None:
+    custom = _context(backups_path=CUSTOM_BACKUP_PATH)
+    assert f"backup_dir={CUSTOM_BACKUP_PATH}" in backup_dir_prelude(custom)
+    relative = _context(backups_path="snapshots/pg")
+    assert 'backup_dir="$work"/snapshots/pg' in backup_dir_prelude(relative)
+    default = _context()
+    assert f'backup_dir="$work"/{BACKUPS_DIR_NAME}' in backup_dir_prelude(default)
+
+
 def test_psql_query_command_uses_context() -> None:
     ctx = _context()
     creds = DatabaseCredentials(DB_HOST, DB_PORT, DB_USER, DB_PASSWORD, DB_NAME)
@@ -163,7 +200,7 @@ def test_backup_prune_cmd_quotes_backups_dir_name() -> None:
 
 def test_validate_backup_filename() -> None:
     assert validate_backup_filename(BACKUP_FILENAME) == BACKUP_FILENAME
-    for bad in ("", "../x", "a/b"):
+    for bad in ("", "../x", "a/b", ".hidden", "bad name", "a;b", "-lead"):
         with pytest.raises(RuntimeError, match="invalid backup filename"):
             validate_backup_filename(bad)
 
@@ -303,7 +340,7 @@ def _preflight(manifest: object) -> RestorePreflight:
         CLUSTER_ID, DATABASE_OID, DB_NAME, SCHEMA, SERVER_ADDR, SERVER_PORT
     )
     return RestorePreflight(
-        mode="staged",
+        mode=RestoreMode.STAGED,
         filename=BACKUP_FILENAME,
         manifest=manifest,  # type: ignore[arg-type]
         manifest_sha256="c" * 64,
@@ -454,7 +491,7 @@ def test_preflight_rejects_live_row_count_difference(
             object(),  # type: ignore[arg-type]
             ctx,
             BACKUP_FILENAME,
-            in_place=True,
+            mode=RestoreMode.IN_PLACE,
             executor=object(),  # type: ignore[arg-type]
         )
 
@@ -671,3 +708,404 @@ def test_schema_fingerprint_hashes_canonical_object_definitions() -> None:
     assert len(first) == 64
     for section in ("relations", "sequences", "functions", "types"):
         assert f"'{section}'" in postgres_module._SCHEMA_SQL
+
+
+def test_fetch_fresh_target_objects_parses_and_rejects_invalid_output() -> None:
+    object_rows = ["relation:public.widgets", "function:public.add_one"]
+    valid_output = json.dumps(list(reversed(object_rows)))
+
+    class FakeExecutor:
+        def __init__(self, output: str) -> None:
+            self.output = output
+            self.commands: list[str] = []
+
+        def remote_output(self, _conn: object, command: str, *, timeout: float) -> str:
+            del timeout
+            self.commands.append(command)
+            return self.output
+
+    creds = DatabaseCredentials(DB_HOST, DB_PORT, DB_USER, DB_PASSWORD, DB_NAME)
+    executor = FakeExecutor(valid_output)
+    assert postgres_module._fetch_fresh_target_objects(
+        object(),  # type: ignore[arg-type]
+        _context(),
+        creds,
+        executor=executor,  # type: ignore[arg-type]
+    ) == sorted(object_rows)
+    assert len(executor.commands) == 1
+    for bad_output in ("", "not json", "{}", "[1]"):
+        with pytest.raises(RuntimeError, match="fresh-target schema object"):
+            postgres_module._fetch_fresh_target_objects(
+                object(),  # type: ignore[arg-type]
+                _context(),
+                creds,
+                executor=FakeExecutor(bad_output),  # type: ignore[arg-type]
+            )
+
+
+def test_perform_restore_rejects_changed_fresh_target_before_write(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ctx = _context()
+    manifest, _ = _v2_manifest()
+    preflight = replace(
+        _preflight(manifest),
+        mode=RestoreMode.FRESH_TARGET,
+        fingerprint="a" * 64,
+    )
+    changed = replace(preflight, fingerprint="b" * 64)
+    monkeypatch.setattr(
+        postgres_module, "preflight_restore", lambda *_args, **_kwargs: changed
+    )
+    executor = RecordingRemoteExecutor()
+    with pytest.raises(RuntimeError, match="before write"):
+        perform_restore(
+            object(),  # type: ignore[arg-type]
+            ctx,
+            preflight,
+            executor=executor,  # type: ignore[arg-type]
+        )
+    assert executor.commands == []
+
+
+def test_run_restore_container_fresh_target_confirm_and_callbacks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ctx = _context()
+    manifest, _ = _v2_manifest()
+    preflight = replace(
+        _preflight(manifest),
+        mode=RestoreMode.FRESH_TARGET,
+        fingerprint="a" * 64,
+    )
+    applied: list[str] = []
+    backup_calls: list[str] = []
+    monkeypatch.setattr(
+        postgres_module, "preflight_restore", lambda *_args, **_kwargs: preflight
+    )
+    monkeypatch.setattr(
+        postgres_module,
+        "perform_restore",
+        lambda *_args, **_kwargs: applied.append("applied"),
+    )
+    monkeypatch.setattr(
+        postgres_module,
+        "run_backup_container",
+        lambda *_args, **_kwargs: backup_calls.append("backup"),
+    )
+    with pytest.raises(RuntimeError, match="requires --confirm"):
+        run_restore_container(
+            object(),  # type: ignore[arg-type]
+            ctx,
+            BACKUP_FILENAME,
+            apply=True,
+            mode=RestoreMode.FRESH_TARGET,
+            executor=object(),  # type: ignore[arg-type]
+        )
+    with pytest.raises(RuntimeError, match="fingerprint mismatch"):
+        run_restore_container(
+            object(),  # type: ignore[arg-type]
+            ctx,
+            BACKUP_FILENAME,
+            apply=True,
+            confirm="b" * 64,
+            mode=RestoreMode.FRESH_TARGET,
+            executor=object(),  # type: ignore[arg-type]
+        )
+    assert run_restore_container(
+        object(),  # type: ignore[arg-type]
+        ctx,
+        BACKUP_FILENAME,
+        apply=True,
+        confirm="a" * 64,
+        mode=RestoreMode.FRESH_TARGET,
+        on_backup=lambda: backup_calls.append("backup"),
+        on_applied=lambda: applied.append("applied"),
+        executor=object(),  # type: ignore[arg-type]
+    )
+    assert applied == ["applied", "applied"]
+    assert backup_calls == []
+
+
+class TransferSession:
+    def __init__(self) -> None:
+        self.gets: list[tuple[str, Path, float | None]] = []
+        self.puts: list[tuple[Path, str, bool, float | None]] = []
+        self.closed = False
+
+    def get(
+        self,
+        remote_path: str,
+        local_path: Path,
+        *,
+        timeout: float | None = None,
+    ) -> None:
+        self.gets.append((remote_path, Path(local_path), timeout))
+        Path(local_path).write_bytes(Path(remote_path).read_bytes())
+
+    def put(
+        self,
+        local_path: Path,
+        remote_path: str,
+        *,
+        mkdir: bool = False,
+        timeout: float | None = None,
+    ) -> None:
+        self.puts.append((Path(local_path), remote_path, mkdir, timeout))
+        target = Path(remote_path)
+        if mkdir:
+            target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(Path(local_path).read_bytes())
+
+    def run(
+        self,
+        command: str,
+        *,
+        timeout: float | None = 30.0,
+        input: str | None = None,
+        sudo: bool = False,
+    ) -> RunResult:
+        del command, timeout, input, sudo
+        raise NotImplementedError
+
+    def run_batch(
+        self, commands: list[str], *, timeout: float | None = 30.0
+    ) -> list[RunResult]:
+        del commands, timeout
+        raise NotImplementedError
+
+    def stream_to(
+        self,
+        command: str,
+        source: object,
+        *,
+        timeout: float | None = None,
+    ) -> RunResult:
+        del command, source, timeout
+        raise NotImplementedError
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class TransferExecutor:
+    def __init__(self, remote_dir: Path) -> None:
+        self.remote_dir = remote_dir
+        self.commands: list[str] = []
+
+    def remote(
+        self,
+        _conn: object,
+        command: str,
+        *,
+        timeout: float | None = 30.0,
+        check: bool = True,
+        quiet: bool = False,
+        sudo: bool = False,
+    ) -> RunResult:
+        del timeout, check, quiet, sudo
+        self.commands.append(command)
+        if 'printf "%s\\n" "$backup_dir"' in command:
+            return RunResult(0, f"{self.remote_dir}\n", "")
+        if "if test -e " in command:
+            match = re.search(r'"\$backup_dir"/([A-Za-z0-9._-]+)', command)
+            assert match is not None
+            path = self.remote_dir / match.group(1)
+            return RunResult(0 if path.exists() or path.is_symlink() else 1, "", "")
+        if "if ! test -f " in command:
+            match = re.search(r'"\$backup_dir"/([A-Za-z0-9._-]+)', command)
+            assert match is not None
+            path = self.remote_dir / match.group(1)
+            if not path.is_file() or path.is_symlink():
+                return RunResult(1, "", "")
+            return RunResult(0, f"{path.stat().st_size}\n", "")
+        if "size=$(stat -c %s -- " in command:
+            size_match = re.search(r"size=\$\(stat -c %s -- (.+?)\)", command)
+            expected_match = re.search(r'test "\$size" = (\d+)', command)
+            mv_line = next(
+                line for line in command.splitlines() if line.startswith("mv -f -- ")
+            )
+            assert size_match is not None and expected_match is not None
+            temp = Path(shlex.split(size_match.group(1))[0])
+            final = Path(shlex.split(mv_line)[-1])
+            if not temp.is_file() or temp.stat().st_size != int(
+                expected_match.group(1)
+            ):
+                return RunResult(1, "", "")
+            temp.replace(final)
+            return RunResult(0, "", "")
+        if command.startswith("rm -f -- "):
+            parts = shlex.split(command)
+            Path(parts[3]).unlink(missing_ok=True)
+            return RunResult(0, "", "")
+        raise AssertionError(command)
+
+
+def _remote_backup_setup(tmp_path: Path) -> tuple[Path, PostgresConfig]:
+    remote_dir = tmp_path / "remote"
+    remote_dir.mkdir()
+    return remote_dir, _context(backups_path=str(remote_dir))
+
+
+def test_download_remote_backup_saves_archive_and_manifest(
+    tmp_path: Path,
+) -> None:
+    remote_dir, ctx = _remote_backup_setup(tmp_path)
+    archive_data = b"archive-bytes-" * 20
+    manifest_data = b'{"version": 1}'
+    (remote_dir / BACKUP_FILENAME).write_bytes(archive_data)
+    (remote_dir / f"{BACKUP_FILENAME}.manifest").write_bytes(manifest_data)
+    session = TransferSession()
+    executor = TransferExecutor(remote_dir)
+    dest = tmp_path / "local"
+    paths = download_remote_backup(
+        session,
+        ctx,
+        BACKUP_FILENAME,
+        dest,
+        executor=executor,
+    )
+    assert [path.name for path in paths] == [
+        BACKUP_FILENAME,
+        f"{BACKUP_FILENAME}.manifest",
+    ]
+    assert paths[0].read_bytes() == archive_data
+    assert paths[1].read_bytes() == manifest_data
+    assert [item[0] for item in session.gets] == [
+        str(remote_dir / BACKUP_FILENAME),
+        str(remote_dir / f"{BACKUP_FILENAME}.manifest"),
+    ]
+    assert not list(dest.glob(".*.part-*"))
+
+
+def test_download_remote_backup_rejects_conflicts_and_traversal(
+    tmp_path: Path,
+) -> None:
+    remote_dir, ctx = _remote_backup_setup(tmp_path)
+    (remote_dir / BACKUP_FILENAME).write_bytes(b"data")
+    dest = tmp_path / "local"
+    dest.mkdir()
+    existing = dest / BACKUP_FILENAME
+    existing.write_bytes(b"old")
+    session = TransferSession()
+    executor = TransferExecutor(remote_dir)
+    with pytest.raises(RuntimeError, match="local backup already exists"):
+        download_remote_backup(session, ctx, BACKUP_FILENAME, dest, executor=executor)
+    assert existing.read_bytes() == b"old"
+    assert session.gets == []
+    with pytest.raises(RuntimeError, match="invalid backup filename"):
+        download_remote_backup(session, ctx, "../escape", dest, executor=executor)
+    assert session.gets == []
+
+
+def test_download_remote_backup_rejects_missing_and_size_mismatch(
+    tmp_path: Path,
+) -> None:
+    remote_dir, ctx = _remote_backup_setup(tmp_path)
+    session = TransferSession()
+    executor = TransferExecutor(remote_dir)
+    with pytest.raises(RuntimeError, match="missing or invalid"):
+        download_remote_backup(
+            session, ctx, BACKUP_FILENAME, tmp_path / "local", executor=executor
+        )
+    (remote_dir / BACKUP_FILENAME).write_bytes(b"good-data")
+    (remote_dir / BACKUP_FILENAME).with_name(f"{BACKUP_FILENAME}.manifest").write_bytes(
+        b"manifest"
+    )
+
+    class ShortSession(TransferSession):
+        def get(
+            self,
+            remote_path: str,
+            local_path: Path,
+            *,
+            timeout: float | None = None,
+        ) -> None:
+            self.gets.append((remote_path, Path(local_path), timeout))
+            Path(local_path).write_bytes(b"short")
+
+    short = ShortSession()
+    dest = tmp_path / "short-local"
+    with pytest.raises(RuntimeError, match="size mismatch"):
+        download_remote_backup(short, ctx, BACKUP_FILENAME, dest, executor=executor)
+    assert not (dest / BACKUP_FILENAME).exists()
+    assert not list(dest.glob(".*.part-*"))
+
+
+def test_upload_remote_backup_uploads_archive_and_manifest(
+    tmp_path: Path,
+) -> None:
+    remote_dir, ctx = _remote_backup_setup(tmp_path)
+    local_dir = tmp_path / "local"
+    local_dir.mkdir()
+    archive = local_dir / BACKUP_FILENAME
+    archive.write_bytes(b"dump-bytes")
+    manifest = local_dir / f"{BACKUP_FILENAME}.manifest"
+    manifest.write_bytes(b"manifest")
+    session = TransferSession()
+    executor = TransferExecutor(remote_dir)
+    names = upload_remote_backup(
+        session,
+        ctx,
+        archive,
+        executor=executor,
+    )
+    assert list(names) == [BACKUP_FILENAME, f"{BACKUP_FILENAME}.manifest"]
+    assert (remote_dir / BACKUP_FILENAME).read_bytes() == b"dump-bytes"
+    assert (remote_dir / f"{BACKUP_FILENAME}.manifest").read_bytes() == b"manifest"
+    assert sorted(path.name for path in remote_dir.iterdir()) == sorted(names)
+
+
+def test_upload_remote_backup_rejects_conflicts_and_missing_manifest(
+    tmp_path: Path,
+) -> None:
+    remote_dir, ctx = _remote_backup_setup(tmp_path)
+    local_dir = tmp_path / "local"
+    local_dir.mkdir()
+    archive = local_dir / BACKUP_FILENAME
+    archive.write_bytes(b"new")
+    (local_dir / f"{BACKUP_FILENAME}.manifest").write_bytes(b"manifest")
+    (remote_dir / BACKUP_FILENAME).write_bytes(b"existing")
+    session = TransferSession()
+    executor = TransferExecutor(remote_dir)
+    with pytest.raises(RuntimeError, match="remote backup already exists"):
+        upload_remote_backup(session, ctx, archive, executor=executor)
+    assert session.puts == []
+    assert (remote_dir / BACKUP_FILENAME).read_bytes() == b"existing"
+    archive.unlink()
+    archive.write_bytes(b"new")
+    (local_dir / f"{BACKUP_FILENAME}.manifest").unlink()
+    with pytest.raises(RuntimeError, match="local backup manifest does not exist"):
+        upload_remote_backup(session, ctx, archive, executor=executor)
+    assert session.puts == []
+
+
+def test_upload_remote_backup_cleans_temp_file_on_put_failure(tmp_path: Path) -> None:
+    remote_dir, ctx = _remote_backup_setup(tmp_path)
+    local_dir = tmp_path / "local"
+    local_dir.mkdir()
+    archive = local_dir / BACKUP_FILENAME
+    archive.write_bytes(b"dump")
+    (local_dir / f"{BACKUP_FILENAME}.manifest").write_bytes(b"manifest")
+
+    class FailingPutSession(TransferSession):
+        def put(
+            self,
+            local_path: Path,
+            remote_path: str,
+            *,
+            mkdir: bool = False,
+            timeout: float | None = None,
+        ) -> None:
+            self.puts.append((Path(local_path), remote_path, mkdir, timeout))
+            target = Path(remote_path)
+            if mkdir:
+                target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"partial")
+            raise RuntimeError("upload interrupted")
+
+    session = FailingPutSession()
+    executor = TransferExecutor(remote_dir)
+    with pytest.raises(RuntimeError, match="upload interrupted"):
+        upload_remote_backup(session, ctx, archive, executor=executor)
+    assert list(remote_dir.iterdir()) == []

@@ -14,6 +14,10 @@ from pathlib import Path
 from typing import BinaryIO, cast
 
 from deploy_kit.config import (
+    DEFAULT_CONTAINER_ENV_FILE,
+    DEFAULT_CONTAINER_NETWORK,
+    DEFAULT_CONTAINER_PLATFORM,
+    DEFAULT_CONTAINER_RESTART_POLICY,
     DEFAULT_HEALTHCHECK_OPTIONS,
     BuildConfigAbc,
     Compressor,
@@ -27,9 +31,12 @@ from deploy_kit.ssh import RunResult, SshSession
 
 __all__ = [
     "DEFAULT_HEALTHCHECK_OPTIONS",
+    "DOCKER_BUILD_CMD",
     "DOCKER_PS_JSON",
+    "DOCKER_PULL_CMD",
     "DOCKER_STATS_JSON",
     "HOST_STATS_CMD",
+    "WATCHTOWER_DISABLE_LABEL",
     "ContainerSpec",
     "ContainerStat",
     "ContainerStatus",
@@ -46,6 +53,9 @@ __all__ = [
     "stream_image",
 ]
 
+DOCKER_PULL_CMD = f"docker pull --platform={DEFAULT_CONTAINER_PLATFORM}"
+DOCKER_BUILD_CMD = f"docker buildx build --platform={DEFAULT_CONTAINER_PLATFORM}"
+WATCHTOWER_DISABLE_LABEL = "com.centurylinklabs.watchtower.enable=false"
 DOCKER_PS_JSON = "docker ps -a --no-trunc --format '{{json .}}'"
 DOCKER_STATS_JSON = "docker stats --no-stream --format '{{json .}}'"
 HOST_STATS_CMD = (
@@ -137,18 +147,18 @@ class ContainerSpec:
     """Parameters used to render and recreate a Docker container."""
 
     image: str
-    name: str | None = None
+    name: str = ""
     command: tuple[str, ...] = ()
-    network: str | None = None
-    platform: str | None = None
-    publish: str | None = None
-    env_file: str | None = None
+    network: str = DEFAULT_CONTAINER_NETWORK
+    platform: str = DEFAULT_CONTAINER_PLATFORM
+    publish: str = ""
+    env_file: str = DEFAULT_CONTAINER_ENV_FILE
     env_vars: tuple[tuple[str, str], ...] = ()
     labels: tuple[str, ...] = ()
     volumes: tuple[str, ...] = ()
-    healthcheck_cmd: str | None = None
+    healthcheck_cmd: str = ""
     healthcheck_options: str = DEFAULT_HEALTHCHECK_OPTIONS
-    restart_policy: str = "unless-stopped"
+    restart_policy: str = DEFAULT_CONTAINER_RESTART_POLICY
 
     @classmethod
     def from_config(
@@ -173,9 +183,7 @@ class ContainerSpec:
     def _validate(self) -> None:
         if not self.image or any(ch.isspace() for ch in self.image):
             raise ValueError("invalid container image")
-        if self.name is not None and (
-            not self.name or any(ch.isspace() for ch in self.name)
-        ):
+        if self.name and any(ch.isspace() for ch in self.name):
             raise ValueError("invalid container name")
         for key, _ in self.env_vars:
             if not key or "=" in key:

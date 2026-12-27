@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Awaitable, Callable
 from io import BytesIO
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -276,3 +277,58 @@ def test_ssh_run_batch_failure_cancels_remaining_tasks(
         assert fake.cancelled == ["slow"]
     finally:
         connection.close()
+
+
+def test_ssh_sftp_download_and_error_mapping(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import asyncssh
+
+    remote = "remote/data.bin"
+    local = tmp_path / "local.bin"
+    calls: list[tuple[str, str]] = []
+
+    class FakeSftp:
+        async def __aenter__(self) -> object:
+            return self
+
+        async def __aexit__(self, *_exc: object) -> None:
+            return None
+
+        async def get(self, remote_path: str, local_path: str) -> None:
+            calls.append((remote_path, local_path))
+            if remote_path == "missing":
+                raise asyncssh.SFTPNoSuchFile("missing")
+            Path(local_path).write_bytes(b"payload")
+
+    class FakeConn:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+        async def wait_closed(self) -> None:
+            return None
+
+        def start_sftp_client(self) -> object:
+            return FakeSftp()
+
+    fake = FakeConn()
+
+    async def fake_connect(*_args: object, **_kwargs: object) -> FakeConn:
+        return fake
+
+    monkeypatch.setattr(asyncssh, "connect", fake_connect)
+    connection = SshConnection(
+        SshTarget(host=APP_HOST, port=APP_PORT, user=APP_USER, known_hosts="ignore")
+    )
+    try:
+        connection.get(remote, local)
+        assert local.read_bytes() == b"payload"
+        assert calls == [(remote, str(local))]
+        with pytest.raises(SshError, match="download failed"):
+            connection.get("missing", local)
+    finally:
+        connection.close()
+    assert fake.closed

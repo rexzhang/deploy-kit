@@ -10,12 +10,26 @@
         - Replace shared concrete config classes with *ConfigAbc bases; projects define concrete *Config subclasses and a DeployConfig root passed as config_cls to load_config
         - Move container registry/build under [container.*], wheel settings under [wheel.*], and env SSH/container/delivery settings into nested tables with defaults on every field
         - Remove compatibility aliases, extra_tables and load_target_config
+    - refactor(config)!: align shared container defaults and remove unused optional config fields
+        - Export DEFAULT_CONTAINER_* constants and use them in EnvConfigAbc, EnvContainerConfigAbc, ContainerSpec and PostgresConfig
+        - Require non-Optional defaults for container registry/build, SSH settings, backup path, wheel paths and container fields
+    - refactor(postgres)!: replace restore in_place flag with RestoreMode
+        - Accept RestoreMode staged, in-place and fresh-target in preflight_restore and run_restore_container; RestorePreflight.mode uses RestoreMode
 - Features:
     - feat(config): add shared DeployEnv enum
         - Define local, dev, test, uat and prd envs for shared CLI env selection
+    - feat(docker): export shared Docker command and Watchtower label constants
+        - Expose DOCKER_PULL_CMD, DOCKER_BUILD_CMD and WATCHTOWER_DISABLE_LABEL for cross-project use
+    - feat(ssh): add SFTP download to SshConnection
+        - Expose SshSession.get with timeout and error mapping, reusing the jump-host tunnel connection
+    - feat(postgres): promote fresh-target restore and backup file transfer helpers
+        - Move fresh-target preflight and restore flow into deploy_kit.postgres with verified empty target checks and RestoreMode
+        - Add download_remote_backup, upload_remote_backup and backup_dir_prelude with validated filenames, atomic transfers and custom backup paths
 - Docs:
     - docs: add AGENTS.md repository conventions
         - Document module boundaries, verification commands, protocol contracts and implementation invariants for AI coding agents
+    - docs(config): document config inheritance and runtime mapping rules
+        - Explain get_type_hints and fromdict field resolution, when concrete *Config subclasses and field redeclarations are required, and why env and containers must be redeclared at runtime
 - CI:
     - ci: temporarily disable PostgreSQL integration job
         - Skip the Docker-based integration job until a Docker-capable self-hosted runner is available

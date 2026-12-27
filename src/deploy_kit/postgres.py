@@ -2,12 +2,17 @@
 
 import hashlib
 import json
+import os
+import re
 import shlex
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from enum import StrEnum
+from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urlparse
 
+from deploy_kit.config import DEFAULT_CONTAINER_ENV_FILE, DEFAULT_CONTAINER_NETWORK
 from deploy_kit.errors import CommandError, RestoreOutcomeUnknownError, SshError
 from deploy_kit.execution import Executor
 from deploy_kit.paths import path_expr, work_prelude
@@ -15,6 +20,7 @@ from deploy_kit.ssh import SshSession
 
 MANIFEST_HEADER = "ESI-DB-BACKUP-MANIFEST\tv2"
 _LEGACY_MANIFEST_HEADER = "ESI-DB-BACKUP-MANIFEST\tv1"
+_BACKUP_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 _DJANGO_ONLY_QUERY_PARAMS = frozenset({"conn_max_age", "conn_health_checks", "pool"})
 _LIBPQ_QUERY_PARAMS = frozenset(
@@ -90,6 +96,12 @@ class DatabaseCredentials:
     libpq_params: tuple[tuple[str, str], ...] = field(default=(), repr=False)
 
 
+class RestoreMode(StrEnum):
+    STAGED = "staged"
+    IN_PLACE = "in-place"
+    FRESH_TARGET = "fresh-target"
+
+
 @dataclass(frozen=True, slots=True)
 class DatabaseIdentity:
     cluster_id: str
@@ -118,12 +130,12 @@ class PostgresConfig:
     env: str
     workpath: str
     pg_image: str
-    network: str
     admin_database_uri: str = field(repr=False)
-    restore_target_db: str
     application_containers: tuple[str, ...]
-    env_file: str = ".env"
-    backups_path: str | None = None
+    network: str = DEFAULT_CONTAINER_NETWORK
+    restore_target_db: str = ""
+    env_file: str = DEFAULT_CONTAINER_ENV_FILE
+    backups_path: str = ""
     backups_dir_name: str = "backups"
     keep_days: int = 10
     migration_table: str = "django_migrations"
@@ -157,7 +169,7 @@ class BackupManifest:
 
 @dataclass(frozen=True, slots=True)
 class RestorePreflight:
-    mode: str
+    mode: RestoreMode
     filename: str
     manifest: BackupManifest
     manifest_sha256: str
@@ -218,12 +230,21 @@ def _remote_work_path(raw: str, *, default: str) -> str:
 
 
 def _env_file_expr(ctx: PostgresConfig) -> str:
-    return _remote_work_path(ctx.env_file, default=".env")
+    return _remote_work_path(ctx.env_file, default=DEFAULT_CONTAINER_ENV_FILE)
 
 
 def _backup_dir_expr(ctx: PostgresConfig) -> str:
-    raw = ctx.backups_path if ctx.backups_path is not None else ctx.backups_dir_name
+    raw = ctx.backups_path or ctx.backups_dir_name
     return _remote_work_path(raw, default="backups")
+
+
+def backup_dir_prelude(ctx: PostgresConfig) -> str:
+    """Shell prelude defining work and backup_dir for backup operations."""
+    return (
+        "set -e\n"
+        f"work=$(cd {path_expr(ctx.workpath)} && pwd -P)\n"
+        f"backup_dir={_backup_dir_expr(ctx)}\n"
+    )
 
 
 def require_admin_database_uri(ctx: PostgresConfig) -> DatabaseCredentials:
@@ -496,7 +517,11 @@ def schema_fingerprint(
 
 
 def validate_backup_filename(filename: str) -> str:
-    if not filename or "/" in filename or ".." in filename:
+    if (
+        not filename
+        or ".." in filename
+        or _BACKUP_FILENAME_RE.fullmatch(filename) is None
+    ):
         raise RuntimeError(
             f"invalid backup filename: {filename!r}; pass a plain filename"
         )
@@ -689,11 +714,7 @@ sync
 rm -f -- "$dtmp" "$mtmp"
 trap - EXIT
 """
-    prelude = (
-        f"set -e\nwork=$(cd {path_expr(ctx.workpath)} && pwd -P)\n"
-        f"backup_dir={_backup_dir_expr(ctx)}\n"
-        'mkdir -p "$backup_dir"\n'
-    )
+    prelude = backup_dir_prelude(ctx) + 'mkdir -p "$backup_dir"\n'
     pgpassword = shlex.quote(f"PGPASSWORD={admin_creds.password}")
     docker = (
         f"docker run --rm --network {ctx.network}"
@@ -923,14 +944,175 @@ def _ensure_containers_stopped(
         )
 
 
+_FRESH_TARGET_OBJECTS_SQL = """
+SELECT coalesce(jsonb_agg(entry ORDER BY entry), '[]'::jsonb)::text
+FROM (
+  SELECT 'relation:' || n.nspname || '.' || c.relname AS entry
+  FROM pg_class c
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE n.nspname = current_schema()
+    AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')
+  UNION ALL
+  SELECT 'function:' || n.nspname || '.' || p.proname
+  FROM pg_proc p
+  JOIN pg_namespace n ON n.oid = p.pronamespace
+  LEFT JOIN pg_depend dep
+    ON dep.objid = p.oid
+    AND dep.classid = 'pg_proc'::regclass
+    AND dep.deptype = 'e'
+  WHERE n.nspname = current_schema() AND dep.objid IS NULL
+  UNION ALL
+  SELECT 'type:' || n.nspname || '.' || t.typname
+  FROM pg_type t
+  JOIN pg_namespace n ON n.oid = t.typnamespace
+  WHERE n.nspname = current_schema() AND (
+    t.typtype IN ('d', 'e') OR (
+      t.typtype = 'c' AND EXISTS (
+        SELECT 1 FROM pg_class c
+        WHERE c.oid = t.typrelid AND c.relkind = 'c'
+      )
+    )
+  )
+) AS objects
+"""
+
+
+def _fetch_fresh_target_objects(
+    conn: SshSession,
+    ctx: PostgresConfig,
+    creds: DatabaseCredentials,
+    *,
+    executor: Executor,
+) -> list[str]:
+    output = executor.remote_output(
+        conn,
+        psql_query_command(ctx, creds, _FRESH_TARGET_OBJECTS_SQL),
+        timeout=60.0,
+    )
+    raw = output.strip()
+    if not raw:
+        raise RuntimeError("could not read fresh-target schema objects")
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        raise RuntimeError("could not parse fresh-target schema objects") from None
+    if not isinstance(parsed, list) or not all(
+        isinstance(item, str) for item in parsed
+    ):
+        raise RuntimeError("invalid fresh-target schema object list")
+    return sorted(parsed)
+
+
+def _preflight_fresh_restore(
+    conn: SshSession,
+    ctx: PostgresConfig,
+    filename: str,
+    manifest: BackupManifest,
+    manifest_sha: str,
+    *,
+    executor: Executor,
+) -> RestorePreflight:
+    if manifest.schema_sha256 is None:
+        raise RuntimeError(
+            "fresh-target restore refused: backup has no schema fingerprint"
+        )
+    admin_creds = require_admin_database_uri(ctx)
+    app_creds = _fetch_database_credentials(conn, ctx, executor=executor)
+    if app_creds.dbname != admin_creds.dbname:
+        raise RuntimeError(
+            "fresh-target restore refused: DATABASE_URI and admin_database_uri "
+            "target different databases"
+        )
+    target_identity = _query_identity(conn, ctx, admin_creds, executor=executor)
+    if manifest.env != ctx.env:
+        raise RuntimeError("backup manifest env does not match current env")
+    if target_identity.database != manifest.database:
+        raise RuntimeError(
+            "fresh-target restore refused: target database name differs from backup"
+        )
+    if target_identity.schema != manifest.schema:
+        raise RuntimeError(
+            "fresh-target restore refused: target schema differs from backup"
+        )
+    _ensure_containers_stopped(conn, ctx, executor=executor)
+    target_objects = _fetch_fresh_target_objects(
+        conn, ctx, admin_creds, executor=executor
+    )
+    if target_objects:
+        raise RuntimeError("fresh-target restore refused: target schema is not empty")
+    schema_ok = _query_scalar(
+        conn,
+        ctx,
+        admin_creds,
+        "SELECT has_schema_privilege(current_user, current_schema(), 'CREATE')",
+        executor=executor,
+    )
+    if schema_ok not in ("t", "true", "1"):
+        raise RuntimeError("restore connection lacks CREATE privilege on target schema")
+    session_count = int(
+        _query_scalar(
+            conn,
+            ctx,
+            admin_creds,
+            "SELECT count(*) FROM pg_stat_activity "
+            "WHERE datname = current_database() AND pid <> pg_backend_pid() "
+            "AND backend_type = 'client backend'",
+            executor=executor,
+        )
+    )
+    if session_count > 0:
+        raise RuntimeError(
+            "target database still has active client/PgBouncer sessions; "
+            "drain them before restore"
+        )
+    payload = {
+        "operation": "deploy-restore-fresh-target",
+        "env": ctx.env,
+        "filename": filename,
+        "archive_sha256": manifest.archive_sha256,
+        "archive_bytes": manifest.archive_bytes,
+        "manifest_sha256": manifest_sha,
+        "backup_schema_sha256": manifest.schema_sha256,
+        "manifest_target": {
+            "cluster_id": manifest.cluster_id,
+            "database_oid": manifest.database_oid,
+            "database": manifest.database,
+            "schema": manifest.schema,
+            "server_addr": manifest.server_addr,
+            "server_port": manifest.server_port,
+        },
+        "target_identity": list(target_identity.as_tuple()),
+        "target_schema_objects": target_objects,
+    }
+    fingerprint = hashlib.sha256(
+        json.dumps(
+            payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+    ).hexdigest()
+    return RestorePreflight(
+        mode=RestoreMode.FRESH_TARGET,
+        filename=filename,
+        manifest=manifest,
+        manifest_sha256=manifest_sha,
+        target_identity=target_identity,
+        target_creds=admin_creds,
+        target_dbname=target_identity.database,
+        live_tables={},
+        live_migrations=(),
+        fingerprint=fingerprint,
+        live_schema_sha256=None,
+    )
+
+
 def preflight_restore(
     conn: SshSession,
     ctx: PostgresConfig,
     filename: str,
     *,
-    in_place: bool,
+    mode: RestoreMode,
     executor: Executor,
 ) -> RestorePreflight:
+    mode = RestoreMode(mode)
     (
         manifest,
         manifest_sha,
@@ -939,6 +1121,10 @@ def preflight_restore(
         _toc_objects,
         _toc_functions,
     ) = load_remote_backup(conn, ctx, filename, executor=executor)
+    if mode is RestoreMode.FRESH_TARGET:
+        return _preflight_fresh_restore(
+            conn, ctx, filename, manifest, manifest_sha, executor=executor
+        )
     admin_creds = require_admin_database_uri(ctx)
     app_creds = _fetch_database_credentials(conn, ctx, executor=executor)
     admin_identity = _verify_application_database_identity(
@@ -960,7 +1146,7 @@ def preflight_restore(
         raise RuntimeError("backup manifest env does not match current env")
     _ensure_containers_stopped(conn, ctx, executor=executor)
     live_schema_state: str | None = None
-    if in_place:
+    if mode is RestoreMode.IN_PLACE:
         if manifest.schema_sha256 is None:
             raise RuntimeError(
                 "in-place restore refused: v1 backup has no schema fingerprint; restore to a new database"
@@ -1052,7 +1238,7 @@ def preflight_restore(
         )
     payload = {
         "operation": "deploy-restore",
-        "mode": "in-place" if in_place else "staged",
+        "mode": mode.value,
         "env": ctx.env,
         "filename": filename,
         "archive_sha256": manifest.archive_sha256,
@@ -1079,7 +1265,7 @@ def preflight_restore(
         ).encode("utf-8")
     ).hexdigest()
     return RestorePreflight(
-        mode="in-place" if in_place else "staged",
+        mode=mode,
         filename=filename,
         manifest=manifest,
         manifest_sha256=manifest_sha,
@@ -1102,7 +1288,7 @@ def print_restore_preflight(preflight: RestorePreflight) -> None:
     print(
         f"tables: {len(preflight.manifest.tables)} expected rows: {sum(preflight.manifest.tables.values())}"
     )
-    if preflight.mode == "in-place":
+    if preflight.mode is RestoreMode.IN_PLACE:
         for table_name in sorted(
             set(preflight.live_tables) | set(preflight.manifest.tables)
         ):
@@ -1153,13 +1339,15 @@ def perform_restore(
         conn,
         ctx,
         preflight.filename,
-        in_place=preflight.mode == "in-place",
+        mode=preflight.mode,
         executor=executor,
     )
     if current.fingerprint != preflight.fingerprint:
         raise RuntimeError("restore target state changed before write; rerun preflight")
     creds = preflight.target_creds
-    clean_option = "--clean --if-exists " if preflight.mode == "in-place" else ""
+    clean_option = (
+        "--clean --if-exists " if preflight.mode is RestoreMode.IN_PLACE else ""
+    )
     pgpassword = shlex.quote(f"PGPASSWORD={creds.password}")
     script = f"""set -eu
 umask 077
@@ -1218,7 +1406,7 @@ def run_restore_container(
     *,
     apply: bool = False,
     confirm: str = "",
-    in_place: bool = False,
+    mode: RestoreMode = RestoreMode.STAGED,
     on_backup: Callable[[], None] | None = None,
     on_applied: Callable[[], None] | None = None,
     executor: Executor,
@@ -1227,9 +1415,8 @@ def run_restore_container(
 
     Returns True when restore was applied, False for a preflight-only run.
     """
-    preflight = preflight_restore(
-        conn, ctx, filename, in_place=in_place, executor=executor
-    )
+    mode = RestoreMode(mode)
+    preflight = preflight_restore(conn, ctx, filename, mode=mode, executor=executor)
     print_restore_preflight(preflight)
     if not apply:
         return False
@@ -1237,26 +1424,201 @@ def run_restore_container(
         raise RuntimeError("restore --apply requires --confirm <fingerprint>")
     if confirm != preflight.fingerprint:
         raise RuntimeError("restore confirmation fingerprint mismatch; rerun preflight")
-    rechecked = preflight_restore(
-        conn, ctx, filename, in_place=in_place, executor=executor
-    )
+    rechecked = preflight_restore(conn, ctx, filename, mode=mode, executor=executor)
     if rechecked.fingerprint != confirm:
         raise RuntimeError(
             "restore target state changed after confirmation; rerun preflight"
         )
-    if in_place:
+    if mode is RestoreMode.IN_PLACE:
         run_backup_container(conn, ctx, executor=executor, prune=False)
         if on_backup is not None:
             on_backup()
     perform_restore(conn, ctx, rechecked, executor=executor)
     if on_applied is not None:
         on_applied()
-    if in_place:
+    if mode is RestoreMode.IN_PLACE:
         print(
             "in-place restore applied; verify application state before resuming traffic"
+        )
+    elif mode is RestoreMode.FRESH_TARGET:
+        print(
+            "fresh-target restore applied; verify application state before resuming traffic"
         )
     else:
         print(
             "staged restore verified; switching the production database is a separate manual step"
         )
     return True
+
+
+def _join_remote(directory: str, name: str) -> str:
+    return f"{directory.rstrip('/')}/{name}" if directory != "/" else f"/{name}"
+
+
+def _resolve_remote_backup_dir(
+    conn: SshSession,
+    ctx: PostgresConfig,
+    *,
+    executor: Executor,
+) -> str:
+    result = executor.remote(
+        conn,
+        backup_dir_prelude(ctx) + 'printf "%s\\n" "$backup_dir"',
+        timeout=60.0,
+        check=True,
+        quiet=True,
+    )
+    lines = result.stdout.splitlines()
+    if len(lines) != 1 or not lines[0].startswith("/"):
+        raise RuntimeError("remote backup directory path is invalid")
+    return lines[0]
+
+
+def _remote_backup_file_exists(
+    conn: SshSession,
+    ctx: PostgresConfig,
+    filename: str,
+    *,
+    executor: Executor,
+) -> bool:
+    file_expr = f'"$backup_dir"/{shlex.quote(filename)}'
+    command = (
+        backup_dir_prelude(ctx)
+        + f"if test -e {file_expr} || test -L {file_expr}; then exit 0; fi\n"
+        "exit 1\n"
+    )
+    result = executor.remote(conn, command, timeout=60.0, check=False, quiet=True)
+    return result.return_code == 0
+
+
+def _remote_regular_file_size(
+    conn: SshSession,
+    ctx: PostgresConfig,
+    filename: str,
+    *,
+    executor: Executor,
+) -> int | None:
+    file_expr = f'"$backup_dir"/{shlex.quote(filename)}'
+    command = (
+        backup_dir_prelude(ctx)
+        + f"if ! test -f {file_expr} || test -L {file_expr}; then exit 1; fi\n"
+        + f"stat -c %s -- {file_expr}\n"
+    )
+    result = executor.remote(conn, command, timeout=60.0, check=False, quiet=True)
+    if result.return_code != 0:
+        return None
+    size_text = result.stdout.strip()
+    try:
+        total = int(size_text)
+    except ValueError as exc:
+        raise RuntimeError(f"remote backup size is invalid: {filename}") from exc
+    if total < 0:
+        raise RuntimeError(f"remote backup size is invalid: {filename}")
+    return total
+
+
+def download_remote_backup(
+    conn: SshSession,
+    ctx: PostgresConfig,
+    filename: str,
+    dest_dir: Path,
+    *,
+    overwrite: bool = False,
+    executor: Executor,
+) -> tuple[Path, ...]:
+    validated = validate_backup_filename(filename)
+    archive_size = _remote_regular_file_size(conn, ctx, validated, executor=executor)
+    if archive_size is None:
+        raise RuntimeError(f"remote backup file is missing or invalid: {validated}")
+    files: list[tuple[str, int]] = [(validated, archive_size)]
+    if not validated.endswith(".manifest"):
+        manifest_name = f"{validated}.manifest"
+        manifest_size = _remote_regular_file_size(
+            conn, ctx, manifest_name, executor=executor
+        )
+        if manifest_size is not None:
+            files.append((manifest_name, manifest_size))
+    destination_dir = Path(dest_dir).expanduser()
+    destination_dir.mkdir(parents=True, exist_ok=True)
+    targets = [(name, destination_dir / name, size) for name, size in files]
+    if not overwrite:
+        for _, target, _ in targets:
+            if target.exists():
+                raise RuntimeError(
+                    f"local backup already exists: {target}; pass --overwrite to replace"
+                )
+    remote_dir = _resolve_remote_backup_dir(conn, ctx, executor=executor)
+    downloaded: list[Path] = []
+    for name, target, expected_size in targets:
+        temp_path = target.with_name(f".{name}.part-{os.getpid()}")
+        try:
+            conn.get(_join_remote(remote_dir, name), temp_path)
+            if temp_path.stat().st_size != expected_size:
+                raise RuntimeError(f"downloaded backup size mismatch: {name}")
+            with temp_path.open("r+b") as handle:
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp_path, target)
+        finally:
+            temp_path.unlink(missing_ok=True)
+        downloaded.append(target)
+    return tuple(downloaded)
+
+
+def upload_remote_backup(
+    conn: SshSession,
+    ctx: PostgresConfig,
+    local_path: Path,
+    *,
+    overwrite: bool = False,
+    executor: Executor,
+) -> tuple[str, ...]:
+    path = Path(local_path).expanduser()
+    if not path.is_file():
+        raise RuntimeError(f"local backup file does not exist: {path}")
+    filename = validate_backup_filename(path.name)
+    files = [path]
+    if not filename.endswith(".manifest"):
+        manifest = path.with_name(f"{filename}.manifest")
+        if not manifest.is_file():
+            raise RuntimeError(f"local backup manifest does not exist: {manifest}")
+        files.append(manifest)
+    if not overwrite:
+        for file_path in files:
+            if _remote_backup_file_exists(conn, ctx, file_path.name, executor=executor):
+                raise RuntimeError(
+                    f"remote backup already exists: {file_path.name}; "
+                    "pass --overwrite to replace"
+                )
+    remote_dir = _resolve_remote_backup_dir(conn, ctx, executor=executor)
+    uploaded: list[str] = []
+    for file_path in files:
+        name = file_path.name
+        size = file_path.stat().st_size
+        temp_remote = _join_remote(remote_dir, f".{name}.part-{os.getpid()}")
+        final_remote = _join_remote(remote_dir, name)
+        try:
+            conn.put(file_path, temp_remote, mkdir=True)
+            executor.remote(
+                conn,
+                "set -e\n"
+                f"size=$(stat -c %s -- {shlex.quote(temp_remote)})\n"
+                f'test "$size" = {size}\n'
+                f"mv -f -- {shlex.quote(temp_remote)} {shlex.quote(final_remote)}\n",
+                timeout=60.0,
+                check=True,
+                quiet=True,
+            )
+        finally:
+            try:
+                executor.remote(
+                    conn,
+                    f"rm -f -- {shlex.quote(temp_remote)}",
+                    timeout=30.0,
+                    check=False,
+                    quiet=True,
+                )
+            except Exception:
+                pass
+        uploaded.append(name)
+    return tuple(uploaded)

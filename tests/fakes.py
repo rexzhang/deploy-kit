@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import BinaryIO
 
@@ -10,10 +10,17 @@ from deploy_kit.ssh import RunResult
 
 
 class RecordingSession:
-    def __init__(self, responses: Sequence[RunResult | BaseException] = ()) -> None:
+    def __init__(
+        self,
+        responses: Sequence[RunResult | BaseException] = (),
+        *,
+        get_files: Mapping[str, bytes] | None = None,
+    ) -> None:
         self.responses = list(responses)
+        self.get_files = dict(get_files or {})
         self.runs: list[tuple[str, float | None, bool]] = []
         self.puts: list[tuple[Path, str, bool, float | None]] = []
+        self.gets: list[tuple[str, Path, float | None]] = []
         self.closed = False
 
     def run(
@@ -40,6 +47,17 @@ class RecordingSession:
         timeout: float | None = None,
     ) -> None:
         self.puts.append((local_path, remote_path, mkdir, timeout))
+
+    def get(
+        self,
+        remote_path: str,
+        local_path: Path,
+        *,
+        timeout: float | None = None,
+    ) -> None:
+        path = Path(local_path)
+        self.gets.append((remote_path, path, timeout))
+        path.write_bytes(self.get_files.get(remote_path, b""))
 
     def run_batch(
         self, commands: Sequence[str], *, timeout: float | None = 30.0

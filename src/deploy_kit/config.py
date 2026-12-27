@@ -27,6 +27,10 @@ from deploy_kit.ssh import SshTarget, parse_ssh_jump
 __all__ = [
     "BuildConfigAbc",
     "Compressor",
+    "DEFAULT_CONTAINER_ENV_FILE",
+    "DEFAULT_CONTAINER_NETWORK",
+    "DEFAULT_CONTAINER_PLATFORM",
+    "DEFAULT_CONTAINER_RESTART_POLICY",
     "DEFAULT_HEALTHCHECK_OPTIONS",
     "ContainerConfigAbc",
     "DbConfigAbc",
@@ -48,6 +52,10 @@ __all__ = [
 _T = TypeVar("_T")
 _TConfig = TypeVar("_TConfig")
 DEFAULT_HEALTHCHECK_OPTIONS = " --health-interval 60s --health-timeout 10s --health-retries 3 --health-start-period 60s"
+DEFAULT_CONTAINER_ENV_FILE = "container.env"
+DEFAULT_CONTAINER_NETWORK = "server"
+DEFAULT_CONTAINER_PLATFORM = "linux/amd64"
+DEFAULT_CONTAINER_RESTART_POLICY = "unless-stopped"
 _PULL_POLICIES = frozenset({"skip", "warn", "check"})
 _REINSTALL_MODES = frozenset({"same_version", "always", "never"})
 _UNINSTALL_FAILURE = frozenset({"abort", "warn"})
@@ -77,7 +85,7 @@ class RegistryConfigAbc:
     host: str = ""
     namespace: str = ""
     image: str = ""
-    untagged_env: str | None = "prd"
+    untagged_env: str = "prd"
 
     def require_components(self, path: str = "container.registry") -> None:
         if not self.host:
@@ -92,7 +100,7 @@ class RegistryConfigAbc:
 class BuildConfigAbc:
     base_image: str = ""
     env: str = ""
-    platform: str = "linux/amd64"
+    platform: str = DEFAULT_CONTAINER_PLATFORM
     build_args: tuple[tuple[str, str], ...] = ()
     pull_base: str = field(default="warn", metadata={"choices": _PULL_POLICIES})
     pull_base_quiet: bool = False
@@ -115,15 +123,15 @@ class DbConfigAbc:
 
 @dataclass(frozen=True, slots=True)
 class EnvSshConfigAbc:
-    host: str | None = None
+    host: str = ""
     port: int = field(default=22, metadata={"port": True})
-    user: str | None = None
-    known_hosts: str | None = None
-    jump: str | None = None
-    client_keys: tuple[str, ...] | None = None
-    ssh_password: str | None = field(default=None, repr=False, compare=False)
-    key_passphrase: str | None = field(default=None, repr=False, compare=False)
-    sudo_password: str | None = field(default=None, repr=False, compare=False)
+    user: str = ""
+    known_hosts: str = ""
+    jump: str = ""
+    client_keys: tuple[str, ...] = ()
+    ssh_password: str = field(default="", repr=False, compare=False)
+    key_passphrase: str = field(default="", repr=False, compare=False)
+    sudo_password: str = field(default="", repr=False, compare=False)
     load_ssh_config: bool = True
 
 
@@ -131,9 +139,9 @@ class EnvSshConfigAbc:
 class EnvContainerDeliveryConfigAbc:
     mode: DeliveryMode = DeliveryMode.REGISTRY
     compressor: Compressor = Compressor.ZSTD
-    remote_load_command: str | None = None
+    remote_load_command: str = ""
     remote_pull: bool = True
-    remote_pull_platform: str | None = None
+    remote_pull_platform: str = DEFAULT_CONTAINER_PLATFORM
     restart_command: str = ""
 
     def __post_init__(self) -> None:
@@ -153,9 +161,9 @@ class EnvContainerDeliveryConfigAbc:
 class WheelDeliveryConfigAbc:
     remote_dir: str = ""
     remote_python: str = "python3"
-    venv_path: str | None = None
+    venv_path: str = ""
     pip_command: tuple[str, ...] | None = None
-    tmp_dir: str | None = None
+    tmp_dir: str = ""
     pip_args: tuple[str, ...] = ()
     reinstall: str = field(
         default="same_version", metadata={"choices": _REINSTALL_MODES}
@@ -205,17 +213,17 @@ class WheelConfigAbc:
 @dataclass(frozen=True, slots=True)
 class EnvContainerConfigAbc:
     name: str = ""
-    command: tuple[str, ...] | None = None
-    publish: str | None = None
-    env_file: str | None = ".env"
+    command: tuple[str, ...] = ()
+    publish: str = ""
+    env_file: str = DEFAULT_CONTAINER_ENV_FILE
     env_vars: tuple[tuple[str, str], ...] = ()
     labels: tuple[str, ...] = ()
     volumes: tuple[str, ...] = ()
-    network: str | None = None
-    platform: str | None = None
-    healthcheck_cmd: str | None = None
+    network: str = DEFAULT_CONTAINER_NETWORK
+    platform: str = DEFAULT_CONTAINER_PLATFORM
+    healthcheck_cmd: str = ""
     healthcheck_options: str = DEFAULT_HEALTHCHECK_OPTIONS
-    restart_policy: str = "unless-stopped"
+    restart_policy: str = DEFAULT_CONTAINER_RESTART_POLICY
 
 
 _TContainer = TypeVar("_TContainer", bound=EnvContainerConfigAbc)
@@ -226,12 +234,12 @@ class EnvConfigAbc(Generic[_TContainer]):
     name: str = ""
     ssh: EnvSshConfigAbc = field(default_factory=EnvSshConfigAbc)
     workpath: str = ""
-    container_env_file: str | None = None
-    container_network: str | None = None
-    container_platform: str | None = None
-    container_restart_policy: str | None = None
-    backups_path: str | None = None
-    container_registry: RegistryConfigAbc | None = None
+    container_env_file: str = DEFAULT_CONTAINER_ENV_FILE
+    container_network: str = DEFAULT_CONTAINER_NETWORK
+    container_platform: str = DEFAULT_CONTAINER_PLATFORM
+    container_restart_policy: str = DEFAULT_CONTAINER_RESTART_POLICY
+    backups_path: str = ""
+    container_registry: RegistryConfigAbc = field(default_factory=RegistryConfigAbc)
     container_delivery: EnvContainerDeliveryConfigAbc = field(
         default_factory=EnvContainerDeliveryConfigAbc
     )
@@ -242,7 +250,7 @@ class EnvConfigAbc(Generic[_TContainer]):
     containers: dict[str, _TContainer] = field(default_factory=dict)
     post_deploy_commands: tuple[str, ...] = ()
     use_sudo: bool = False
-    unit_dir: str | None = None
+    unit_dir: str = ""
 
     def to_ssh_target(self) -> SshTarget | None:
         ssh = self.ssh
@@ -250,27 +258,30 @@ class EnvConfigAbc(Generic[_TContainer]):
             return None
         if not ssh.user:
             raise ConfigError(f"env.{self.name}.ssh.user: required when host is set")
-        keys = None
-        if ssh.client_keys is not None:
-            keys = tuple(Path(item).expanduser() for item in ssh.client_keys)
+        keys = (
+            tuple(Path(item).expanduser() for item in ssh.client_keys)
+            if ssh.client_keys
+            else None
+        )
+        known_hosts = ssh.known_hosts or None
         return SshTarget(
             host=ssh.host,
             port=ssh.port,
             user=ssh.user,
-            known_hosts=ssh.known_hosts,
-            jump=parse_ssh_jump(ssh.jump, known_hosts=ssh.known_hosts),
+            known_hosts=known_hosts,
+            jump=parse_ssh_jump(ssh.jump or None, known_hosts=known_hosts),
             client_keys=keys,
-            ssh_password=ssh.ssh_password,
-            key_passphrase=ssh.key_passphrase,
-            sudo_password=ssh.sudo_password,
+            ssh_password=ssh.ssh_password or None,
+            key_passphrase=ssh.key_passphrase or None,
+            sudo_password=ssh.sudo_password or None,
             load_ssh_config=ssh.load_ssh_config,
         )
 
 
 @dataclass(frozen=True, slots=True)
 class ContainerConfigAbc:
-    registry: RegistryConfigAbc | None = None
-    build: BuildConfigAbc | None = None
+    registry: RegistryConfigAbc = field(default_factory=RegistryConfigAbc)
+    build: BuildConfigAbc = field(default_factory=BuildConfigAbc)
 
 
 _TEnv = TypeVar("_TEnv", bound=EnvConfigAbc[Any])
@@ -308,10 +319,10 @@ class DeployConfigAbc(Generic[_TEnv]):
         env_registry = selected.container_registry
         registry = (
             env_registry
-            if env_registry is not None and not _registry_is_empty(env_registry)
+            if not _registry_is_empty(env_registry)
             else self.container.registry
         )
-        if registry is None:
+        if _registry_is_empty(registry):
             raise ConfigError("container.registry: required")
         registry.require_components()
         return registry
