@@ -15,10 +15,10 @@ deploy-kit @ git+https://git.example/org/deploy-kit.git@<commit-sha>
 - `errors`：公共异常层级与兼容别名
 - `ssh`：同步 SSH/SFTP 门面、并发命令与流式传输
 - `execution`：脱敏执行器与原始结果边界
-- `config`：`deploy.toml` 规范化配置与命令模板；提供 `DeployEnv` 标准环境枚举
+- `config`：`deploy.toml` 嵌套配置模型（`*ConfigAbc` 基类 + 项目 `DeployConfig`）、严格校验与命令模板；提供 `DeployEnv` 标准环境枚举
 - `registry`：镜像引用、Registry v2 读写与安全清理 tag
 - `docker`：容器规格、镜像构建/交付与状态观测
-- `wheel`：wheel 构建、上传、安装与版本校验；上传超时由 `WheelConfig.upload_timeout` 配置
+- `wheel`：wheel 构建、上传、安装与版本校验；上传超时由 `WheelDeliveryConfigAbc.upload_timeout` 配置
 - `systemd`：单元安装、重载与服务动作
 - `pipeline`：可组合的构建/交付/部署阶段
 - `paths`、`envfile`、`postgres`：远端路径、环境文件与 PostgreSQL 整库备份恢复

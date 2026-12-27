@@ -6,6 +6,10 @@
     - refactor(config)!: rename deployment stage naming to env
         - Rename DeployStage to DeployEnv and StageConfig to EnvConfig, update ProjectConfig envs/env, load_config env keyword, pipeline env helpers, container for_env, template {env} placeholder and PostgreSQL env fields
         - Keep deploy.toml [env.*] tables, CLI --env, backup manifest STAGE wire key and staged restore terminology unchanged
+    - refactor(config)!: redesign deploy.toml into nested config hierarchy
+        - Replace shared concrete config classes with *ConfigAbc bases; projects define concrete *Config subclasses and a DeployConfig root passed as config_cls to load_config
+        - Move container registry/build under [container.*], wheel settings under [wheel.*], and env SSH/container/delivery settings into nested tables with defaults on every field
+        - Remove compatibility aliases, extra_tables and load_target_config
 - Features:
     - feat(config): add shared DeployEnv enum
         - Define local, dev, test, uat and prd envs for shared CLI env selection

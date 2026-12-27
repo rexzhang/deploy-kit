@@ -13,7 +13,7 @@ import pytest
 from deploy_kit.config import (
     DEFAULT_HEALTHCHECK_OPTIONS as CONFIG_DEFAULT_HEALTHCHECK_OPTIONS,
 )
-from deploy_kit.config import BuildConfig, ContainerConfig, RegistryConfig
+from deploy_kit.config import BuildConfigAbc, EnvContainerConfigAbc, RegistryConfigAbc
 from deploy_kit.docker import (
     DEFAULT_HEALTHCHECK_OPTIONS,
     ContainerSpec,
@@ -28,7 +28,7 @@ from deploy_kit.docker import (
     render_run_command,
     stream_image,
 )
-from deploy_kit.errors import CommandError, SshTimeoutError
+from deploy_kit.errors import CommandError, ConfigError, SshTimeoutError
 from deploy_kit.execution import CommandExecutor
 from deploy_kit.ssh import RunResult
 
@@ -140,7 +140,7 @@ def test_render_long_and_one_shot_commands() -> None:
 
 
 def test_image_ref_env_tags() -> None:
-    registry = RegistryConfig(REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME)
+    registry = RegistryConfigAbc(REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME)
     assert ImageRef.for_env(registry, UNTAGGED_ENV).full_name() == (
         "registry.example.com/example/demo"
     )
@@ -149,6 +149,17 @@ def test_image_ref_env_tags() -> None:
     )
     with pytest.raises(ValueError):
         ImageRef("host", "ns", "img", "")
+
+
+def test_image_ref_for_env_rejects_missing_registry_components() -> None:
+    with pytest.raises(ConfigError, match=r"container\.registry\.host"):
+        ImageRef.for_env(RegistryConfigAbc(), ENV_NAME)
+    with pytest.raises(ConfigError, match=r"container\.registry\.namespace"):
+        ImageRef.for_env(RegistryConfigAbc(REGISTRY_HOST, "", IMAGE_NAME), ENV_NAME)
+    with pytest.raises(ConfigError, match=r"container\.registry\.image"):
+        ImageRef.for_env(
+            RegistryConfigAbc(REGISTRY_HOST, REGISTRY_NAMESPACE, ""), ENV_NAME
+        )
 
 
 def test_parse_and_format_observability() -> None:
@@ -227,10 +238,43 @@ def _flatten(call: object) -> str:
     return str(call)
 
 
+def test_build_image_validates_required_config_before_commands() -> None:
+    executor = RecordingExecutor()
+    image = ImageRef(REGISTRY_HOST, REGISTRY_NAMESPACE, BUILD_IMAGE_NAME, ENV_NAME)
+    with pytest.raises(ConfigError, match=r"container\.build\.base_image"):
+        build_image(BuildConfigAbc(), image, executor=executor)
+    assert executor.calls == []
+    with pytest.raises(ConfigError, match=r"container\.build\.platform"):
+        build_image(BuildConfigAbc(platform=""), image, executor=executor)
+    assert executor.calls == []
+    with pytest.raises(ConfigError, match=r"container\.build\.base_image"):
+        build_image(
+            BuildConfigAbc(pull_base="skip", inspect_base=True),
+            image,
+            executor=executor,
+        )
+    assert executor.calls == []
+
+
+def test_build_image_accepts_empty_base_image_without_pull_or_inspect() -> None:
+    executor = RecordingExecutor()
+    image = ImageRef(REGISTRY_HOST, REGISTRY_NAMESPACE, BUILD_IMAGE_NAME, ENV_NAME)
+    build_image(
+        BuildConfigAbc(pull_base="skip", inspect_base=False, prune="skip"),
+        image,
+        executor=executor,
+    )
+    assert len(executor.calls) == 1
+    assert executor.calls[0][0] == "local"
+    build_call = executor.calls[0][1]
+    assert isinstance(build_call, list)
+    assert build_call[:3] == ["docker", "buildx", "build"]
+
+
 def test_build_image_keeps_quiet_and_check_independent() -> None:
     executor = RecordingExecutor()
     image = ImageRef(REGISTRY_HOST, REGISTRY_NAMESPACE, BUILD_IMAGE_NAME, ENV_NAME)
-    build = BuildConfig(
+    build = BuildConfigAbc(
         base_image="python:3.15-alpine",
         platform="linux/amd64",
         build_args=(("BUILD_ENV", "rex"),),
@@ -269,7 +313,7 @@ def test_build_image_keeps_quiet_and_check_independent() -> None:
 
 def test_healthcheck_default_has_one_source() -> None:
     assert DEFAULT_HEALTHCHECK_OPTIONS == CONFIG_DEFAULT_HEALTHCHECK_OPTIONS
-    assert ContainerConfig(name=CONTAINER_NAME).healthcheck_options == (
+    assert EnvContainerConfigAbc(name=CONTAINER_NAME).healthcheck_options == (
         DEFAULT_HEALTHCHECK_OPTIONS
     )
     assert ContainerSpec(image=IMAGE).healthcheck_options == (
@@ -278,7 +322,7 @@ def test_healthcheck_default_has_one_source() -> None:
 
 
 def test_container_spec_from_config_maps_all_runtime_fields() -> None:
-    container = ContainerConfig(
+    container = EnvContainerConfigAbc(
         name=CONTAINER_NAME,
         command=("web", "instance"),
         publish=PUBLISH,

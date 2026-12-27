@@ -6,11 +6,12 @@ import shlex
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from deploy_kit.config import (
     DeliveryMode,
-    EnvConfig,
-    ProjectConfig,
+    DeployConfigAbc,
+    EnvConfigAbc,
     render_command_template,
 )
 from deploy_kit.docker import (
@@ -61,17 +62,17 @@ class _DeliveryBehaviour:
         return self.mode is DeliveryMode.STREAM
 
 
-def _delivery_behaviour(config: EnvConfig) -> _DeliveryBehaviour:
-    mode = config.delivery.mode
+def _delivery_behaviour(config: EnvConfigAbc[Any]) -> _DeliveryBehaviour:
+    mode = config.container_delivery.mode
     if not isinstance(mode, DeliveryMode):
-        raise ConfigError("delivery.mode: invalid value")
+        raise ConfigError("container_delivery.mode: invalid value")
     return _DeliveryBehaviour(mode)
 
 
 @dataclass(frozen=True, slots=True)
 class _EnvPlan:
-    project: ProjectConfig
-    config: EnvConfig
+    project: DeployConfigAbc[Any]
+    config: EnvConfigAbc[Any]
     image: ImageRef
     behaviour: _DeliveryBehaviour
     target: SshTarget | None
@@ -87,7 +88,7 @@ def _emit(callback: Milestone | None, event: str) -> None:
 
 
 def build_env(
-    project: ProjectConfig,
+    project: DeployConfigAbc[Any],
     env: str,
     *,
     executor: Executor,
@@ -95,13 +96,13 @@ def build_env(
     extra_tags: Sequence[ImageRef] = (),
     on_milestone: Milestone | None = None,
 ) -> ImageRef:
-    project.env(env)
-    if project.build is None:
-        raise ConfigError("build: build configuration is required")
+    project.get_env(env)
+    if project.container.build is None:
+        raise ConfigError("container.build: build configuration is required")
     registry = project.resolve_registry(env)
     image = ImageRef.for_env(registry, env)
     build_image(
-        project.build,
+        project.container.build,
         image,
         executor=executor,
         extra_build_args=extra_build_args,
@@ -112,7 +113,7 @@ def build_env(
 
 
 def _container_spec(
-    config: EnvConfig, image: ImageRef, container_name: str
+    config: EnvConfigAbc[Any], image: ImageRef, container_name: str
 ) -> ContainerSpec:
     return ContainerSpec.from_config(
         config.containers[container_name], image=image.full_name()
@@ -120,7 +121,7 @@ def _container_spec(
 
 
 def _validated_container_specs(
-    config: EnvConfig,
+    config: EnvConfigAbc[Any],
     image: ImageRef,
     container_names: Sequence[str],
 ) -> tuple[ContainerSpec, ...]:
@@ -136,7 +137,7 @@ def _validated_container_specs(
 
 
 def recreate_env_containers(
-    config: EnvConfig,
+    config: EnvConfigAbc[Any],
     image: ImageRef,
     *,
     executor: Executor,
@@ -158,8 +159,8 @@ def recreate_env_containers(
 
 
 def _render(
-    project: ProjectConfig,
-    config: EnvConfig,
+    project: DeployConfigAbc[Any],
+    config: EnvConfigAbc[Any],
     image: ImageRef,
     command: str,
 ) -> str:
@@ -174,21 +175,21 @@ def _render(
 
 
 def _build_env_plan(
-    project: ProjectConfig,
+    project: DeployConfigAbc[Any],
     env: str,
     image: ImageRef,
 ) -> _EnvPlan:
-    config = project.env(env)
+    config = project.get_env(env)
     behaviour = _delivery_behaviour(config)
-    pull = behaviour.pull and config.delivery.remote_pull
+    pull = behaviour.pull and config.container_delivery.remote_pull
     specs = (
         _validated_container_specs(config, image, list(config.containers))
         if config.containers
         else ()
     )
     restart_command = (
-        _render(project, config, image, config.delivery.restart_command)
-        if config.delivery.restart_command
+        _render(project, config, image, config.container_delivery.restart_command)
+        if config.container_delivery.restart_command
         else None
     )
     post_commands = tuple(
@@ -220,7 +221,7 @@ def _build_env_plan(
 
 
 def _execute_env_command(
-    config: EnvConfig,
+    config: EnvConfigAbc[Any],
     rendered: str,
     *,
     executor: Executor,
@@ -242,7 +243,7 @@ def _execute_env_command(
 
 
 def deploy_env(
-    project: ProjectConfig,
+    project: DeployConfigAbc[Any],
     env: str,
     image: ImageRef,
     *,
@@ -263,15 +264,15 @@ def deploy_env(
                 connection,
                 image,
                 executor=executor,
-                compressor=plan.config.delivery.compressor,
-                remote_load_command=plan.config.delivery.remote_load_command,
+                compressor=plan.config.container_delivery.compressor,
+                remote_load_command=plan.config.container_delivery.remote_load_command,
             )
             _emit(on_milestone, "stream")
         elif plan.pull and connection is not None:
             pull_tokens = ["docker", "pull"]
-            if plan.config.delivery.remote_pull_platform:
+            if plan.config.container_delivery.remote_pull_platform:
                 pull_tokens.append(
-                    f"--platform={plan.config.delivery.remote_pull_platform}"
+                    f"--platform={plan.config.container_delivery.remote_pull_platform}"
                 )
             pull_tokens.append(image.full_name())
             executor.remote(connection, shlex.join(pull_tokens), timeout=None)

@@ -15,12 +15,12 @@ from typing import BinaryIO, cast
 
 from deploy_kit.config import (
     DEFAULT_HEALTHCHECK_OPTIONS,
-    BuildConfig,
+    BuildConfigAbc,
     Compressor,
-    ContainerConfig,
-    RegistryConfig,
+    EnvContainerConfigAbc,
+    RegistryConfigAbc,
 )
-from deploy_kit.errors import CommandError, SshError
+from deploy_kit.errors import CommandError, ConfigError, SshError
 from deploy_kit.execution import Executor
 from deploy_kit.paths import path_expr
 from deploy_kit.ssh import RunResult, SshSession
@@ -110,18 +110,22 @@ class ImageRef:
     @classmethod
     def for_env(
         cls,
-        registry: RegistryConfig,
+        registry: RegistryConfigAbc,
         env: str,
         *,
         tag: str | None = None,
     ) -> ImageRef:
+        registry.require_components()
         if tag is not None:
             selected_tag: str | None = tag
         elif env == registry.untagged_env:
             selected_tag = None
         else:
             selected_tag = env
-        return cls(registry.host, registry.namespace, registry.image, selected_tag)
+        try:
+            return cls(registry.host, registry.namespace, registry.image, selected_tag)
+        except ValueError:
+            raise ConfigError("container.registry: invalid image reference") from None
 
     def full_name(self) -> str:
         base = f"{self.host}/{self.namespace}/{self.image}"
@@ -147,7 +151,9 @@ class ContainerSpec:
     restart_policy: str = "unless-stopped"
 
     @classmethod
-    def from_config(cls, container: ContainerConfig, *, image: str) -> ContainerSpec:
+    def from_config(
+        cls, container: EnvContainerConfigAbc, *, image: str
+    ) -> ContainerSpec:
         return cls(
             image=image,
             name=container.name,
@@ -371,14 +377,22 @@ def _policy_command(
     executor.local(command, check=check, quiet=quiet)
 
 
+def _require_build_config(build: BuildConfigAbc) -> None:
+    if not build.platform:
+        raise ConfigError("container.build.platform: required")
+    if (build.pull_base != "skip" or build.inspect_base) and not build.base_image:
+        raise ConfigError("container.build.base_image: required")
+
+
 def build_image(
-    build: BuildConfig,
+    build: BuildConfigAbc,
     image: ImageRef,
     *,
     executor: Executor,
     extra_build_args: Mapping[str, str] | None = None,
     extra_tags: Sequence[ImageRef] = (),
 ) -> None:
+    _require_build_config(build)
     pull_command = (
         f"docker pull --platform={shlex.quote(build.platform)} "
         f"{shlex.quote(build.base_image)}"

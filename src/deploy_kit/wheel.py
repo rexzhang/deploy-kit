@@ -11,7 +11,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from deploy_kit.config import WheelConfig
+from deploy_kit.config import WheelConfigAbc
 from deploy_kit.errors import CommandError, ConfigError
 from deploy_kit.execution import Executor
 from deploy_kit.ssh import RunResult, SshSession
@@ -19,7 +19,7 @@ from deploy_kit.systemd import require_active
 
 __all__ = [
     "UploadedWheel",
-    "WheelConfig",
+    "WheelConfigAbc",
     "build_wheel",
     "deploy_remote_wheel",
     "deploy_wheel",
@@ -38,6 +38,25 @@ class UploadedWheel:
 
 def _normalize_dist(value: str) -> str:
     return value.lower().replace("-", "_").replace(".", "_")
+
+
+def _require_dist_name(config: WheelConfigAbc) -> str:
+    dist_name = config.build.dist_name
+    if not dist_name:
+        raise ConfigError("wheel.build.dist_name: required")
+    return dist_name
+
+
+def _require_upload_config(config: WheelConfigAbc) -> str:
+    dist_name = _require_dist_name(config)
+    if not config.delivery.remote_dir:
+        raise ConfigError("wheel.delivery.remote_dir: required")
+    return dist_name
+
+
+def _require_install_config(config: WheelConfigAbc) -> tuple[str, list[str]]:
+    dist_name = _require_dist_name(config)
+    return dist_name, _pip_prefix(config)
 
 
 def _wheel_identity(wheel: Path) -> tuple[str, str]:
@@ -67,6 +86,8 @@ def build_wheel(
     *,
     command: Sequence[str] | None = None,
 ) -> Path:
+    if not dist_name:
+        raise ConfigError("wheel.build.dist_name: required")
     repo = repo_dir.expanduser().resolve()
     if not (repo / "pyproject.toml").is_file():
         raise ConfigError(f"{repo}: pyproject.toml is missing")
@@ -93,12 +114,19 @@ def build_wheel(
     return wheels[0]
 
 
-def _pip_prefix(config: WheelConfig) -> list[str]:
-    if config.pip_command is not None:
-        return list(config.pip_command)
-    if config.venv_path:
-        return [f"{config.venv_path.rstrip('/')}/bin/python", "-m", "pip"]
-    return [config.remote_python, "-m", "pip"]
+def _pip_prefix(config: WheelConfigAbc) -> list[str]:
+    delivery = config.delivery
+    if delivery.pip_command is not None:
+        if not delivery.pip_command or any(
+            not part.strip() for part in delivery.pip_command
+        ):
+            raise ConfigError("wheel.delivery.pip_command: must be non-empty")
+        return list(delivery.pip_command)
+    if delivery.venv_path and delivery.venv_path.strip():
+        return [f"{delivery.venv_path.rstrip('/')}/bin/python", "-m", "pip"]
+    if not delivery.remote_python.strip():
+        raise ConfigError("wheel.delivery.remote_python: required")
+    return [delivery.remote_python, "-m", "pip"]
 
 
 def _is_missing_package(result: RunResult, dist_name: str) -> bool:
@@ -116,16 +144,17 @@ def _is_missing_package(result: RunResult, dist_name: str) -> bool:
 
 def remote_version(
     conn: SshSession,
-    config: WheelConfig,
+    config: WheelConfigAbc,
     *,
     executor: Executor,
 ) -> str:
-    argv = [*_pip_prefix(config), "show", config.dist_name]
+    dist_name, pip = _require_install_config(config)
+    argv = [*pip, "show", dist_name]
     command = shlex.join(argv)
     result = executor.remote(
         conn,
         command,
-        timeout=config.pip_timeout,
+        timeout=config.delivery.pip_timeout,
         check=False,
         quiet=True,
     )
@@ -134,7 +163,7 @@ def remote_version(
             if line.startswith("Version:"):
                 return line.split(":", 1)[1].strip()
         raise CommandError("pip show", 1, detail="version line is missing")
-    if _is_missing_package(result, config.dist_name):
+    if _is_missing_package(result, dist_name):
         return ""
     raise CommandError(
         "pip show",
@@ -146,30 +175,31 @@ def remote_version(
 def upload_wheel(
     conn: SshSession,
     wheel: Path,
-    config: WheelConfig,
+    config: WheelConfigAbc,
     *,
     executor: Executor,
     staging_id: str | None = None,
 ) -> UploadedWheel:
+    dist_name = _require_upload_config(config)
     source = Path(wheel)
     if not source.is_file():
         raise ConfigError("wheel file does not exist")
     dist, version = _wheel_identity(source)
-    if _normalize_dist(dist) != _normalize_dist(config.dist_name):
+    if _normalize_dist(dist) != _normalize_dist(dist_name):
         raise ConfigError("wheel distribution name does not match dist_name")
     token = staging_id or uuid.uuid4().hex
     if any(ch.isspace() or ch in "/\\" for ch in token):
         raise ConfigError("invalid staging id")
-    remote_path = f"{config.remote_dir.rstrip('/')}/{token}/{source.name}"
-    conn.put(source, remote_path, mkdir=True, timeout=config.upload_timeout)
-    return UploadedWheel(remote_path, config.dist_name, version)
+    remote_path = f"{config.delivery.remote_dir.rstrip('/')}/{token}/{source.name}"
+    conn.put(source, remote_path, mkdir=True, timeout=config.delivery.upload_timeout)
+    return UploadedWheel(remote_path, dist_name, version)
 
 
 def _run_remote_command(
     conn: SshSession,
     executor: Executor,
     command: str,
-    config: WheelConfig,
+    config: WheelConfigAbc,
     *,
     sudo: bool,
     pip: bool,
@@ -177,7 +207,7 @@ def _run_remote_command(
     executor.remote(
         conn,
         command,
-        timeout=config.pip_timeout if pip else config.command_timeout,
+        timeout=config.delivery.pip_timeout if pip else config.delivery.command_timeout,
         sudo=sudo,
     )
 
@@ -185,25 +215,25 @@ def _run_remote_command(
 def deploy_remote_wheel(
     conn: SshSession,
     uploaded: UploadedWheel,
-    config: WheelConfig,
+    config: WheelConfigAbc,
     *,
     executor: Executor,
     sudo: bool = False,
 ) -> str:
-    pip = _pip_prefix(config)
-    for command in config.pre_install_commands:
+    _, pip = _require_install_config(config)
+    for command in config.delivery.pre_install_commands:
         _run_remote_command(conn, executor, command, config, sudo=sudo, pip=False)
     installed = remote_version(conn, config, executor=executor)
-    should_uninstall = (config.reinstall == "always" and bool(installed)) or (
-        config.reinstall == "same_version" and installed == uploaded.version
+    should_uninstall = (config.delivery.reinstall == "always" and bool(installed)) or (
+        config.delivery.reinstall == "same_version" and installed == uploaded.version
     )
     if should_uninstall:
         uninstall = shlex.join(
-            [*pip, "uninstall", "-y", *config.pip_args, uploaded.dist_name]
+            [*pip, "uninstall", "-y", *config.delivery.pip_args, uploaded.dist_name]
         )
-        result = conn.run(uninstall, timeout=config.pip_timeout, sudo=sudo)
+        result = conn.run(uninstall, timeout=config.delivery.pip_timeout, sudo=sudo)
         if not result.ok:
-            if config.uninstall_failure != "warn":
+            if config.delivery.uninstall_failure != "warn":
                 raise CommandError(
                     "pip uninstall", result.return_code, detail="uninstall failed"
                 )
@@ -215,12 +245,12 @@ def deploy_remote_wheel(
                     detail="uninstall failed and package is still installed",
                 )
     install = shlex.join(
-        [*pip, "install", "-U", *config.pip_args, uploaded.remote_path]
+        [*pip, "install", "-U", *config.delivery.pip_args, uploaded.remote_path]
     )
     _run_remote_command(conn, executor, install, config, sudo=sudo, pip=True)
-    for command in config.post_install_commands:
+    for command in config.delivery.post_install_commands:
         _run_remote_command(conn, executor, command, config, sudo=sudo, pip=False)
-    for service in config.restart_services:
+    for service in config.delivery.restart_services:
         _run_remote_command(
             conn,
             executor,
@@ -231,9 +261,9 @@ def deploy_remote_wheel(
         )
     require_active(
         conn,
-        config.verify_services,
+        config.delivery.verify_services,
         executor=executor,
-        timeout=config.command_timeout,
+        timeout=config.delivery.command_timeout,
     )
     final_version = remote_version(conn, config, executor=executor)
     if final_version != uploaded.version:
@@ -248,11 +278,13 @@ def deploy_remote_wheel(
 def deploy_wheel(
     conn: SshSession,
     wheel: Path,
-    config: WheelConfig,
+    config: WheelConfigAbc,
     *,
     executor: Executor,
     sudo: bool = False,
 ) -> str:
+    _require_upload_config(config)
+    _require_install_config(config)
     uploaded = upload_wheel(
         conn,
         wheel,

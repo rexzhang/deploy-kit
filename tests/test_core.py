@@ -7,22 +7,26 @@ import os
 import re
 import sys
 from collections.abc import Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import pytest
 
 from deploy_kit.config import (
-    BuildConfig,
-    ContainerConfig,
-    DeliveryConfig,
+    BuildConfigAbc,
+    ContainerConfigAbc,
+    DeliveryMode,
+    DeployConfigAbc,
     DeployEnv,
-    EnvConfig,
-    ProjectConfig,
-    RegistryConfig,
-    WheelConfig,
+    EnvConfigAbc,
+    EnvContainerConfigAbc,
+    EnvContainerDeliveryConfigAbc,
+    EnvSshConfigAbc,
+    RegistryConfigAbc,
+    WheelBuildConfigAbc,
+    WheelConfigAbc,
+    WheelDeliveryConfigAbc,
     load_config,
-    load_target_config,
     render_command_template,
 )
 from deploy_kit.docker import ImageRef
@@ -55,31 +59,92 @@ REMOTE_DIR = "/tmp/deploy"
 PIP_TIMEOUT = 35.0
 COMMAND_TIMEOUT = 45.0
 UPLOAD_TIMEOUT = 600.0
-BASE_ALIAS_HOST = "base-alias.example.com"
-BASE_CANONICAL_HOST = "base-canonical.example.com"
-STAGE_ALIAS_HOST = "stage-alias.example.com"
-STAGE_CANONICAL_HOST = "stage-canonical.example.com"
-BASE_REGISTRY_HOST = "base-registry.example.com"
-STAGE_REGISTRY_HOST = "stage-registry.example.com"
-BASE_REGISTRY_NAMESPACE = "base-ns"
-STAGE_REGISTRY_NAMESPACE = "stage-ns"
-BASE_REGISTRY_IMAGE = "base-img"
-BASE_VENV = "/base/venv"
-STAGE_VENV = "/stage/venv"
-BASE_TMP = "/base/tmp"
 WHEEL_NAME = "demo-1.2.0-py3-none-any.whl"
 WHEEL_VERSION = "1.2.0"
 CONTAINER_KEY = "web"
 CONTAINER_NAME = "demo-dev-web"
-LEGACY_WHEEL_DIST = "pyrouter"
 STAGING_ONE = "one"
 STAGING_TWO = "two"
-STAGE_NAME = "prd"
-DEV_STAGE = "dev"
+PRD_ENV = DeployEnv.PRD.value
+DEV_ENV = DeployEnv.DEV.value
 DEPLOY_CONFIG_NAME = "deploy.toml"
 OLD_WHEEL_VERSION = "0.9.0"
 BUILD_ARGS_FILE = "pyproject.toml"
 EXPECTED_DEPLOY_ENVS = ("local", "dev", "test", "uat", "prd")
+
+
+@dataclass(frozen=True, slots=True)
+class RegistryConfig(RegistryConfigAbc):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class BuildConfig(BuildConfigAbc):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class ContainerConfig(ContainerConfigAbc):
+    registry: RegistryConfig | None = None
+    build: BuildConfig | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class WheelBuildConfig(WheelBuildConfigAbc):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class WheelDeliveryConfig(WheelDeliveryConfigAbc):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class WheelConfig(WheelConfigAbc):
+    build: WheelBuildConfig = field(default_factory=WheelBuildConfig)
+    delivery: WheelDeliveryConfig = field(default_factory=WheelDeliveryConfig)
+
+
+@dataclass(frozen=True, slots=True)
+class EnvSshConfig(EnvSshConfigAbc):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class EnvContainerDeliveryConfig(EnvContainerDeliveryConfigAbc):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class EnvContainerConfig(EnvContainerConfigAbc):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class EnvConfig(EnvConfigAbc[EnvContainerConfig]):
+    ssh: EnvSshConfig = field(default_factory=EnvSshConfig)
+    container_registry: RegistryConfig | None = None
+    container_delivery: EnvContainerDeliveryConfig = field(
+        default_factory=EnvContainerDeliveryConfig
+    )
+    wheel_delivery: WheelDeliveryConfig = field(default_factory=WheelDeliveryConfig)
+    wheel_build: WheelBuildConfig = field(default_factory=WheelBuildConfig)
+    containers: dict[str, EnvContainerConfig] = field(default_factory=dict)
+    web_publish: str = ""
+    secret_token: str = field(default="", repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class DeployConfig(DeployConfigAbc[EnvConfig]):
+    container: ContainerConfig = field(default_factory=ContainerConfig)
+    wheel: WheelConfig = field(default_factory=WheelConfig)
+    env: dict[str, EnvConfig] = field(default_factory=dict)
+
+
+def _write_config(tmp_path: Path, content: str) -> Path:
+    path = tmp_path / DEPLOY_CONFIG_NAME
+    path.write_text(content, encoding="utf-8")
+    return path
 
 
 def test_deploy_env_enum_exposes_standard_env_values() -> None:
@@ -88,304 +153,395 @@ def test_deploy_env_enum_exposes_standard_env_values() -> None:
     assert DeployEnv("prd") is DeployEnv.PRD
 
 
-def test_config_loads_selected_env_without_validating_other_env() -> None:
-    with TemporaryDirectory() as directory:
-        path = Path(directory) / DEPLOY_CONFIG_NAME
-        path.write_text(
-            f"""
-[registry]
+def test_config_loads_nested_tables_and_defaults(tmp_path: Path) -> None:
+    path = _write_config(
+        tmp_path,
+        f"""
+[container.registry]
 host = "{REGISTRY_HOST}"
 namespace = "{REGISTRY_NAMESPACE}"
 image = "{IMAGE_NAME}"
 
-[build]
+[container.build]
 base_image = "{BASE_IMAGE}"
+env = "rex"
 pull_base = "check"
-pull_base_quiet = true
 
-[env.base]
-ssh_host = "{SSH_HOST}"
-ssh_user = "{SSH_USER}"
-workpath = "{WORKPATH}"
-env_file = ".env"
+[container.build.build_args]
+FOO = "bar"
 
-[env.dev]
-ssh_port = 22
-
-[env.dev.containers.web]
-command = ["web", "instance"]
-publish = "127.0.0.1:8000:8000"
-
-[env.dev.delivery]
-mode = "registry"
-
-[env.prd]
-ssh_port = "broken"
-""",
-            encoding="utf-8",
-        )
-        project = load_config(path, env=DEV_STAGE)
-        stage = project.env(DEV_STAGE)
-        assert project.name == Path(directory).resolve().name
-        assert stage.workpath == WORKPATH
-        assert stage.containers[CONTAINER_KEY].command == ("web", "instance")
-        assert stage.containers[CONTAINER_KEY].env_file == ".env"
-        assert project.resolve_registry(DEV_STAGE).host == REGISTRY_HOST
-        with pytest.raises(ConfigError, match="unknown env"):
-            project.env("missing")
-        with pytest.raises(ConfigError, match="env.prd"):
-            load_config(path)
-
-
-def test_config_alias_precedence_is_per_layer_then_env_overrides() -> None:
-    with TemporaryDirectory() as directory:
-        path = Path(directory) / DEPLOY_CONFIG_NAME
-        path.write_text(
-            f"""
-[env.base]
-deploy_ssh_host = "{BASE_ALIAS_HOST}"
-ssh_host = "{BASE_CANONICAL_HOST}"
-deploy_ssh_port = "2200"
-deploy_env_file = ".env.base"
-deploy_venv_path = "{BASE_VENV}"
-deploy_tmp_dir = "{BASE_TMP}"
-
-[env.base.registry]
-host = "{BASE_REGISTRY_HOST}"
-namespace = "{BASE_REGISTRY_NAMESPACE}"
-image = "{BASE_REGISTRY_IMAGE}"
-
-[env.base.wheel]
+[wheel.build]
 dist_name = "{IMAGE_NAME}"
+repo_dir = "pkg"
+build_command = ["python", "-m", "build"]
+
+[wheel.delivery]
 remote_dir = "{REMOTE_DIR}"
+remote_python = "python3"
+pip_timeout = {PIP_TIMEOUT}
+
+[env.base]
+workpath = "{WORKPATH}"
+container_env_file = "container.env"
+container_network = "server"
+
+[env.base.ssh]
+host = "{SSH_HOST}"
+user = "{SSH_USER}"
+port = 22
+
+[env.base.container_delivery]
+mode = "registry"
+compressor = "zstd"
 
 [env.base.containers.web]
-env_file = ".env.base"
-publish = "127.0.0.1:8001:8000"
+command = ["web"]
+publish = "127.0.0.1:8000:8000"
 
 [env.dev]
-deploy_ssh_host = "{STAGE_ALIAS_HOST}"
-ssh_host = "{STAGE_CANONICAL_HOST}"
-deploy_ssh_port = "2222"
-cr_host_name = "ignored.example.com"
-cr_name_space = "{STAGE_REGISTRY_NAMESPACE}"
-deploy_venv_path = "{STAGE_VENV}"
+web_publish = "0.0.0.0:20101"
 
-[env.dev.registry]
-host = "{STAGE_REGISTRY_HOST}"
+[env.dev.ssh]
+host = "dev.example.com"
 
 [env.dev.containers.web]
-env_file = false
-publish = "127.0.0.1:8002:8000"
+env_vars = {{ FOO = "1" }}
+
+[env.dev.wheel_build]
+dist_name = "override"
+
+[env.dev.wheel_delivery]
+pip_timeout = {UPLOAD_TIMEOUT}
 """,
-            encoding="utf-8",
-        )
-        stage = load_config(path, env=DEV_STAGE).env(DEV_STAGE)
-        assert stage.ssh_host == STAGE_CANONICAL_HOST
-        assert stage.ssh_port == 2222
-        assert stage.registry == RegistryConfig(
-            STAGE_REGISTRY_HOST,
-            STAGE_REGISTRY_NAMESPACE,
-            BASE_REGISTRY_IMAGE,
-        )
-        assert stage.wheel is not None
-        assert stage.wheel.venv_path == STAGE_VENV
-        assert stage.wheel.tmp_dir == BASE_TMP
-        assert stage.wheel.remote_dir == REMOTE_DIR
-        container = stage.containers[CONTAINER_KEY]
-        assert container.env_file is None
-        assert container.publish == "127.0.0.1:8002:8000"
+    )
+    project = load_config(path, config_cls=DeployConfig, env=DEV_ENV)
+    assert project.name == ""
+    assert project.container.registry is not None
+    assert project.container.registry.host == REGISTRY_HOST
+    assert project.container.build is not None
+    assert project.container.build.env == "rex"
+    assert project.container.build.build_args == (("FOO", "bar"),)
+    assert project.wheel.build.repo_dir == (tmp_path / "pkg").resolve()
+    assert project.wheel.delivery.remote_dir == REMOTE_DIR
+    env = project.get_env(DEV_ENV)
+    assert env.name == DEV_ENV
+    assert env.workpath == WORKPATH
+    assert env.ssh.host == "dev.example.com"
+    assert env.ssh.user == SSH_USER
+    assert env.web_publish == "0.0.0.0:20101"
+    assert env.container_delivery.mode is DeliveryMode.REGISTRY
+    assert env.containers[CONTAINER_KEY].name == CONTAINER_KEY
+    assert isinstance(env.containers[CONTAINER_KEY], EnvContainerConfig)
+    assert env.containers[CONTAINER_KEY].env_vars == (("FOO", "1"),)
+    assert env.wheel_build.dist_name == "override"
+    assert env.wheel_delivery.pip_timeout == UPLOAD_TIMEOUT
 
 
-def test_config_port_legacy_strings_and_strict_invalid_values() -> None:
-    with TemporaryDirectory() as directory:
-        path = Path(directory) / DEPLOY_CONFIG_NAME
-        path.write_text('[env.dev]\nssh_port = "2222"\n', encoding="utf-8")
-        assert load_config(path, env=DEV_STAGE).env(DEV_STAGE).ssh_port == 2222
-        for bad in ("-1", "+22", " 22", "", "22.0", "70000"):
-            path.write_text(f'[env.dev]\nssh_port = "{bad}"\n', encoding="utf-8")
-            with pytest.raises(ConfigError, match="ssh_port"):
-                load_config(path, env=DEV_STAGE)
-        for literal in ("false", "22.5"):
-            path.write_text(f"[env.dev]\nssh_port = {literal}\n", encoding="utf-8")
-            with pytest.raises(ConfigError, match="ssh_port"):
-                load_config(path, env=DEV_STAGE)
+def test_config_selected_env_skips_other_env_validation(tmp_path: Path) -> None:
+    path = _write_config(
+        tmp_path,
+        f"""
+[env.dev.ssh]
+host = "{SSH_HOST}"
+user = "{SSH_USER}"
 
-
-def test_config_wheel_upload_timeout_requires_positive_number() -> None:
-    with TemporaryDirectory() as directory:
-        path = Path(directory) / DEPLOY_CONFIG_NAME
-        path.write_text(
-            f"""
-[env.dev.wheel]
-dist_name = "{IMAGE_NAME}"
-remote_dir = "{REMOTE_DIR}"
-upload_timeout = {UPLOAD_TIMEOUT}
+[env.prd]
+secret_token = "bad"
+[env.prd.ssh]
+port = "broken"
 """,
-            encoding="utf-8",
-        )
-        stage = load_config(path, env=DEV_STAGE).env(DEV_STAGE)
-        assert stage.wheel is not None
-        assert stage.wheel.upload_timeout == UPLOAD_TIMEOUT
-        for literal in ("0", "-1", "false", f'"{UPLOAD_TIMEOUT}"'):
-            path.write_text(
-                f"""
-[env.dev.wheel]
-dist_name = "{IMAGE_NAME}"
-remote_dir = "{REMOTE_DIR}"
-upload_timeout = {literal}
+    )
+    project = load_config(path, config_cls=DeployConfig, env=DEV_ENV)
+    assert set(project.env) == {DEV_ENV}
+    assert project.get_env(DEV_ENV).ssh.host == SSH_HOST
+    with pytest.raises(ConfigError, match="env.prd"):
+        load_config(path, config_cls=DeployConfig)
+
+
+def test_config_strict_types_unknown_keys_and_no_compat_aliases(
+    tmp_path: Path,
+) -> None:
+    snippets = (
+        ("[container.build]\nbase_image = 123\n[env.dev]\n", "base_image"),
+        ("[env.dev.ssh]\nload_ssh_config = 1\n", "load_ssh_config"),
+        ("[env.dev]\nsecret_token = 1\n", "secret_token"),
+        ('[env.dev.containers.web]\nlabels = "x"\n', "labels"),
+        ("[wheel.delivery]\npip_timeout = false\n[env.dev]\n", "pip_timeout"),
+        ('[registry]\nhost = "x"\n', "deploy.registry"),
+        ('[env.dev]\nssh_host = "x"\n', "ssh_host"),
+        ('[env.dev.delivery]\nmode = "registry"\n', "delivery"),
+        ('[env.dev.wheel]\ndist_name = "x"\n', "wheel"),
+    )
+    for content, expected in snippets:
+        path = _write_config(tmp_path, content)
+        with pytest.raises(ConfigError, match=re.escape(expected)):
+            load_config(path, config_cls=DeployConfig, env=DEV_ENV)
+
+
+def test_config_secret_repr_and_error_do_not_leak_values(tmp_path: Path) -> None:
+    path = _write_config(tmp_path, f'[env.dev]\nsecret_token = "{SECRET}"\n')
+    project = load_config(path, config_cls=DeployConfig, env=DEV_ENV)
+    assert SECRET not in repr(project)
+    path.write_text(f'[env.dev.ssh]\nport = "{SECRET}"\n', encoding="utf-8")
+    with pytest.raises(ConfigError) as caught:
+        load_config(path, config_cls=DeployConfig, env=DEV_ENV)
+    assert SECRET not in str(caught.value)
+    assert caught.value.__cause__ is None
+
+
+def test_config_defaults_allow_missing_optional_sections(tmp_path: Path) -> None:
+    path = _write_config(tmp_path, "[env.dev]\n")
+    project = load_config(path, config_cls=DeployConfig, env=DEV_ENV)
+    env = project.get_env(DEV_ENV)
+    assert project.container.registry is None
+    assert project.container.build is None
+    assert env.ssh.host is None
+    assert env.container_delivery.mode is DeliveryMode.REGISTRY
+    assert env.wheel_build.dist_name == ""
+    assert env.wheel_delivery.remote_dir == ""
+    assert env.containers == {}
+    with pytest.raises(ConfigError, match="unknown env"):
+        project.get_env("missing")
+    with pytest.raises(ConfigError, match=r"container\.registry"):
+        project.resolve_registry(DEV_ENV)
+
+
+def test_config_allows_explicit_empty_strings(tmp_path: Path) -> None:
+    path = _write_config(
+        tmp_path,
+        """
+[container.registry]
+host = ""
+namespace = ""
+image = ""
+
+[container.build]
+base_image = ""
+env = ""
+
+[wheel.build]
+dist_name = ""
+repo_dir = ""
+
+[wheel.delivery]
+remote_dir = ""
+venv_path = ""
+tmp_dir = ""
+
+[env.dev]
+workpath = ""
+unit_dir = ""
+web_publish = ""
+secret_token = ""
 """,
-                encoding="utf-8",
-            )
-            with pytest.raises(ConfigError, match="upload_timeout"):
-                load_config(path, env=DEV_STAGE)
+    )
+    project = load_config(path, config_cls=DeployConfig, env=DEV_ENV)
+    env = project.get_env(DEV_ENV)
+    assert (
+        project.container.registry is not None and project.container.registry.host == ""
+    )
+    assert (
+        project.container.build is not None and project.container.build.base_image == ""
+    )
+    assert project.wheel.build.dist_name == ""
+    assert project.wheel.build.repo_dir is None
+    assert project.wheel.delivery.remote_dir == ""
+    assert env.workpath == ""
+    assert env.unit_dir == ""
+    assert env.web_publish == ""
+    assert env.secret_token == ""
 
 
-def test_config_registry_untagged_env_rejects_boolean_sentinel() -> None:
-    with TemporaryDirectory() as directory:
-        path = Path(directory) / DEPLOY_CONFIG_NAME
-        path.write_text(
-            f"""
-[registry]
+@pytest.mark.parametrize("port", [0, -1, 65536, 70000])
+def test_config_rejects_ssh_port_out_of_range(tmp_path: Path, port: int) -> None:
+    path = _write_config(tmp_path, f"[env.dev]\n[env.dev.ssh]\nport = {port}\n")
+    with pytest.raises(ConfigError, match=r"env\.dev\.ssh\.port"):
+        load_config(path, config_cls=DeployConfig, env=DEV_ENV)
+
+
+@pytest.mark.parametrize("port", [1, 65535])
+def test_config_accepts_ssh_port_boundaries(tmp_path: Path, port: int) -> None:
+    path = _write_config(tmp_path, f"[env.dev]\n[env.dev.ssh]\nport = {port}\n")
+    env = load_config(path, config_cls=DeployConfig, env=DEV_ENV).get_env(DEV_ENV)
+    assert env.ssh.port == port
+
+
+def test_config_rejects_non_integer_ssh_port(tmp_path: Path) -> None:
+    path = _write_config(tmp_path, '[env.dev]\n[env.dev.ssh]\nport = "22"\n')
+    with pytest.raises(ConfigError, match=r"env\.dev\.ssh\.port"):
+        load_config(path, config_cls=DeployConfig, env=DEV_ENV)
+
+
+def test_config_policy_error_paths_use_nested_keys(tmp_path: Path) -> None:
+    cases = (
+        (
+            '[container.build]\npull_base = "bad"\n[env.dev]\n',
+            r"container\.build\.pull_base",
+        ),
+        ('[container.build]\nprune = "bad"\n[env.dev]\n', r"container\.build\.prune"),
+        (
+            '[env.dev.container_delivery]\ncompressor = "bad"\n',
+            r"env\.dev\.container_delivery\.compressor",
+        ),
+        (
+            '[wheel.delivery]\nreinstall = "bad"\n[env.dev]\n',
+            r"wheel\.delivery\.reinstall",
+        ),
+        (
+            '[env.dev.wheel_delivery]\nreinstall = "bad"\n',
+            r"env\.dev\.wheel_delivery\.reinstall",
+        ),
+        (
+            '[env.dev.wheel_delivery]\nuninstall_failure = "bad"\n',
+            r"env\.dev\.wheel_delivery\.uninstall_failure",
+        ),
+        (
+            "[env.dev.wheel_delivery]\npip_timeout = 0\n",
+            r"env\.dev\.wheel_delivery\.pip_timeout",
+        ),
+    )
+    for content, pattern in cases:
+        path = _write_config(tmp_path, content)
+        with pytest.raises(ConfigError, match=pattern):
+            load_config(path, config_cls=DeployConfig, env=DEV_ENV)
+
+
+def test_config_rejects_non_table_env_fields(tmp_path: Path) -> None:
+    cases = (
+        ("env = false\n", r"env"),
+        ("[env.dev]\nwheel_delivery = []\n", r"env\.dev\.wheel_delivery"),
+    )
+    for content, pattern in cases:
+        path = _write_config(tmp_path, content)
+        with pytest.raises(ConfigError, match=pattern):
+            load_config(path, config_cls=DeployConfig, env=DEV_ENV)
+
+
+def test_config_programmatic_policy_errors_use_nested_paths() -> None:
+    with pytest.raises(ConfigError, match=r"container\.build\.pull_base"):
+        BuildConfig(pull_base="bad")
+    with pytest.raises(ConfigError, match=r"wheel\.delivery\.reinstall"):
+        WheelDeliveryConfig(reinstall="bad")
+    with pytest.raises(ConfigError, match=r"container_delivery\.compressor"):
+        EnvContainerDeliveryConfig(compressor="bad")  # type: ignore[arg-type]
+
+
+def test_config_resolve_registry_fallbacks_and_overrides(tmp_path: Path) -> None:
+    base = f"""
+[container.registry]
 host = "{REGISTRY_HOST}"
 namespace = "{REGISTRY_NAMESPACE}"
 image = "{IMAGE_NAME}"
-untagged_env = false
-""",
-            encoding="utf-8",
+"""
+    path = _write_config(tmp_path, f"{base}\n[env.dev]\n[env.dev.container_registry]\n")
+    project = load_config(path, config_cls=DeployConfig, env=DEV_ENV)
+    registry = project.resolve_registry(DEV_ENV)
+    assert (registry.host, registry.namespace, registry.image) == (
+        REGISTRY_HOST,
+        REGISTRY_NAMESPACE,
+        IMAGE_NAME,
+    )
+
+    override = f"""
+{base}
+[env.dev.container_registry]
+host = "env-registry.example.com"
+namespace = "envns"
+image = "envimg"
+"""
+    path = _write_config(tmp_path, override)
+    registry = load_config(path, config_cls=DeployConfig, env=DEV_ENV).resolve_registry(
+        DEV_ENV
+    )
+    assert (registry.host, registry.namespace, registry.image) == (
+        "env-registry.example.com",
+        "envns",
+        "envimg",
+    )
+
+    partial = f"""
+{base}
+[env.dev.container_registry]
+host = "env-registry.example.com"
+"""
+    path = _write_config(tmp_path, partial)
+    with pytest.raises(ConfigError, match=r"container\.registry\.namespace"):
+        load_config(path, config_cls=DeployConfig, env=DEV_ENV).resolve_registry(
+            DEV_ENV
         )
-        with pytest.raises(ConfigError, match="untagged_env"):
-            load_config(path)
-    registry = RegistryConfig(REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME, None)
-    assert ImageRef.for_env(registry, STAGE_NAME).full_name().endswith(f":{STAGE_NAME}")
 
 
-def test_config_secret_repr_and_error_do_not_leak_values() -> None:
-    with TemporaryDirectory() as directory:
-        path = Path(directory) / DEPLOY_CONFIG_NAME
-        path.write_text(
-            f"""
-[env.dev]
-ssh_host = "{SSH_HOST}"
-ssh_user = "{SSH_USER}"
-ssh_password = "{SECRET}"
-""",
-            encoding="utf-8",
-        )
-        project = load_config(path, env=DEV_STAGE)
-        assert SECRET not in repr(project)
-        path.write_text(f'[env.dev]\nssh_port = "{SECRET}"\n', encoding="utf-8")
-        with pytest.raises(ConfigError) as caught:
-            load_config(path, env=DEV_STAGE)
-        assert SECRET not in str(caught.value)
-        assert caught.value.__cause__ is None
+def test_config_base_merge_and_env_override(tmp_path: Path) -> None:
+    path = _write_config(
+        tmp_path,
+        f"""
+[env.base.ssh]
+host = "{SSH_HOST}"
+user = "{SSH_USER}"
 
+[env.base.containers.web]
+name = "base-web"
 
-def test_config_extra_table_and_template_rendering() -> None:
-    with TemporaryDirectory() as directory:
-        path = Path(directory) / DEPLOY_CONFIG_NAME
-        path.write_text(
-            f"""
-[env.dev]
-workpath = "{WORKPATH}"
+[env.dev.ssh]
+port = 2222
+
 [env.dev.containers.web]
-name = "{CONTAINER_NAME}"
-[db.dev]
-secret = "project-owned"
+name = "dev-web"
 """,
-            encoding="utf-8",
-        )
-        project = load_config(path, env=DEV_STAGE, extra_tables=("db",))
-        stage = project.env(DEV_STAGE)
-        rendered = render_command_template(
-            "cd {workpath} && ./run {image} {container:web} ${HOME}",
-            project=project.name,
-            env=DEV_STAGE,
-            workpath=stage.workpath,
-            image="r/ns/img:dev",
-            containers=stage.containers,
-        )
-        assert rendered == 'cd "$HOME"/app && ./run r/ns/img:dev demo-dev-web ${HOME}'
-        with pytest.raises(ConfigError, match="unknown placeholder"):
-            render_command_template(
-                "{typo}",
-                project="p",
-                env=DEV_STAGE,
-                workpath="",
-                image="i",
-                containers={},
-            )
+    )
+    env = load_config(path, config_cls=DeployConfig, env=DEV_ENV).get_env(DEV_ENV)
+    assert env.ssh.host == SSH_HOST
+    assert env.ssh.port == 2222
+    assert env.ssh.user == SSH_USER
+    assert env.containers[CONTAINER_KEY].name == "dev-web"
+    target = env.to_ssh_target()
+    assert target is not None
+    assert (target.host, target.port, target.user) == (SSH_HOST, 2222, SSH_USER)
 
 
-def test_config_shared_empty_client_keys_disables_defaults() -> None:
-    with TemporaryDirectory() as directory:
-        path = Path(directory) / DEPLOY_CONFIG_NAME
-        path.write_text(
-            f"""
-[env.dev]
-ssh_host = "{SSH_HOST}"
-ssh_user = "{SSH_USER}"
-client_keys = []
-""",
-            encoding="utf-8",
-        )
-        stage = load_config(path, env=DEV_STAGE).env(DEV_STAGE)
-        assert stage.client_keys == ()
-        target = stage.to_ssh_target()
-        assert target is not None and target.client_keys == ()
+def test_config_empty_client_keys_disables_defaults(tmp_path: Path) -> None:
+    path = _write_config(
+        tmp_path,
+        f'[env.dev.ssh]\nhost = "{SSH_HOST}"\nuser = "{SSH_USER}"\nclient_keys = []\n',
+    )
+    env = load_config(path, config_cls=DeployConfig, env=DEV_ENV).get_env(DEV_ENV)
+    assert env.ssh.client_keys == ()
+    target = env.to_ssh_target()
+    assert target is not None and target.client_keys == ()
 
 
-def test_load_target_config_preserves_legacy_relative_repo_and_pip_args() -> None:
-    with TemporaryDirectory() as directory:
-        path = Path(directory) / DEPLOY_CONFIG_NAME
-        path.write_text(
-            f"""
-[ssh]
-host = "{SSH_HOST}"
-username = "root"
-use_sudo = true
-[deploy.py-router]
-repo_dir = "../py-router"
-dist_name = "{LEGACY_WHEEL_DIST}"
-post_install_commands = ["pyrouter-admin install"]
-force_reinstall = true
-""",
-            encoding="utf-8",
+def test_config_template_rendering_and_unknown_placeholder(tmp_path: Path) -> None:
+    path = _write_config(tmp_path, '[env.dev.containers.web]\nname = "demo-dev-web"\n')
+    project = load_config(path, config_cls=DeployConfig, env=DEV_ENV)
+    env = project.get_env(DEV_ENV)
+    rendered = render_command_template(
+        "cd {workpath} && ./run {image} {container:web} ${HOME}",
+        project="demo",
+        env=DEV_ENV,
+        workpath=env.workpath,
+        image="r/ns/img:dev",
+        containers=env.containers,
+    )
+    assert rendered == "cd '' && ./run r/ns/img:dev demo-dev-web ${HOME}"
+    with pytest.raises(ConfigError, match="unknown placeholder"):
+        render_command_template(
+            "{typo}",
+            project="p",
+            env=DEV_ENV,
+            workpath="",
+            image="i",
+            containers={},
         )
-        project = load_target_config(path, project="router", target="py-router")
-        stage = project.env("py-router")
-        assert stage.use_sudo is True
-        assert stage.wheel is not None
-        assert stage.wheel.repo_dir == (Path.cwd() / "../py-router").resolve()
-        assert stage.wheel.pip_args == ("--break-system-packages",)
-        assert stage.wheel.reinstall == "always"
 
 
-def test_load_target_config_legacy_empty_keys_string_port_and_pip_override() -> None:
-    with TemporaryDirectory() as directory:
-        path = Path(directory) / DEPLOY_CONFIG_NAME
-        path.write_text(
-            f"""
-[ssh]
-host = "{SSH_HOST}"
-username = "root"
-port = "2222"
-client_keys = []
-[deploy.py-router]
-dist_name = "{LEGACY_WHEEL_DIST}"
-pip_args = ["--no-deps"]
-""",
-            encoding="utf-8",
-        )
-        stage = load_target_config(path, project="router", target="py-router").env(
-            "py-router"
-        )
-        assert stage.client_keys is None
-        target = stage.to_ssh_target()
-        assert target is not None and target.port == 2222
-        assert target.client_keys is None
-        assert stage.wheel is not None
-        assert stage.wheel.pip_args == ("--no-deps",)
+def test_config_display_rendering_and_unknown_env(tmp_path: Path) -> None:
+    path = _write_config(tmp_path, "[env.base]\n[env.dev]\n")
+    project = load_config(path, config_cls=DeployConfig, env=DEV_ENV)
+    assert set(project.env) == {DEV_ENV}
+    with pytest.raises(ConfigError, match="env.missing"):
+        load_config(path, config_cls=DeployConfig, env="missing")
+    with pytest.raises(ConfigError, match="unknown env"):
+        project.get_env("missing")
 
 
 class FakeSsh(RecordingSession):
@@ -450,14 +606,9 @@ def test_prune_tags_protects_shared_digests_and_aborts_before_delete() -> None:
     )
     assert deleted == ("old2",)
     assert registry.deleted == ["sha256:b"]
-
     registry = FakeRegistry({"old": "sha256:a"})
     with pytest.raises(RuntimeError, match="does not exist"):
-        prune_tags(
-            registry,
-            delete=("old",),
-            protect=("missing",),
-        )
+        prune_tags(registry, delete=("old",), protect=("missing",))
     assert registry.deleted == []
 
 
@@ -465,14 +616,16 @@ def _wheel_config(
     *,
     reinstall: str = "same_version",
     uninstall_failure: str = "abort",
-) -> WheelConfig:
-    return WheelConfig(
-        dist_name=IMAGE_NAME,
-        remote_dir=REMOTE_DIR,
-        reinstall=reinstall,
-        uninstall_failure=uninstall_failure,
-        pip_command=("python3", "-m", "pip"),
-        pip_timeout=PIP_TIMEOUT,
+) -> WheelConfigAbc:
+    return WheelConfigAbc(
+        build=WheelBuildConfigAbc(dist_name=IMAGE_NAME),
+        delivery=WheelDeliveryConfigAbc(
+            remote_dir=REMOTE_DIR,
+            reinstall=reinstall,
+            uninstall_failure=uninstall_failure,
+            pip_command=("python3", "-m", "pip"),
+            pip_timeout=PIP_TIMEOUT,
+        ),
     )
 
 
@@ -493,19 +646,21 @@ def test_wheel_upload_uses_independent_staging_and_pip_policy(
 ) -> None:
     wheel = tmp_path / WHEEL_NAME
     wheel.write_bytes(b"wheel")
-    config = WheelConfig(
-        dist_name=IMAGE_NAME,
-        remote_dir=REMOTE_DIR,
-        reinstall="always",
-        uninstall_failure="warn",
-        pip_command=("python3", "-m", "pip"),
-        pip_timeout=PIP_TIMEOUT,
-        command_timeout=COMMAND_TIMEOUT,
-        upload_timeout=UPLOAD_TIMEOUT,
-        pre_install_commands=("prepare-hook",),
-        post_install_commands=("post-hook",),
-        restart_services=(IMAGE_NAME,),
-        verify_services=(IMAGE_NAME,),
+    config = WheelConfigAbc(
+        build=WheelBuildConfigAbc(dist_name=IMAGE_NAME),
+        delivery=WheelDeliveryConfigAbc(
+            remote_dir=REMOTE_DIR,
+            reinstall="always",
+            uninstall_failure="warn",
+            pip_command=("python3", "-m", "pip"),
+            pip_timeout=PIP_TIMEOUT,
+            command_timeout=COMMAND_TIMEOUT,
+            upload_timeout=UPLOAD_TIMEOUT,
+            pre_install_commands=("prepare-hook",),
+            post_install_commands=("post-hook",),
+            restart_services=(IMAGE_NAME,),
+            verify_services=(IMAGE_NAME,),
+        ),
     )
     ssh = FakeSsh()
     ssh.responses = [
@@ -603,7 +758,6 @@ def test_wheel_uninstall_warn_requires_confirmed_removal(tmp_path: Path) -> None
         "install",
         "show",
     ]
-
     ssh = FakeSsh()
     ssh.responses = [
         _installed_show(WHEEL_VERSION),
@@ -613,7 +767,6 @@ def test_wheel_uninstall_warn_requires_confirmed_removal(tmp_path: Path) -> None
     with pytest.raises(CommandError, match="still installed"):
         deploy_remote_wheel(ssh, _uploaded(), config, executor=executor)
     assert all("install -U" not in command for command, _, _ in ssh.runs)
-
     ssh = FakeSsh()
     ssh.responses = [
         _installed_show(WHEEL_VERSION),
@@ -655,7 +808,6 @@ def test_build_wheel_cleans_and_validates_artifact(tmp_path: Path) -> None:
     )
     wheel = build_wheel(repo, IMAGE_NAME, command=[sys.executable, "-c", script])
     assert wheel == repo / "dist" / WHEEL_NAME
-
     mismatch = (
         "from pathlib import Path\n"
         "Path('dist').mkdir()\n"
@@ -663,7 +815,6 @@ def test_build_wheel_cleans_and_validates_artifact(tmp_path: Path) -> None:
     )
     with pytest.raises(ConfigError, match="distribution name"):
         build_wheel(repo, IMAGE_NAME, command=[sys.executable, "-c", mismatch])
-
     multiple = (
         "from pathlib import Path\n"
         "Path('dist').mkdir()\n"
@@ -672,7 +823,6 @@ def test_build_wheel_cleans_and_validates_artifact(tmp_path: Path) -> None:
     )
     with pytest.raises(ConfigError, match="exactly one wheel"):
         build_wheel(repo, IMAGE_NAME, command=[sys.executable, "-c", multiple])
-
     with pytest.raises(CommandError, match="build command failed"):
         build_wheel(
             repo,
@@ -681,43 +831,6 @@ def test_build_wheel_cleans_and_validates_artifact(tmp_path: Path) -> None:
         )
     with pytest.raises(ConfigError, match="pyproject.toml"):
         build_wheel(tmp_path / "missing", IMAGE_NAME)
-
-
-def test_config_strict_types_unknown_keys_and_defaults() -> None:
-    with TemporaryDirectory() as directory:
-        path = Path(directory) / DEPLOY_CONFIG_NAME
-        snippets = (
-            ("[build]\nbase_image = 123\n", "base_image"),
-            ("[env.dev]\nload_ssh_config = 1\n", "load_ssh_config"),
-            ('[env.dev]\nuse_sudo = "false"\n', "use_sudo"),
-            ('[env.dev]\nclient_keys = "key"\n', "client_keys"),
-            (
-                '[env.dev]\npost_deploy_commands = ["ok", 1]\n',
-                "post_deploy_commands[1]",
-            ),
-            ('[env.dev.containers.web]\nlabels = "x"\n', "labels"),
-            (
-                f'[env.dev.wheel]\ndist_name = "{IMAGE_NAME}"\n'
-                f'remote_dir = "{REMOTE_DIR}"\npip_timeout = false\n',
-                "pip_timeout",
-            ),
-        )
-        for content, expected in snippets:
-            path.write_text(content, encoding="utf-8")
-            with pytest.raises(ConfigError, match=re.escape(expected)):
-                load_config(path, env=DEV_STAGE)
-        path.write_text(
-            f'[env.dev.containers.web]\nunknown = "{SECRET}"\n', encoding="utf-8"
-        )
-        with pytest.raises(ConfigError) as caught:
-            load_config(path, env=DEV_STAGE)
-        assert "unknown" in str(caught.value)
-        assert SECRET not in str(caught.value)
-        path.write_text("[env.dev]\n", encoding="utf-8")
-        stage = load_config(path, env=DEV_STAGE).env(DEV_STAGE)
-        assert stage.delivery == DeliveryConfig()
-        assert stage.containers == {}
-        assert stage.load_ssh_config is True
 
 
 def test_wheel_public_signatures_follow_shared_primitives() -> None:
@@ -729,14 +842,142 @@ def test_wheel_public_signatures_follow_shared_primitives() -> None:
     assert "upload_timeout" not in deploy_signature.parameters
 
 
+def test_build_wheel_requires_dist_name_before_cleaning(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / "build").mkdir(parents=True)
+    (repo / "dist").mkdir()
+    with pytest.raises(ConfigError, match=r"wheel\.build\.dist_name"):
+        build_wheel(repo, "")
+    assert (repo / "build").exists()
+    assert (repo / "dist").exists()
+
+
+def test_upload_wheel_validates_config_before_upload(tmp_path: Path) -> None:
+    wheel = tmp_path / WHEEL_NAME
+    wheel.write_bytes(b"wheel")
+    executor = CommandExecutor(tmp_path)
+    cases = (
+        (
+            WheelConfigAbc(
+                build=WheelBuildConfigAbc(dist_name=""),
+                delivery=WheelDeliveryConfigAbc(remote_dir=REMOTE_DIR),
+            ),
+            r"wheel\.build\.dist_name",
+        ),
+        (
+            WheelConfigAbc(
+                build=WheelBuildConfigAbc(dist_name=IMAGE_NAME),
+                delivery=WheelDeliveryConfigAbc(remote_dir=""),
+            ),
+            r"wheel\.delivery\.remote_dir",
+        ),
+    )
+    for config, pattern in cases:
+        ssh = FakeSsh()
+        with pytest.raises(ConfigError, match=pattern):
+            upload_wheel(ssh, wheel, config, executor=executor)
+        assert ssh.puts == []
+
+
+def test_remote_version_validates_config_before_remote_commands(
+    tmp_path: Path,
+) -> None:
+    executor = CommandExecutor(tmp_path)
+    cases = (
+        (
+            WheelConfigAbc(
+                build=WheelBuildConfigAbc(dist_name=""),
+                delivery=WheelDeliveryConfigAbc(remote_dir=REMOTE_DIR),
+            ),
+            r"wheel\.build\.dist_name",
+        ),
+        (
+            WheelConfigAbc(
+                build=WheelBuildConfigAbc(dist_name=IMAGE_NAME),
+                delivery=WheelDeliveryConfigAbc(remote_dir=REMOTE_DIR, pip_command=()),
+            ),
+            r"wheel\.delivery\.pip_command",
+        ),
+        (
+            WheelConfigAbc(
+                build=WheelBuildConfigAbc(dist_name=IMAGE_NAME),
+                delivery=WheelDeliveryConfigAbc(
+                    remote_dir=REMOTE_DIR, pip_command=("", "-m", "pip")
+                ),
+            ),
+            r"wheel\.delivery\.pip_command",
+        ),
+        (
+            WheelConfigAbc(
+                build=WheelBuildConfigAbc(dist_name=IMAGE_NAME),
+                delivery=WheelDeliveryConfigAbc(
+                    remote_dir=REMOTE_DIR, remote_python=""
+                ),
+            ),
+            r"wheel\.delivery\.remote_python",
+        ),
+    )
+    for config, pattern in cases:
+        ssh = FakeSsh()
+        with pytest.raises(ConfigError, match=pattern):
+            remote_version(ssh, config, executor=executor)
+        assert ssh.runs == []
+
+
+def test_deploy_remote_wheel_validates_before_pre_install_commands(
+    tmp_path: Path,
+) -> None:
+    executor = CommandExecutor(tmp_path)
+    cases = (
+        (
+            WheelConfigAbc(
+                build=WheelBuildConfigAbc(dist_name=""),
+                delivery=WheelDeliveryConfigAbc(
+                    remote_dir=REMOTE_DIR,
+                    pre_install_commands=("prepare-hook",),
+                ),
+            ),
+            r"wheel\.build\.dist_name",
+        ),
+        (
+            WheelConfigAbc(
+                build=WheelBuildConfigAbc(dist_name=IMAGE_NAME),
+                delivery=WheelDeliveryConfigAbc(
+                    remote_dir=REMOTE_DIR,
+                    pre_install_commands=("prepare-hook",),
+                    pip_command=(),
+                ),
+            ),
+            r"wheel\.delivery\.pip_command",
+        ),
+    )
+    for config, pattern in cases:
+        ssh = FakeSsh()
+        with pytest.raises(ConfigError, match=pattern):
+            deploy_remote_wheel(ssh, _uploaded(), config, executor=executor)
+        assert ssh.runs == []
+
+
+def test_deploy_wheel_validates_install_config_before_upload(
+    tmp_path: Path,
+) -> None:
+    wheel = tmp_path / WHEEL_NAME
+    wheel.write_bytes(b"wheel")
+    config = WheelConfigAbc(
+        build=WheelBuildConfigAbc(dist_name=IMAGE_NAME),
+        delivery=WheelDeliveryConfigAbc(remote_dir=REMOTE_DIR, pip_command=()),
+    )
+    ssh = FakeSsh()
+    with pytest.raises(ConfigError, match=r"wheel\.delivery\.pip_command"):
+        deploy_wheel(ssh, wheel, config, executor=CommandExecutor(tmp_path))
+    assert ssh.puts == []
+    assert ssh.runs == []
+
+
 def test_remote_version_only_accepts_exact_not_installed_output(
     tmp_path: Path,
 ) -> None:
-    config = WheelConfig(
-        dist_name=IMAGE_NAME,
-        remote_dir=REMOTE_DIR,
-        pip_timeout=PIP_TIMEOUT,
-    )
+    config = _wheel_config()
     executor = CommandExecutor(tmp_path)
     for result in (
         RunResult(1, "", "Package(s) not found"),
@@ -855,22 +1096,26 @@ class SilentExecutor:
         return ""
 
 
-def _project_with(stage: EnvConfig) -> ProjectConfig:
-    return ProjectConfig(
-        IMAGE_NAME,
-        RegistryConfig(REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME),
-        BuildConfig(BASE_IMAGE),
-        {STAGE_NAME: stage},
+def _project_with(env: EnvConfig) -> DeployConfig:
+    return DeployConfig(
+        name=IMAGE_NAME,
+        container=ContainerConfig(
+            registry=RegistryConfig(REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME),
+            build=BuildConfig(base_image=BASE_IMAGE),
+        ),
+        env={PRD_ENV: env},
     )
 
 
 def test_pipeline_connects_lazily_only_after_successful_push() -> None:
     executor = SilentExecutor()
-    stage = EnvConfig(
-        name=STAGE_NAME,
-        delivery=DeliveryConfig(mode="registry", remote_pull=False),
+    env = EnvConfig(
+        name=PRD_ENV,
+        container_delivery=EnvContainerDeliveryConfig(
+            mode=DeliveryMode.REGISTRY, remote_pull=False
+        ),
     )
-    project = _project_with(stage)
+    project = _project_with(env)
     image = ImageRef(REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME, None)
     created: list[FakeConnection] = []
 
@@ -879,29 +1124,17 @@ def test_pipeline_connects_lazily_only_after_successful_push() -> None:
         created.append(connection)
         return connection
 
-    deploy_env(
-        project,
-        STAGE_NAME,
-        image,
-        executor=executor,
-        connect=connect,
-    )
+    deploy_env(project, PRD_ENV, image, executor=executor, connect=connect)
     assert created == []
-
-    stage = EnvConfig(
-        name=STAGE_NAME,
-        ssh_host=SSH_HOST,
-        ssh_user=SSH_USER,
-        delivery=DeliveryConfig(mode="registry", remote_pull=True),
+    env = EnvConfig(
+        name=PRD_ENV,
+        ssh=EnvSshConfig(host=SSH_HOST, user=SSH_USER),
+        container_delivery=EnvContainerDeliveryConfig(
+            mode=DeliveryMode.REGISTRY, remote_pull=True
+        ),
     )
-    project = _project_with(stage)
-    deploy_env(
-        project,
-        STAGE_NAME,
-        image,
-        executor=executor,
-        connect=connect,
-    )
+    project = _project_with(env)
+    deploy_env(project, PRD_ENV, image, executor=executor, connect=connect)
     assert len(created) == 1 and created[0].closed
     assert (
         "remote",
@@ -911,11 +1144,12 @@ def test_pipeline_connects_lazily_only_after_successful_push() -> None:
 
 def test_pipeline_validates_commands_before_push_or_connect() -> None:
     executor = SilentExecutor()
-    stage = EnvConfig(
-        name=STAGE_NAME,
-        ssh_host=SSH_HOST,
-        ssh_user=SSH_USER,
-        delivery=DeliveryConfig(mode="registry", remote_pull=True),
+    env = EnvConfig(
+        name=PRD_ENV,
+        ssh=EnvSshConfig(host=SSH_HOST, user=SSH_USER),
+        container_delivery=EnvContainerDeliveryConfig(
+            mode=DeliveryMode.REGISTRY, remote_pull=True
+        ),
         post_deploy_commands=("{missing}",),
     )
     image = ImageRef(REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME, None)
@@ -927,8 +1161,8 @@ def test_pipeline_validates_commands_before_push_or_connect() -> None:
 
     with pytest.raises(ConfigError, match="unknown placeholder"):
         deploy_env(
-            _project_with(stage),
-            STAGE_NAME,
+            _project_with(env),
+            PRD_ENV,
             image,
             executor=executor,
             connect=connect,
@@ -940,11 +1174,12 @@ def test_pipeline_validates_commands_before_push_or_connect() -> None:
 def test_pipeline_push_failure_never_connects() -> None:
     executor = SilentExecutor()
     executor.fail_push = True
-    stage = EnvConfig(
-        name=STAGE_NAME,
-        ssh_host=SSH_HOST,
-        ssh_user=SSH_USER,
-        delivery=DeliveryConfig(mode="registry", remote_pull=True),
+    env = EnvConfig(
+        name=PRD_ENV,
+        ssh=EnvSshConfig(host=SSH_HOST, user=SSH_USER),
+        container_delivery=EnvContainerDeliveryConfig(
+            mode=DeliveryMode.REGISTRY, remote_pull=True
+        ),
         post_deploy_commands=("echo done",),
     )
     image = ImageRef(REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME, None)
@@ -956,8 +1191,8 @@ def test_pipeline_push_failure_never_connects() -> None:
 
     with pytest.raises(CommandError, match="push failed"):
         deploy_env(
-            _project_with(stage),
-            STAGE_NAME,
+            _project_with(env),
+            PRD_ENV,
             image,
             executor=executor,
             connect=connect,
@@ -968,18 +1203,18 @@ def test_pipeline_push_failure_never_connects() -> None:
 def test_recreate_env_containers_validates_all_before_stop() -> None:
     executor = SilentExecutor()
     connection = FakeConnection()
-    stage = EnvConfig(
-        name=STAGE_NAME,
-        delivery=DeliveryConfig(mode="registry"),
+    env = EnvConfig(
+        name=PRD_ENV,
+        container_delivery=EnvContainerDeliveryConfig(mode=DeliveryMode.REGISTRY),
         containers={
-            "first": ContainerConfig(name=CONTAINER_NAME),
-            "second": ContainerConfig(name=""),
+            "first": EnvContainerConfig(name=CONTAINER_NAME),
+            "second": EnvContainerConfig(name=""),
         },
     )
     image = ImageRef(REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME, None)
     with pytest.raises(ConfigError, match="container.name"):
         recreate_env_containers(
-            stage,
+            env,
             image,
             executor=executor,
             conn=connection,

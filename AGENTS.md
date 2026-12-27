@@ -35,7 +35,7 @@ DEPLOY_KIT_POSTGRES_INTEGRATION=1 .venv/bin/python -m pytest -q -m integration t
 ## 接口与实现约束
 
 - 共享原语的公开形参使用 `Executor` 与 `SshSession` 协议；只有默认构造入口可以使用 `CommandExecutor` 或 `SshConnection` 具体类型。`Executor` 暴露只读 `cwd`，`SshSession` 包含 `close()`。
-- 配置由 `tomllib` 解码，经按层的旧键规范化和合并后，以 `dataclass-wizard` `fromdict` 作为主映射入口；类型校验必须拒绝错误类型，不得让映射库把数字字符串、布尔或浮点数强转为正确类型。配置错误只包含键路径和固定原因，不打印原值、原始异常链或 TOML 文本。保留旧 router 布局、阶段优先级、`extra_tables` 和凭据字段隐藏。
+- 配置由 `tomllib` 解码，按嵌套表合并后以 `dataclass-wizard` `fromdict` 映射到项目传入的 `DeployConfig` 具体子类；共享模型以 `*ConfigAbc` 为基类、所有字段提供默认值。类型校验必须拒绝错误类型，不得让映射库把数字字符串、布尔或浮点数强转为正确类型。配置错误只包含键路径和固定原因，不打印原值、原始异常链或 TOML 文本；不做版本兼容别名，凭据字段隐藏。
 - SSH 传输失败、缺失退出状态和超时抛出 `SshError` 子类，不得返回伪退出码；`run_batch` 任一失败时取消并等待其余任务收尾，不返回部分结果。普通日志和异常文本使用脱敏副本，原始输出只经 `remote_output` 返回。
 - PostgreSQL 恢复以 v2 清单的完整 schema 指纹、精确表行数、迁移账本、目标身份和会话停机状态为准；schema 指纹覆盖列、约束、索引、触发器、视图/物化视图、序列参数、函数/过程、类型/域/枚举定义，不包含集群、OID 等易变字段。v1 清单只允许恢复到空库或新库；写入异常按 `RestoreOutcomeUnknownError` 处理，不自动重试，不删除保护备份。admin URI、密码及 libpq 敏感参数值不得进入 repr 或普通日志。
 - 流水线在首次副作用前完成所有配置、模板、容器与 SSH 校验；registry 交付先 push 再连接拉取，只有实际远端动作才连接并最终关闭。镜像直传必须回收本地进程、管道、stderr 线程并按阶段归因失败。
