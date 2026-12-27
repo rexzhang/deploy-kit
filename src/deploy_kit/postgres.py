@@ -17,10 +17,45 @@ from deploy_kit.config import (
     DeploymentContext,
     PostgresConfigAbc,
 )
-from deploy_kit.errors import CommandError, RestoreOutcomeUnknownError, SshError
+from deploy_kit.errors import (
+    CommandError,
+    ConfigError,
+    PostgresBackupError,
+    RestoreOutcomeUnknownError,
+    SshError,
+    ValidationError,
+)
 from deploy_kit.execution import Executor
 from deploy_kit.paths import path_expr, work_prelude
 from deploy_kit.ssh import SshSession
+
+__all__ = [
+    "BackupArchive",
+    "BackupManifest",
+    "BackupToc",
+    "DatabaseCredentials",
+    "DatabaseIdentity",
+    "LoadedBackup",
+    "RestoreMode",
+    "RestorePreflight",
+    "backup_dir_prelude",
+    "backup_prune_cmd",
+    "download_remote_backup",
+    "load_remote_backup",
+    "parse_database_uri",
+    "parse_manifest",
+    "parse_toc",
+    "perform_restore",
+    "preflight_restore",
+    "print_restore_preflight",
+    "psql_query_command",
+    "require_admin_database_uri",
+    "run_backup_container",
+    "run_restore_container",
+    "schema_fingerprint",
+    "upload_remote_backup",
+    "validate_backup_filename",
+]
 
 MANIFEST_HEADER = "ESI-DB-BACKUP-MANIFEST\tv2"
 _LEGACY_MANIFEST_HEADER = "ESI-DB-BACKUP-MANIFEST\tv1"
@@ -127,20 +162,36 @@ class DatabaseIdentity:
 
 
 @dataclass(frozen=True, slots=True)
+class BackupArchive:
+    filename: str
+    sha256: str
+    size_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
 class BackupManifest:
     env: str
-    cluster_id: str
-    database_oid: str
-    database: str
-    schema: str
-    server_addr: str
-    server_port: str
-    archive_sha256: str
-    archive_bytes: int
-    archive_filename: str
+    target: DatabaseIdentity
+    archive: BackupArchive
     tables: dict[str, int]
     migrations: tuple[tuple[str, str], ...]
     schema_sha256: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class BackupToc:
+    tables: frozenset[str]
+    schemas: frozenset[str]
+    objects: frozenset[tuple[str, str, str]]
+    functions: frozenset[tuple[str, str]]
+
+
+@dataclass(frozen=True, slots=True)
+class LoadedBackup:
+    manifest: BackupManifest
+    manifest_sha256: str
+    manifest_text: str
+    toc: BackupToc
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,8 +201,8 @@ class RestorePreflight:
     manifest: BackupManifest
     manifest_sha256: str
     target_identity: DatabaseIdentity
-    target_creds: DatabaseCredentials
-    target_dbname: str
+    target_credentials: DatabaseCredentials
+    target_database: str
     live_tables: dict[str, int]
     live_migrations: tuple[tuple[str, str], ...]
     fingerprint: str
@@ -166,13 +217,13 @@ def parse_database_uri(uri: str) -> DatabaseCredentials:
         hostname = data.hostname
         path = data.path.lstrip("/")
     except ValueError:
-        raise RuntimeError("invalid DATABASE_URI") from None
+        raise ValidationError("invalid DATABASE_URI") from None
     if not hostname or not path:
-        raise RuntimeError("invalid DATABASE_URI")
+        raise ValidationError("invalid DATABASE_URI")
     try:
         query_items = parse_qsl(data.query, keep_blank_values=True)
     except ValueError:
-        raise RuntimeError("invalid DATABASE_URI query") from None
+        raise ValidationError("invalid DATABASE_URI query") from None
     libpq_params: list[tuple[str, str]] = []
     password_override: str | None = None
     for key, value in query_items:
@@ -182,7 +233,7 @@ def parse_database_uri(uri: str) -> DatabaseCredentials:
             password_override = value
             continue
         if key not in _LIBPQ_QUERY_PARAMS:
-            raise RuntimeError(f"unsupported DATABASE_URI query parameter: {key}")
+            raise ValidationError(f"unsupported DATABASE_URI query parameter: {key}")
         libpq_params.append((key, value))
     return DatabaseCredentials(
         host=hostname,
@@ -223,12 +274,10 @@ def backup_dir_prelude(deployment: DeploymentContext) -> str:
     )
 
 
-def require_admin_database_uri(ctx: PostgresConfigAbc) -> DatabaseCredentials:
-    if not ctx.admin_database_uri:
-        raise RuntimeError(
-            "admin_database_uri is required in deploy.toml for whole-database backup/restore"
-        )
-    return parse_database_uri(ctx.admin_database_uri)
+def require_admin_database_uri(config: PostgresConfigAbc) -> DatabaseCredentials:
+    if not config.admin_database_uri:
+        raise ConfigError("postgres.admin_database_uri: required")
+    return parse_database_uri(config.admin_database_uri)
 
 
 def _fetch_database_credentials(
@@ -245,7 +294,7 @@ def _fetch_database_credentials(
     result = executor.remote_output(conn, command, timeout=30.0)
     value = result.strip()
     if not value:
-        raise RuntimeError("DATABASE_URI is missing from remote env file")
+        raise PostgresBackupError("DATABASE_URI is missing from remote env file")
     return parse_database_uri(value)
 
 
@@ -254,21 +303,21 @@ def _conninfo_quote(value: str) -> str:
     return f"'{escaped}'"
 
 
-def _connection_info(creds: DatabaseCredentials) -> str:
+def _connection_info(credentials: DatabaseCredentials) -> str:
     items: list[tuple[str, str]] = [
-        ("host", creds.host),
-        ("port", str(creds.port)),
-        ("user", creds.user),
-        ("dbname", creds.dbname),
-        *creds.libpq_params,
+        ("host", credentials.host),
+        ("port", str(credentials.port)),
+        ("user", credentials.user),
+        ("dbname", credentials.dbname),
+        *credentials.libpq_params,
     ]
     return " ".join(f"{key}={_conninfo_quote(value)}" for key, value in items)
 
 
 def psql_query_command(
-    ctx: PostgresConfigAbc,
+    config: PostgresConfigAbc,
     deployment: DeploymentContext,
-    creds: DatabaseCredentials,
+    credentials: DatabaseCredentials,
     sql: str,
 ) -> str:
     return shlex.join(
@@ -281,12 +330,12 @@ def psql_query_command(
             "--name",
             deployment.container_name("psql"),
             "-e",
-            f"PGPASSWORD={creds.password}",
-            ctx.image,
+            f"PGPASSWORD={credentials.password}",
+            config.image,
             "psql",
             "-w",
             "-d",
-            _connection_info(creds),
+            _connection_info(credentials),
             "-X",
             "-q",
             "-At",
@@ -300,20 +349,20 @@ def psql_query_command(
 
 def _query_identity(
     conn: SshSession,
-    ctx: PostgresConfigAbc,
+    config: PostgresConfigAbc,
     deployment: DeploymentContext,
-    creds: DatabaseCredentials,
+    credentials: DatabaseCredentials,
     *,
     executor: Executor,
 ) -> DatabaseIdentity:
     output = executor.remote_output(
         conn,
-        psql_query_command(ctx, deployment, creds, _IDENTITY_SQL),
+        psql_query_command(config, deployment, credentials, _IDENTITY_SQL),
         timeout=60.0,
     ).strip()
     lines = [line for line in output.splitlines() if line.strip()]
     if len(lines) != 1 or len(lines[0].split("|")) != 6:
-        raise RuntimeError("could not read PostgreSQL target identity")
+        raise PostgresBackupError("could not read PostgreSQL target identity")
     parts = lines[0].split("|")
     return DatabaseIdentity(
         cluster_id=parts[0],
@@ -327,16 +376,18 @@ def _query_identity(
 
 def _verify_application_database_identity(
     conn: SshSession,
-    ctx: PostgresConfigAbc,
+    config: PostgresConfigAbc,
     deployment: DeploymentContext,
     app_creds: DatabaseCredentials,
     admin_creds: DatabaseCredentials,
     *,
     executor: Executor,
 ) -> DatabaseIdentity:
-    app_identity = _query_identity(conn, ctx, deployment, app_creds, executor=executor)
+    app_identity = _query_identity(
+        conn, config, deployment, app_creds, executor=executor
+    )
     admin_identity = _query_identity(
-        conn, ctx, deployment, admin_creds, executor=executor
+        conn, config, deployment, admin_creds, executor=executor
     )
     if (
         app_identity.cluster_id,
@@ -349,7 +400,7 @@ def _verify_application_database_identity(
         admin_identity.database,
         admin_identity.schema,
     ):
-        raise RuntimeError(
+        raise PostgresBackupError(
             "DATABASE_URI and admin_database_uri resolve to different PostgreSQL databases"
         )
     return admin_identity
@@ -479,6 +530,17 @@ SELECT jsonb_build_object(
 """
 
 
+def _identity_payload(identity: DatabaseIdentity) -> dict[str, str]:
+    return {
+        "cluster_id": identity.cluster_id,
+        "database_oid": identity.database_oid,
+        "database": identity.database,
+        "schema": identity.schema,
+        "server_addr": identity.server_addr,
+        "server_port": identity.server_port,
+    }
+
+
 def _fingerprint(payload: object) -> str:
     encoded = json.dumps(
         payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
@@ -488,21 +550,23 @@ def _fingerprint(payload: object) -> str:
 
 def schema_fingerprint(
     conn: SshSession,
-    ctx: PostgresConfigAbc,
+    config: PostgresConfigAbc,
     deployment: DeploymentContext,
-    creds: DatabaseCredentials,
+    credentials: DatabaseCredentials,
     *,
     executor: Executor,
 ) -> str:
     output = executor.remote_output(
         conn,
-        psql_query_command(ctx, deployment, creds, _SCHEMA_SQL),
+        psql_query_command(config, deployment, credentials, _SCHEMA_SQL),
         timeout=120.0,
     ).strip()
     try:
         return _fingerprint(json.loads(output))
     except (json.JSONDecodeError, TypeError, ValueError):
-        raise RuntimeError("could not read PostgreSQL schema fingerprint") from None
+        raise PostgresBackupError(
+            "could not read PostgreSQL schema fingerprint"
+        ) from None
 
 
 def validate_backup_filename(filename: str) -> str:
@@ -511,24 +575,24 @@ def validate_backup_filename(filename: str) -> str:
         or ".." in filename
         or _BACKUP_FILENAME_RE.fullmatch(filename) is None
     ):
-        raise RuntimeError(
+        raise ValidationError(
             f"invalid backup filename: {filename!r}; pass a plain filename"
         )
     return filename
 
 
-def backup_prune_cmd(ctx: PostgresConfigAbc, deployment: DeploymentContext) -> str:
+def backup_prune_cmd(config: PostgresConfigAbc, deployment: DeploymentContext) -> str:
     """Remove dump/manifest pairs older than keep_days."""
-    pattern = f"{deployment.app_name}-{deployment.env}-*.dump"
+    pattern = f"{deployment.app_name}-{deployment.env_name}-*.dump"
     manifest_pattern = f"{pattern}.manifest"
     return (
         f"work=$(cd {path_expr(deployment.workpath)} && pwd -P)\n"
         f"backup_dir={_backup_dir_expr(deployment)}\n"
         'find "$backup_dir" -maxdepth 1 -type f'
-        f" -name {shlex.quote(pattern)} -mtime +{ctx.keep_days} -print"
+        f" -name {shlex.quote(pattern)} -mtime +{config.keep_days} -print"
         ' | while IFS= read -r f; do rm -f -- "$f" "$f.manifest"; done\n'
         'find "$backup_dir" -maxdepth 1 -type f'
-        f" -name {shlex.quote(manifest_pattern)} -mtime +{ctx.keep_days} -print"
+        f" -name {shlex.quote(manifest_pattern)} -mtime +{config.keep_days} -print"
         ' | while IFS= read -r f; do d=${f%.manifest}; [ -e "$d" ] || rm -f -- "$f"; done'
     )
 
@@ -536,7 +600,7 @@ def backup_prune_cmd(ctx: PostgresConfigAbc, deployment: DeploymentContext) -> s
 def parse_manifest(text: str, *, migration_table: str) -> BackupManifest:
     lines = text.splitlines()
     if not lines or lines[0] not in (MANIFEST_HEADER, _LEGACY_MANIFEST_HEADER):
-        raise RuntimeError("backup manifest header/version is invalid")
+        raise ValidationError("backup manifest header/version is invalid")
     version = 2 if lines[0] == MANIFEST_HEADER else 1
     values: dict[str, list[str]] = {}
     tables: dict[str, int] = {}
@@ -549,66 +613,74 @@ def parse_manifest(text: str, *, migration_table: str) -> BackupManifest:
         match key:
             case "STAGE" | "TARGET" | "ARCHIVE" | "SCHEMA":
                 if key in values:
-                    raise RuntimeError(f"backup manifest has duplicate {key}")
+                    raise ValidationError(f"backup manifest has duplicate {key}")
                 values[key] = parts[1:]
             case "TABLE":
                 if len(parts) != 3 or not parts[1]:
-                    raise RuntimeError("backup manifest has invalid TABLE entry")
+                    raise ValidationError("backup manifest has invalid TABLE entry")
                 name = parts[1]
                 try:
                     count = int(parts[2])
                 except ValueError as error:
-                    raise RuntimeError(
+                    raise ValidationError(
                         "backup manifest has invalid table count"
                     ) from error
                 if count < 0 or name in tables:
-                    raise RuntimeError("backup manifest has duplicate/negative TABLE")
+                    raise ValidationError(
+                        "backup manifest has duplicate/negative TABLE"
+                    )
                 tables[name] = count
             case "MIGRATION":
                 if len(parts) != 3 or not parts[1] or not parts[2]:
-                    raise RuntimeError("backup manifest has invalid MIGRATION entry")
+                    raise ValidationError("backup manifest has invalid MIGRATION entry")
                 migrations.append((parts[1], parts[2]))
             case _:
-                raise RuntimeError(f"backup manifest has unknown entry: {key}")
+                raise ValidationError(f"backup manifest has unknown entry: {key}")
     required = {"STAGE", "TARGET", "ARCHIVE"}
     if version == 2:
         required.add("SCHEMA")
     if set(values) != required:
-        raise RuntimeError("backup manifest is missing required entries")
+        raise ValidationError("backup manifest is missing required entries")
     if len(values["STAGE"]) != 1:
-        raise RuntimeError("backup manifest STAGE entry is invalid")
+        raise ValidationError("backup manifest STAGE entry is invalid")
     if len(values["TARGET"]) != 6:
-        raise RuntimeError("backup manifest TARGET entry is invalid")
+        raise ValidationError("backup manifest TARGET entry is invalid")
     if len(values["ARCHIVE"]) != 3:
-        raise RuntimeError("backup manifest ARCHIVE entry is invalid")
+        raise ValidationError("backup manifest ARCHIVE entry is invalid")
     schema_sha: str | None = None
     if version == 2:
         if len(values["SCHEMA"]) != 1 or len(values["SCHEMA"][0]) != 64:
-            raise RuntimeError("backup manifest SCHEMA entry is invalid")
+            raise ValidationError("backup manifest SCHEMA entry is invalid")
         schema_sha = values["SCHEMA"][0]
     if len(set(migrations)) != len(migrations):
-        raise RuntimeError("backup manifest has duplicate MIGRATION entry")
+        raise ValidationError("backup manifest has duplicate MIGRATION entry")
     try:
         archive_bytes = int(values["ARCHIVE"][1])
     except ValueError as error:
-        raise RuntimeError("backup manifest archive byte count is invalid") from error
+        raise ValidationError(
+            "backup manifest archive byte count is invalid"
+        ) from error
     if archive_bytes < 0:
-        raise RuntimeError("backup manifest archive byte count is invalid")
+        raise ValidationError("backup manifest archive byte count is invalid")
     archive_filename = values["ARCHIVE"][2]
     validate_backup_filename(archive_filename)
     if migration_table not in tables:
-        raise RuntimeError(f"backup manifest does not include {migration_table}")
+        raise ValidationError(f"backup manifest does not include {migration_table}")
     return BackupManifest(
         env=values["STAGE"][0],
-        cluster_id=values["TARGET"][0],
-        database_oid=values["TARGET"][1],
-        database=values["TARGET"][2],
-        schema=values["TARGET"][3],
-        server_addr=values["TARGET"][4],
-        server_port=values["TARGET"][5],
-        archive_sha256=values["ARCHIVE"][0],
-        archive_bytes=archive_bytes,
-        archive_filename=archive_filename,
+        target=DatabaseIdentity(
+            cluster_id=values["TARGET"][0],
+            database_oid=values["TARGET"][1],
+            database=values["TARGET"][2],
+            schema=values["TARGET"][3],
+            server_addr=values["TARGET"][4],
+            server_port=values["TARGET"][5],
+        ),
+        archive=BackupArchive(
+            filename=archive_filename,
+            sha256=values["ARCHIVE"][0],
+            size_bytes=archive_bytes,
+        ),
         tables=tables,
         migrations=tuple(migrations),
         schema_sha256=schema_sha,
@@ -617,27 +689,27 @@ def parse_manifest(text: str, *, migration_table: str) -> BackupManifest:
 
 def run_backup_container(
     conn: SshSession,
-    ctx: PostgresConfigAbc,
+    config: PostgresConfigAbc,
     deployment: DeploymentContext,
     *,
     executor: Executor,
     prune: bool = True,
 ) -> str:
     """Dump the env database and publish a manifest from the same snapshot."""
-    admin_creds = require_admin_database_uri(ctx)
+    admin_creds = require_admin_database_uri(config)
     app_creds = _fetch_database_credentials(conn, deployment, executor=executor)
     _verify_application_database_identity(
-        conn, ctx, deployment, app_creds, admin_creds, executor=executor
+        conn, config, deployment, app_creds, admin_creds, executor=executor
     )
     host = admin_creds.host
     port = admin_creds.port
     user = admin_creds.user
     dbname = admin_creds.dbname
     schema_sha = schema_fingerprint(
-        conn, ctx, deployment, admin_creds, executor=executor
+        conn, config, deployment, admin_creds, executor=executor
     )
     filename = (
-        f"{deployment.app_name}-{deployment.env}-"
+        f"{deployment.app_name}-{deployment.env_name}-"
         f"{time.strftime('%Y%m%d-%H%M%S')}.dump"
     )
     validate_backup_filename(filename)
@@ -679,7 +751,7 @@ pg_dump -w -h {shlex.quote(host)} -p {port} -U {shlex.quote(user)} -d {shlex.quo
 printf '%s\n' \
   "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;" \
   "SET TRANSACTION SNAPSHOT '$snap';" \
-  "SELECT 'MIGRATION' || chr(9) || app || chr(9) || name FROM {ctx.migration_table};" \
+  "SELECT 'MIGRATION' || chr(9) || app || chr(9) || name FROM {config.migration_table};" \
   "SELECT 'TABLE' || chr(9) || tablename || chr(9) || (xpath('/row/c/text()', query_to_xml(format('SELECT count(*) AS c FROM %I.%I', schemaname, tablename), false, true, '')))[1]::text::bigint FROM pg_tables WHERE schemaname = current_schema() ORDER BY tablename;" \
   "COMMIT;" > "$meta_sql"
 psql_q -f "$meta_sql" > "$meta_out"
@@ -691,11 +763,11 @@ pg_restore --list "$dtmp" > "$toc_out"
 meta_tables=$(awk -F '\t' '$1=="TABLE" {{print $2}}' "$meta_out" | sort)
 toc_tables=$(awk '$4=="TABLE" && $5!="DATA" {{print $6}}' "$toc_out" | sort -u)
 test "$meta_tables" = "$toc_tables"
-printf '%s\n' "$meta_tables" | grep -Fx {shlex.quote(ctx.migration_table)} >/dev/null
+printf '%s\n' "$meta_tables" | grep -Fx {shlex.quote(config.migration_table)} >/dev/null
 sha=$(sha256sum "$dtmp" | awk '{{print $1}}')
 bytes=$(wc -c < "$dtmp" | tr -d ' ')
 printf 'ESI-DB-BACKUP-MANIFEST\tv2\n' > "$mtmp"
-printf 'STAGE\t%s\n' {shlex.quote(deployment.env)} >> "$mtmp"
+printf 'STAGE\t%s\n' {shlex.quote(deployment.env_name)} >> "$mtmp"
 printf 'SCHEMA\t%s\n' {shlex.quote(schema_sha)} >> "$mtmp"
 psql_q -c "SELECT 'TARGET' || chr(9) || pc.system_identifier::text || chr(9) || d.oid::text || chr(9) || current_database() || chr(9) || current_schema() || chr(9) || coalesce(inet_server_addr()::text, '') || chr(9) || coalesce(inet_server_port()::text, '') FROM pg_control_system() pc, pg_database d WHERE d.datname = current_database()" >> "$mtmp"
 printf 'ARCHIVE\t%s\t%s\t%s\n' "$sha" "$bytes" {shlex.quote(filename)} >> "$mtmp"
@@ -716,33 +788,31 @@ trap - EXIT
         f" --name {deployment.container_name('backup')}"
         f' -v "$backup_dir:/backups"'
         f" -e {pgpassword}"
-        f" {shlex.quote(ctx.image)} sh -c {shlex.quote(script)}"
+        f" {shlex.quote(config.image)} sh -c {shlex.quote(script)}"
     )
     executor.remote_output(conn, prelude + docker, timeout=1800.0)
     if (
-        schema_fingerprint(conn, ctx, deployment, admin_creds, executor=executor)
+        schema_fingerprint(conn, config, deployment, admin_creds, executor=executor)
         != schema_sha
     ):
-        raise RuntimeError("schema changed during PostgreSQL backup")
+        raise PostgresBackupError("schema changed during PostgreSQL backup")
     if prune:
-        executor.remote_output(conn, backup_prune_cmd(ctx, deployment), timeout=60.0)
+        executor.remote_output(conn, backup_prune_cmd(config, deployment), timeout=60.0)
     return filename
 
 
 def load_remote_backup(
     conn: SshSession,
-    ctx: PostgresConfigAbc,
+    config: PostgresConfigAbc,
     deployment: DeploymentContext,
     filename: str,
     *,
     executor: Executor,
-) -> tuple[
-    BackupManifest, str, str, set[str], set[tuple[str, str, str]], set[tuple[str, str]]
-]:
+) -> LoadedBackup:
     validate_backup_filename(filename)
-    if not filename.startswith(f"{deployment.app_name}-{deployment.env}-"):
-        raise RuntimeError(
-            f"backup filename does not belong to env {deployment.env}: {filename!r}"
+    if not filename.startswith(f"{deployment.app_name}-{deployment.env_name}-"):
+        raise PostgresBackupError(
+            f"backup filename does not belong to env {deployment.env_name}: {filename!r}"
         )
     prelude = work_prelude(deployment.workpath)
     backup_root = _backup_dir_expr(deployment)
@@ -758,12 +828,15 @@ def load_remote_backup(
         f"\ncat {manifest_rel}",
         timeout=60.0,
     )
-    manifest = parse_manifest(manifest_text, migration_table=ctx.migration_table)
-    if manifest.archive_filename != filename:
-        raise RuntimeError("backup manifest archive filename mismatch")
-    if manifest.env != deployment.env:
-        raise RuntimeError(
-            f"backup manifest env {manifest.env!r} does not match {deployment.env!r}"
+    try:
+        manifest = parse_manifest(manifest_text, migration_table=config.migration_table)
+    except ValidationError:
+        raise PostgresBackupError("backup manifest is invalid") from None
+    if manifest.archive.filename != filename:
+        raise PostgresBackupError("backup manifest archive filename mismatch")
+    if manifest.env != deployment.env_name:
+        raise PostgresBackupError(
+            f"backup manifest env {manifest.env!r} does not match {deployment.env_name!r}"
         )
     hash_out = executor.remote_output(
         conn,
@@ -771,38 +844,45 @@ def load_remote_backup(
         timeout=60.0,
     ).split()
     if len(hash_out) != 2:
-        raise RuntimeError("could not read backup archive hash/size")
+        raise PostgresBackupError("could not read backup archive hash/size")
     remote_sha, remote_size = hash_out
-    if remote_sha != manifest.archive_sha256:
-        raise RuntimeError("backup archive hash does not match manifest")
+    if remote_sha != manifest.archive.sha256:
+        raise PostgresBackupError("backup archive hash does not match manifest")
     try:
         remote_bytes = int(remote_size)
     except ValueError as error:
-        raise RuntimeError("backup archive size is invalid") from error
-    if remote_bytes != manifest.archive_bytes:
-        raise RuntimeError("backup archive size does not match manifest")
+        raise PostgresBackupError("backup archive size is invalid") from error
+    if remote_bytes != manifest.archive.size_bytes:
+        raise PostgresBackupError("backup archive size does not match manifest")
     toc_text = executor.remote_output(
         conn,
         f"{prelude}docker run --rm --network {deployment.network}"
         f" --name {deployment.container_name('backup-toc')}"
         ' -v "$backup_dir:/backups:ro"'
-        f" {shlex.quote(ctx.image)} pg_restore --list {shlex.quote('/backups/' + filename)}",
+        f" {shlex.quote(config.image)} pg_restore --list {shlex.quote('/backups/' + filename)}",
         timeout=120.0,
     )
-    toc_tables, toc_schemas, toc_objects, toc_functions = parse_toc(toc_text)
-    if toc_schemas != {manifest.schema}:
-        raise RuntimeError("backup archive contains tables outside the manifest schema")
-    if toc_tables != set(manifest.tables):
-        raise RuntimeError("backup archive table set does not match manifest")
-    if ctx.migration_table not in toc_tables:
-        raise RuntimeError(f"backup archive does not contain {ctx.migration_table}")
+    toc = parse_toc(toc_text)
+    if toc.schemas != {manifest.target.schema}:
+        raise PostgresBackupError(
+            "backup archive contains tables outside the manifest schema"
+        )
+    if toc.tables != set(manifest.tables):
+        raise PostgresBackupError("backup archive table set does not match manifest")
+    if config.migration_table not in toc.tables:
+        raise PostgresBackupError(
+            f"backup archive does not contain {config.migration_table}"
+        )
     manifest_sha = hashlib.sha256(manifest_text.encode("utf-8")).hexdigest()
-    return manifest, manifest_sha, manifest_text, toc_tables, toc_objects, toc_functions
+    return LoadedBackup(
+        manifest=manifest,
+        manifest_sha256=manifest_sha,
+        manifest_text=manifest_text,
+        toc=toc,
+    )
 
 
-def parse_toc(
-    text: str,
-) -> tuple[set[str], set[str], set[tuple[str, str, str]], set[tuple[str, str]]]:
+def parse_toc(text: str) -> BackupToc:
     tables: set[str] = set()
     schemas: set[str] = set()
     objects: set[tuple[str, str, str]] = set()
@@ -853,38 +933,61 @@ def parse_toc(
             case "FUNCTION" if len(tokens) >= 6:
                 schemas.add(tokens[4])
                 functions.add((tokens[4], tokens[5].split("(", 1)[0]))
-    return tables, schemas, objects, functions
+    return BackupToc(
+        tables=frozenset(tables),
+        schemas=frozenset(schemas),
+        objects=frozenset(objects),
+        functions=frozenset(functions),
+    )
 
 
 def _query_scalar(
     conn: SshSession,
-    ctx: PostgresConfigAbc,
+    config: PostgresConfigAbc,
     deployment: DeploymentContext,
-    creds: DatabaseCredentials,
+    credentials: DatabaseCredentials,
     sql: str,
     *,
     executor: Executor,
 ) -> str:
     output = executor.remote_output(
-        conn, psql_query_command(ctx, deployment, creds, sql), timeout=60.0
+        conn, psql_query_command(config, deployment, credentials, sql), timeout=60.0
     ).strip()
     lines = [line for line in output.splitlines() if line.strip()]
     if len(lines) != 1:
-        raise RuntimeError("PostgreSQL query did not return one scalar value")
+        raise PostgresBackupError("PostgreSQL query did not return one scalar value")
     return lines[0]
+
+
+def _query_int(
+    conn: SshSession,
+    config: PostgresConfigAbc,
+    deployment: DeploymentContext,
+    credentials: DatabaseCredentials,
+    sql: str,
+    *,
+    executor: Executor,
+) -> int:
+    raw = _query_scalar(conn, config, deployment, credentials, sql, executor=executor)
+    try:
+        return int(raw)
+    except ValueError:
+        raise PostgresBackupError(
+            "PostgreSQL query did not return an integer value"
+        ) from None
 
 
 def _fetch_database_metadata(
     conn: SshSession,
-    ctx: PostgresConfigAbc,
+    config: PostgresConfigAbc,
     deployment: DeploymentContext,
-    creds: DatabaseCredentials,
+    credentials: DatabaseCredentials,
     *,
     executor: Executor,
 ) -> tuple[dict[str, int], tuple[tuple[str, str], ...]]:
     sql = (
         "SELECT 'MIGRATION' || chr(9) || app || chr(9) || name "
-        f"FROM {ctx.migration_table} "
+        f"FROM {config.migration_table} "
         "UNION ALL "
         "SELECT 'TABLE' || chr(9) || tablename || chr(9) || "
         "(xpath('/row/c/text()', query_to_xml(format("
@@ -893,7 +996,7 @@ def _fetch_database_metadata(
     )
     output = executor.remote_output(
         conn,
-        psql_query_command(ctx, deployment, creds, sql),
+        psql_query_command(config, deployment, credentials, sql),
         timeout=120.0,
     )
     tables: dict[str, int] = {}
@@ -906,41 +1009,46 @@ def _fetch_database_metadata(
             case "MIGRATION", _, _:
                 migrations.append((parts[1], parts[2]))
             case "TABLE", _, _:
-                tables[parts[1]] = int(parts[2])
+                try:
+                    tables[parts[1]] = int(parts[2])
+                except ValueError:
+                    raise PostgresBackupError(
+                        "PostgreSQL metadata table count is invalid"
+                    ) from None
     return tables, tuple(migrations)
 
 
 def _require_restore_target_ready(
     conn: SshSession,
-    ctx: PostgresConfigAbc,
+    config: PostgresConfigAbc,
     deployment: DeploymentContext,
-    creds: DatabaseCredentials,
+    credentials: DatabaseCredentials,
     *,
     executor: Executor,
 ) -> None:
     schema_ok = _query_scalar(
         conn,
-        ctx,
+        config,
         deployment,
-        creds,
+        credentials,
         "SELECT has_schema_privilege(current_user, current_schema(), 'CREATE')",
         executor=executor,
     )
     if schema_ok not in ("t", "true", "1"):
-        raise RuntimeError("restore connection lacks CREATE privilege on target schema")
-    session_count = int(
-        _query_scalar(
-            conn,
-            ctx,
-            deployment,
-            creds,
-            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
-            "AND pid <> pg_backend_pid() AND backend_type = 'client backend'",
-            executor=executor,
+        raise PostgresBackupError(
+            "restore connection lacks CREATE privilege on target schema"
         )
+    session_count = _query_int(
+        conn,
+        config,
+        deployment,
+        credentials,
+        "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+        "AND pid <> pg_backend_pid() AND backend_type = 'client backend'",
+        executor=executor,
     )
     if session_count > 0:
-        raise RuntimeError(
+        raise PostgresBackupError(
             "target database still has active client/PgBouncer sessions; "
             "drain them before restore"
         )
@@ -949,8 +1057,8 @@ def _require_restore_target_ready(
 @dataclass(frozen=True, slots=True)
 class _RestoreTargetState:
     target_identity: DatabaseIdentity
-    target_creds: DatabaseCredentials
-    target_dbname: str
+    target_credentials: DatabaseCredentials
+    target_database: str
     live_tables: dict[str, int]
     live_migrations: tuple[tuple[str, str], ...]
     live_schema_sha256: str | None
@@ -958,7 +1066,7 @@ class _RestoreTargetState:
 
 def _preflight_in_place_target(
     conn: SshSession,
-    ctx: PostgresConfigAbc,
+    config: PostgresConfigAbc,
     deployment: DeploymentContext,
     manifest: BackupManifest,
     admin_creds: DatabaseCredentials,
@@ -967,31 +1075,31 @@ def _preflight_in_place_target(
     executor: Executor,
 ) -> _RestoreTargetState:
     if manifest.schema_sha256 is None:
-        raise RuntimeError(
+        raise PostgresBackupError(
             "in-place restore refused: v1 backup has no schema fingerprint; restore to a new database"
         )
     live_schema_state = schema_fingerprint(
-        conn, ctx, deployment, admin_creds, executor=executor
+        conn, config, deployment, admin_creds, executor=executor
     )
     if live_schema_state != manifest.schema_sha256:
-        raise RuntimeError(
+        raise PostgresBackupError(
             "in-place restore refused: live database schema differs from backup"
         )
     live_tables, live_migrations = _fetch_database_metadata(
-        conn, ctx, deployment, admin_creds, executor=executor
+        conn, config, deployment, admin_creds, executor=executor
     )
     if live_tables != manifest.tables:
-        raise RuntimeError(
+        raise PostgresBackupError(
             "in-place restore refused: live table row counts differ from backup archive"
         )
     if tuple(sorted(live_migrations)) != tuple(sorted(manifest.migrations)):
-        raise RuntimeError(
-            f"in-place restore refused: live {ctx.migration_table} ledger differs from backup"
+        raise PostgresBackupError(
+            f"in-place restore refused: live {config.migration_table} ledger differs from backup"
         )
     return _RestoreTargetState(
         target_identity=admin_identity,
-        target_creds=admin_creds,
-        target_dbname=manifest.database,
+        target_credentials=admin_creds,
+        target_database=manifest.target.database,
         live_tables=live_tables,
         live_migrations=tuple(sorted(live_migrations)),
         live_schema_sha256=live_schema_state,
@@ -1000,7 +1108,7 @@ def _preflight_in_place_target(
 
 def _preflight_staged_target(
     conn: SshSession,
-    ctx: PostgresConfigAbc,
+    config: PostgresConfigAbc,
     deployment: DeploymentContext,
     manifest: BackupManifest,
     admin_creds: DatabaseCredentials,
@@ -1008,45 +1116,45 @@ def _preflight_staged_target(
     *,
     executor: Executor,
 ) -> _RestoreTargetState:
-    if not ctx.restore_target_db:
-        raise RuntimeError("staged restore requires restore_target_db in deploy.toml")
-    target_dbname = ctx.restore_target_db
-    target_creds = replace(admin_creds, dbname=target_dbname)
+    if not config.restore_target_db:
+        raise ConfigError("postgres.restore_target_db: required")
+    target_database = config.restore_target_db
+    target_credentials = replace(admin_creds, dbname=target_database)
     target_identity = _query_identity(
-        conn, ctx, deployment, target_creds, executor=executor
+        conn, config, deployment, target_credentials, executor=executor
     )
     if (
-        target_identity.cluster_id != manifest.cluster_id
-        or target_identity.schema != manifest.schema
+        target_identity.cluster_id != manifest.target.cluster_id
+        or target_identity.schema != manifest.target.schema
         or (target_identity.server_addr, target_identity.server_port)
         != (admin_identity.server_addr, admin_identity.server_port)
-        or target_identity.database != target_dbname
+        or target_identity.database != target_database
     ):
-        raise RuntimeError(
+        raise PostgresBackupError(
             "staged restore target is not the configured empty database in the same cluster"
         )
     if (
-        target_identity.database_oid == manifest.database_oid
-        or target_dbname == manifest.database
+        target_identity.database_oid == manifest.target.database_oid
+        or target_database == manifest.target.database
     ):
-        raise RuntimeError("staged restore target must differ from the source database")
-    object_count = int(
-        _query_scalar(
-            conn,
-            ctx,
-            deployment,
-            target_creds,
-            "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
-            "WHERE n.nspname = current_schema() AND c.relkind IN ('r','p','v','m','S','f')",
-            executor=executor,
+        raise PostgresBackupError(
+            "staged restore target must differ from the source database"
         )
+    object_count = _query_int(
+        conn,
+        config,
+        deployment,
+        target_credentials,
+        "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = current_schema() AND c.relkind IN ('r','p','v','m','S','f')",
+        executor=executor,
     )
     if object_count != 0:
-        raise RuntimeError("staged restore target database is not empty")
+        raise PostgresBackupError("staged restore target database is not empty")
     return _RestoreTargetState(
         target_identity=target_identity,
-        target_creds=target_creds,
-        target_dbname=target_dbname,
+        target_credentials=target_credentials,
+        target_database=target_database,
         live_tables={},
         live_migrations=(),
         live_schema_sha256=None,
@@ -1060,7 +1168,9 @@ def _ensure_containers_stopped(
     executor: Executor,
 ) -> None:
     if not deployment.application_containers:
-        raise RuntimeError("DeploymentContext.application_containers must not be empty")
+        raise PostgresBackupError(
+            "DeploymentContext.application_containers must not be empty"
+        )
     names = list(deployment.application_containers)
     loop = (
         "for name in " + shlex.join(names) + "; do err=$(mktemp); "
@@ -1079,12 +1189,12 @@ def _ensure_containers_stopped(
         elif parts[0] == "ERROR" or (parts[0] == "STATE" and len(parts) != 3):
             unknown.append(parts[1] if len(parts) > 1 else "unknown")
     if unknown:
-        raise RuntimeError(
+        raise PostgresBackupError(
             "could not determine application container state; refusing restore: "
             + ", ".join(unknown)
         )
     if running:
-        raise RuntimeError(
+        raise PostgresBackupError(
             "application containers still running; stop them before restore: "
             + ", ".join(running)
         )
@@ -1125,34 +1235,36 @@ FROM (
 
 def _fetch_fresh_target_objects(
     conn: SshSession,
-    ctx: PostgresConfigAbc,
+    config: PostgresConfigAbc,
     deployment: DeploymentContext,
-    creds: DatabaseCredentials,
+    credentials: DatabaseCredentials,
     *,
     executor: Executor,
 ) -> list[str]:
     output = executor.remote_output(
         conn,
-        psql_query_command(ctx, deployment, creds, _FRESH_TARGET_OBJECTS_SQL),
+        psql_query_command(config, deployment, credentials, _FRESH_TARGET_OBJECTS_SQL),
         timeout=60.0,
     )
     raw = output.strip()
     if not raw:
-        raise RuntimeError("could not read fresh-target schema objects")
+        raise PostgresBackupError("could not read fresh-target schema objects")
     try:
         parsed = json.loads(raw)
     except (json.JSONDecodeError, TypeError, ValueError):
-        raise RuntimeError("could not parse fresh-target schema objects") from None
+        raise PostgresBackupError(
+            "could not parse fresh-target schema objects"
+        ) from None
     if not isinstance(parsed, list) or not all(
         isinstance(item, str) for item in parsed
     ):
-        raise RuntimeError("invalid fresh-target schema object list")
+        raise PostgresBackupError("invalid fresh-target schema object list")
     return sorted(parsed)
 
 
 def _preflight_fresh_restore(
     conn: SshSession,
-    ctx: PostgresConfigAbc,
+    config: PostgresConfigAbc,
     deployment: DeploymentContext,
     filename: str,
     manifest: BackupManifest,
@@ -1161,52 +1273,49 @@ def _preflight_fresh_restore(
     executor: Executor,
 ) -> RestorePreflight:
     if manifest.schema_sha256 is None:
-        raise RuntimeError(
+        raise PostgresBackupError(
             "fresh-target restore refused: backup has no schema fingerprint"
         )
-    admin_creds = require_admin_database_uri(ctx)
+    admin_creds = require_admin_database_uri(config)
     app_creds = _fetch_database_credentials(conn, deployment, executor=executor)
     if app_creds.dbname != admin_creds.dbname:
-        raise RuntimeError(
+        raise PostgresBackupError(
             "fresh-target restore refused: DATABASE_URI and admin_database_uri "
             "target different databases"
         )
     target_identity = _query_identity(
-        conn, ctx, deployment, admin_creds, executor=executor
+        conn, config, deployment, admin_creds, executor=executor
     )
-    if manifest.env != deployment.env:
-        raise RuntimeError("backup manifest env does not match current env")
-    if target_identity.database != manifest.database:
-        raise RuntimeError(
+    if manifest.env != deployment.env_name:
+        raise PostgresBackupError("backup manifest env does not match current env")
+    if target_identity.database != manifest.target.database:
+        raise PostgresBackupError(
             "fresh-target restore refused: target database name differs from backup"
         )
-    if target_identity.schema != manifest.schema:
-        raise RuntimeError(
+    if target_identity.schema != manifest.target.schema:
+        raise PostgresBackupError(
             "fresh-target restore refused: target schema differs from backup"
         )
     _ensure_containers_stopped(conn, deployment, executor=executor)
     target_objects = _fetch_fresh_target_objects(
-        conn, ctx, deployment, admin_creds, executor=executor
+        conn, config, deployment, admin_creds, executor=executor
     )
     if target_objects:
-        raise RuntimeError("fresh-target restore refused: target schema is not empty")
-    _require_restore_target_ready(conn, ctx, deployment, admin_creds, executor=executor)
+        raise PostgresBackupError(
+            "fresh-target restore refused: target schema is not empty"
+        )
+    _require_restore_target_ready(
+        conn, config, deployment, admin_creds, executor=executor
+    )
     payload = {
         "operation": "deploy-restore-fresh-target",
-        "env": deployment.env,
+        "env": deployment.env_name,
         "filename": filename,
-        "archive_sha256": manifest.archive_sha256,
-        "archive_bytes": manifest.archive_bytes,
+        "archive_sha256": manifest.archive.sha256,
+        "archive_bytes": manifest.archive.size_bytes,
         "manifest_sha256": manifest_sha,
         "backup_schema_sha256": manifest.schema_sha256,
-        "manifest_target": {
-            "cluster_id": manifest.cluster_id,
-            "database_oid": manifest.database_oid,
-            "database": manifest.database,
-            "schema": manifest.schema,
-            "server_addr": manifest.server_addr,
-            "server_port": manifest.server_port,
-        },
+        "manifest_target": _identity_payload(manifest.target),
         "target_identity": list(target_identity.as_tuple()),
         "target_schema_objects": target_objects,
     }
@@ -1217,8 +1326,8 @@ def _preflight_fresh_restore(
         manifest=manifest,
         manifest_sha256=manifest_sha,
         target_identity=target_identity,
-        target_creds=admin_creds,
-        target_dbname=target_identity.database,
+        target_credentials=admin_creds,
+        target_database=target_identity.database,
         live_tables={},
         live_migrations=(),
         fingerprint=fingerprint,
@@ -1228,50 +1337,46 @@ def _preflight_fresh_restore(
 
 def preflight_restore(
     conn: SshSession,
-    ctx: PostgresConfigAbc,
+    config: PostgresConfigAbc,
     deployment: DeploymentContext,
     filename: str,
     *,
     mode: RestoreMode,
     executor: Executor,
 ) -> RestorePreflight:
-    mode = RestoreMode(mode)
-    (
-        manifest,
-        manifest_sha,
-        _manifest_text,
-        _toc_tables,
-        _toc_objects,
-        _toc_functions,
-    ) = load_remote_backup(conn, ctx, deployment, filename, executor=executor)
+    try:
+        mode = RestoreMode(mode)
+    except ValueError:
+        raise ValidationError("invalid restore mode") from None
+    loaded = load_remote_backup(conn, config, deployment, filename, executor=executor)
+    manifest = loaded.manifest
+    manifest_sha = loaded.manifest_sha256
     if mode is RestoreMode.FRESH_TARGET:
         return _preflight_fresh_restore(
-            conn, ctx, deployment, filename, manifest, manifest_sha, executor=executor
+            conn,
+            config,
+            deployment,
+            filename,
+            manifest,
+            manifest_sha,
+            executor=executor,
         )
-    admin_creds = require_admin_database_uri(ctx)
+    admin_creds = require_admin_database_uri(config)
     app_creds = _fetch_database_credentials(conn, deployment, executor=executor)
     admin_identity = _verify_application_database_identity(
-        conn, ctx, deployment, app_creds, admin_creds, executor=executor
+        conn, config, deployment, app_creds, admin_creds, executor=executor
     )
-    manifest_target = DatabaseIdentity(
-        cluster_id=manifest.cluster_id,
-        database_oid=manifest.database_oid,
-        database=manifest.database,
-        schema=manifest.schema,
-        server_addr=manifest.server_addr,
-        server_port=manifest.server_port,
-    )
-    if admin_identity != manifest_target:
-        raise RuntimeError(
+    if admin_identity != manifest.target:
+        raise PostgresBackupError(
             "backup manifest target identity does not match current database"
         )
-    if manifest.env != deployment.env:
-        raise RuntimeError("backup manifest env does not match current env")
+    if manifest.env != deployment.env_name:
+        raise PostgresBackupError("backup manifest env does not match current env")
     _ensure_containers_stopped(conn, deployment, executor=executor)
     if mode is RestoreMode.IN_PLACE:
         target = _preflight_in_place_target(
             conn,
-            ctx,
+            config,
             deployment,
             manifest,
             admin_creds,
@@ -1281,7 +1386,7 @@ def preflight_restore(
     else:
         target = _preflight_staged_target(
             conn,
-            ctx,
+            config,
             deployment,
             manifest,
             admin_creds,
@@ -1289,28 +1394,21 @@ def preflight_restore(
             executor=executor,
         )
     _require_restore_target_ready(
-        conn, ctx, deployment, target.target_creds, executor=executor
+        conn, config, deployment, target.target_credentials, executor=executor
     )
     payload = {
         "operation": "deploy-restore",
         "mode": mode.value,
-        "env": deployment.env,
+        "env": deployment.env_name,
         "filename": filename,
-        "archive_sha256": manifest.archive_sha256,
-        "archive_bytes": manifest.archive_bytes,
+        "archive_sha256": manifest.archive.sha256,
+        "archive_bytes": manifest.archive.size_bytes,
         "manifest_sha256": manifest_sha,
         "backup_schema_sha256": manifest.schema_sha256,
         "live_schema_sha256": target.live_schema_sha256,
-        "source_target": {
-            "cluster_id": manifest.cluster_id,
-            "database_oid": manifest.database_oid,
-            "database": manifest.database,
-            "schema": manifest.schema,
-            "server_addr": manifest.server_addr,
-            "server_port": manifest.server_port,
-        },
+        "source_target": _identity_payload(manifest.target),
         "target_identity": list(target.target_identity.as_tuple()),
-        "target_database": target.target_dbname,
+        "target_database": target.target_database,
         "live_tables": target.live_tables,
         "live_migrations": [list(item) for item in target.live_migrations],
     }
@@ -1320,8 +1418,8 @@ def preflight_restore(
         manifest=manifest,
         manifest_sha256=manifest_sha,
         target_identity=target.target_identity,
-        target_creds=target.target_creds,
-        target_dbname=target.target_dbname,
+        target_credentials=target.target_credentials,
+        target_database=target.target_database,
         live_tables=target.live_tables,
         live_migrations=target.live_migrations,
         fingerprint=_fingerprint(payload),
@@ -1332,9 +1430,9 @@ def preflight_restore(
 def print_restore_preflight(preflight: RestorePreflight) -> None:
     print(f"restore preflight: ok ({preflight.mode})")
     print(
-        f"backup: {preflight.filename} sha256={preflight.manifest.archive_sha256} bytes={preflight.manifest.archive_bytes}"
+        f"backup: {preflight.filename} sha256={preflight.manifest.archive.sha256} bytes={preflight.manifest.archive.size_bytes}"
     )
-    print(f"target database: {preflight.target_dbname}")
+    print(f"target database: {preflight.target_database}")
     print(
         f"tables: {len(preflight.manifest.tables)} expected rows: {sum(preflight.manifest.tables.values())}"
     )
@@ -1350,38 +1448,40 @@ def print_restore_preflight(preflight: RestorePreflight) -> None:
 
 def _verify_restored_database(
     conn: SshSession,
-    ctx: PostgresConfigAbc,
+    config: PostgresConfigAbc,
     deployment: DeploymentContext,
     preflight: RestorePreflight,
     *,
     executor: Executor,
 ) -> None:
     restored_identity = _query_identity(
-        conn, ctx, deployment, preflight.target_creds, executor=executor
+        conn, config, deployment, preflight.target_credentials, executor=executor
     )
     if restored_identity != preflight.target_identity:
-        raise RuntimeError("restored database identity differs from preflight")
+        raise PostgresBackupError("restored database identity differs from preflight")
     _ensure_containers_stopped(conn, deployment, executor=executor)
     if preflight.manifest.schema_sha256 is not None:
         restored_schema = schema_fingerprint(
-            conn, ctx, deployment, preflight.target_creds, executor=executor
+            conn, config, deployment, preflight.target_credentials, executor=executor
         )
         if restored_schema != preflight.manifest.schema_sha256:
-            raise RuntimeError("restored schema differs from backup")
+            raise PostgresBackupError("restored schema differs from backup")
     restored_tables, restored_migrations = _fetch_database_metadata(
-        conn, ctx, deployment, preflight.target_creds, executor=executor
+        conn, config, deployment, preflight.target_credentials, executor=executor
     )
     if restored_tables != preflight.manifest.tables:
-        raise RuntimeError("restored table row counts differ from backup")
+        raise PostgresBackupError("restored table row counts differ from backup")
     if tuple(sorted(restored_migrations)) != tuple(
         sorted(preflight.manifest.migrations)
     ):
-        raise RuntimeError(f"restored {ctx.migration_table} differs from backup")
+        raise PostgresBackupError(
+            f"restored {config.migration_table} differs from backup"
+        )
 
 
 def perform_restore(
     conn: SshSession,
-    ctx: PostgresConfigAbc,
+    config: PostgresConfigAbc,
     deployment: DeploymentContext,
     preflight: RestorePreflight,
     *,
@@ -1389,19 +1489,21 @@ def perform_restore(
 ) -> None:
     current = preflight_restore(
         conn,
-        ctx,
+        config,
         deployment,
         preflight.filename,
         mode=preflight.mode,
         executor=executor,
     )
     if current.fingerprint != preflight.fingerprint:
-        raise RuntimeError("restore target state changed before write; rerun preflight")
-    creds = preflight.target_creds
+        raise PostgresBackupError(
+            "restore target state changed before write; rerun preflight"
+        )
+    credentials = preflight.target_credentials
     clean_option = (
         "--clean --if-exists " if preflight.mode is RestoreMode.IN_PLACE else ""
     )
-    pgpassword = shlex.quote(f"PGPASSWORD={creds.password}")
+    pgpassword = shlex.quote(f"PGPASSWORD={credentials.password}")
     script = f"""set -eu
 umask 077
 if ! work=$(cd {path_expr(deployment.workpath)} && pwd -P); then exit 21; fi
@@ -1413,16 +1515,16 @@ trap 'rm -rf -- "$tmpdir"' EXIT
 if ! cp -- "$src" "$tmpdir/archive.dump"; then exit 21; fi
 if ! chmod 400 "$tmpdir/archive.dump"; then exit 21; fi
 if ! actual=$(sha256sum "$tmpdir/archive.dump" | awk '{{print $1}}'); then exit 21; fi
-if test "$actual" != {shlex.quote(preflight.manifest.archive_sha256)}; then echo "restore archive checksum mismatch" >&2; exit 21; fi
+if test "$actual" != {shlex.quote(preflight.manifest.archive.sha256)}; then echo "restore archive checksum mismatch" >&2; exit 21; fi
 docker_rc=0
-docker run --rm --network {deployment.network} --name {deployment.container_name('restore')} -v "$tmpdir:/restore:ro" -e {pgpassword} {shlex.quote(ctx.image)} pg_restore {clean_option}--single-transaction --exit-on-error -w -d {shlex.quote(_connection_info(creds))} /restore/archive.dump || docker_rc=$?
+docker run --rm --network {deployment.network} --name {deployment.container_name('restore')} -v "$tmpdir:/restore:ro" -e {pgpassword} {shlex.quote(config.image)} pg_restore {clean_option}--single-transaction --exit-on-error -w -d {shlex.quote(_connection_info(credentials))} /restore/archive.dump || docker_rc=$?
 if test "$docker_rc" -ne 0; then exit 20; fi
 """
     try:
         executor.remote_output(conn, script, timeout=1800.0)
     except CommandError as exc:
         if exc.return_code == 21:
-            raise RuntimeError(
+            raise PostgresBackupError(
                 "restore preparation failed before database write; nothing was applied"
             ) from None
         raise RestoreOutcomeUnknownError(
@@ -1441,7 +1543,9 @@ if test "$docker_rc" -ne 0; then exit 20; fi
             detail="SSH connection was interrupted after the restore command was issued",
         ) from None
     try:
-        _verify_restored_database(conn, ctx, deployment, preflight, executor=executor)
+        _verify_restored_database(
+            conn, config, deployment, preflight, executor=executor
+        )
     except Exception as exc:
         raise RestoreOutcomeUnknownError(
             "restore",
@@ -1454,7 +1558,7 @@ if test "$docker_rc" -ne 0; then exit 20; fi
 
 def run_restore_container(
     conn: SshSession,
-    ctx: PostgresConfigAbc,
+    config: PostgresConfigAbc,
     deployment: DeploymentContext,
     filename: str,
     *,
@@ -1469,36 +1573,37 @@ def run_restore_container(
 
     Returns True when restore was applied, False for a preflight-only run.
     """
-    mode = RestoreMode(mode)
     preflight = preflight_restore(
-        conn, ctx, deployment, filename, mode=mode, executor=executor
+        conn, config, deployment, filename, mode=mode, executor=executor
     )
     print_restore_preflight(preflight)
     if not apply:
         return False
     if not confirm:
-        raise RuntimeError("restore --apply requires --confirm <fingerprint>")
+        raise ValidationError("restore --apply requires --confirm <fingerprint>")
     if confirm != preflight.fingerprint:
-        raise RuntimeError("restore confirmation fingerprint mismatch; rerun preflight")
+        raise ValidationError(
+            "restore confirmation fingerprint mismatch; rerun preflight"
+        )
     rechecked = preflight_restore(
-        conn, ctx, deployment, filename, mode=mode, executor=executor
+        conn, config, deployment, filename, mode=preflight.mode, executor=executor
     )
     if rechecked.fingerprint != confirm:
-        raise RuntimeError(
+        raise PostgresBackupError(
             "restore target state changed after confirmation; rerun preflight"
         )
-    if mode is RestoreMode.IN_PLACE:
-        run_backup_container(conn, ctx, deployment, executor=executor, prune=False)
+    if preflight.mode is RestoreMode.IN_PLACE:
+        run_backup_container(conn, config, deployment, executor=executor, prune=False)
         if on_backup is not None:
             on_backup()
-    perform_restore(conn, ctx, deployment, rechecked, executor=executor)
+    perform_restore(conn, config, deployment, rechecked, executor=executor)
     if on_applied is not None:
         on_applied()
-    if mode is RestoreMode.IN_PLACE:
+    if preflight.mode is RestoreMode.IN_PLACE:
         print(
             "in-place restore applied; verify application state before resuming traffic"
         )
-    elif mode is RestoreMode.FRESH_TARGET:
+    elif preflight.mode is RestoreMode.FRESH_TARGET:
         print(
             "fresh-target restore applied; verify application state before resuming traffic"
         )
@@ -1528,7 +1633,7 @@ def _resolve_remote_backup_dir(
     )
     lines = result.stdout.splitlines()
     if len(lines) != 1 or not lines[0].startswith("/"):
-        raise RuntimeError("remote backup directory path is invalid")
+        raise PostgresBackupError("remote backup directory path is invalid")
     return lines[0]
 
 
@@ -1569,9 +1674,9 @@ def _remote_regular_file_size(
     try:
         total = int(size_text)
     except ValueError as exc:
-        raise RuntimeError(f"remote backup size is invalid: {filename}") from exc
+        raise PostgresBackupError(f"remote backup size is invalid: {filename}") from exc
     if total < 0:
-        raise RuntimeError(f"remote backup size is invalid: {filename}")
+        raise PostgresBackupError(f"remote backup size is invalid: {filename}")
     return total
 
 
@@ -1589,7 +1694,9 @@ def download_remote_backup(
         conn, deployment, validated, executor=executor
     )
     if archive_size is None:
-        raise RuntimeError(f"remote backup file is missing or invalid: {validated}")
+        raise PostgresBackupError(
+            f"remote backup file is missing or invalid: {validated}"
+        )
     files: list[tuple[str, int]] = [(validated, archive_size)]
     if not validated.endswith(".manifest"):
         manifest_name = f"{validated}.manifest"
@@ -1604,7 +1711,7 @@ def download_remote_backup(
     if not overwrite:
         for _, target, _ in targets:
             if target.exists():
-                raise RuntimeError(
+                raise PostgresBackupError(
                     f"local backup already exists: {target}; pass --overwrite to replace"
                 )
     remote_dir = _resolve_remote_backup_dir(conn, deployment, executor=executor)
@@ -1614,7 +1721,7 @@ def download_remote_backup(
         try:
             conn.get(_join_remote(remote_dir, name), temp_path)
             if temp_path.stat().st_size != expected_size:
-                raise RuntimeError(f"downloaded backup size mismatch: {name}")
+                raise PostgresBackupError(f"downloaded backup size mismatch: {name}")
             with temp_path.open("r+b") as handle:
                 handle.flush()
                 os.fsync(handle.fileno())
@@ -1635,20 +1742,22 @@ def upload_remote_backup(
 ) -> tuple[str, ...]:
     path = Path(local_path).expanduser()
     if not path.is_file():
-        raise RuntimeError(f"local backup file does not exist: {path}")
+        raise PostgresBackupError(f"local backup file does not exist: {path}")
     filename = validate_backup_filename(path.name)
     files = [path]
     if not filename.endswith(".manifest"):
         manifest = path.with_name(f"{filename}.manifest")
         if not manifest.is_file():
-            raise RuntimeError(f"local backup manifest does not exist: {manifest}")
+            raise PostgresBackupError(
+                f"local backup manifest does not exist: {manifest}"
+            )
         files.append(manifest)
     if not overwrite:
         for file_path in files:
             if _remote_backup_file_exists(
                 conn, deployment, file_path.name, executor=executor
             ):
-                raise RuntimeError(
+                raise PostgresBackupError(
                     f"remote backup already exists: {file_path.name}; "
                     "pass --overwrite to replace"
                 )

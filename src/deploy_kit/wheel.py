@@ -11,7 +11,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from deploy_kit.config import WheelConfigAbc
+from deploy_kit.config import ReinstallMode, UninstallFailurePolicy, WheelConfigAbc
 from deploy_kit.errors import CommandError, ConfigError
 from deploy_kit.execution import Executor
 from deploy_kit.ssh import RunResult, SshSession
@@ -19,7 +19,6 @@ from deploy_kit.systemd import require_active
 
 __all__ = [
     "UploadedWheel",
-    "WheelConfigAbc",
     "build_wheel",
     "deploy_remote_wheel",
     "deploy_wheel",
@@ -212,10 +211,12 @@ def _run_remote_command(
     )
 
 
-def _should_uninstall(reinstall: str, installed: str, target_version: str) -> bool:
-    if reinstall == "always":
+def _should_uninstall(
+    reinstall: ReinstallMode, installed: str, target_version: str
+) -> bool:
+    if reinstall is ReinstallMode.ALWAYS:
         return bool(installed)
-    if reinstall == "same_version":
+    if reinstall is ReinstallMode.SAME_VERSION:
         return installed == target_version
     return False
 
@@ -235,7 +236,7 @@ def _uninstall_package(
     result = conn.run(uninstall, timeout=config.delivery.pip_timeout, sudo=sudo)
     if result.ok:
         return
-    if config.delivery.uninstall_failure != "warn":
+    if config.delivery.uninstall_failure is not UninstallFailurePolicy.WARN:
         raise CommandError(
             "pip uninstall", result.return_code, detail="uninstall failed"
         )

@@ -4,28 +4,37 @@ import re
 import shlex
 from urllib.parse import urlsplit, urlunsplit
 
+from deploy_kit.errors import EnvFileError, ValidationError
 from deploy_kit.paths import path_expr
 from deploy_kit.ssh import SshSession
+
+__all__ = [
+    "env_set_command",
+    "read_remote_env_value",
+    "redis_location_with_db",
+    "validate_env_key",
+    "validate_env_value",
+]
 
 
 def validate_env_key(key: str) -> str:
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
-        raise RuntimeError(f"invalid env key: {key!r}")
+        raise ValidationError(f"invalid env key: {key!r}")
     return key
 
 
 def validate_env_value(value: str) -> str:
     if any(char in value for char in ("\n", "\r", "\x00")):
-        raise RuntimeError("env value must be a single line without NUL")
+        raise ValidationError("env value must be a single line without NUL")
     return value
 
 
 def redis_location_with_db(location: str, db: int) -> str:
     if db < 0:
-        raise RuntimeError(f"invalid Redis db: {db}")
+        raise ValidationError(f"invalid Redis db: {db}")
     parsed = urlsplit(location)
     if parsed.scheme not in ("redis", "rediss") or not parsed.netloc:
-        raise RuntimeError("env value is not a Redis URL")
+        raise ValidationError("env value is not a Redis URL")
     return urlunsplit(
         (parsed.scheme, parsed.netloc, f"/{db}", parsed.query, parsed.fragment)
     )
@@ -38,10 +47,10 @@ def read_remote_env_value(conn: SshSession, workpath: str, key: str) -> str:
     )
     result = conn.run(command, timeout=30.0)
     if not result.ok:
-        raise RuntimeError(f"failed to read {safe_key} from remote .env")
+        raise EnvFileError(f"failed to read {safe_key} from remote .env")
     value = result.stdout.rstrip("\r\n")
     if not value:
-        raise RuntimeError(f"remote .env has no {safe_key}")
+        raise EnvFileError(f"remote .env has no {safe_key}")
     return value
 
 

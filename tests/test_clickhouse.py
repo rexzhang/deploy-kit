@@ -2,6 +2,7 @@
 
 import gzip
 import io
+import json
 import re
 import tarfile
 from dataclasses import dataclass
@@ -12,13 +13,17 @@ import pytest
 
 from deploy_kit.clickhouse import (
     BACKUP_FORMAT,
-    ClickHouseBackupError,
+    ClickHouseRestoreMode,
+    ClickHouseTableKind,
     apply_clickhouse_restore,
     create_clickhouse_backup,
     load_backup_manifest,
     plan_clickhouse_restore,
+    validate_backup_filename,
+    validate_target_database,
     verify_backup_archive,
 )
+from deploy_kit.errors import ClickHouseBackupError, ValidationError
 
 CH_VERSION = "26.12.7.8"
 SOURCE_DB = "emo"
@@ -31,6 +36,15 @@ ALLIANCE_ROWS = 1
 SOLAR_DATA = b"native-solar"
 ALLIANCE_DATA = b"native-alliance"
 TABLE_REF_RE = re.compile(r"`([^`]+)`\.`([^`]+)`")
+ENV_NAME = "dev"
+INVALID_RESTORE_MODE = "invalid"
+INVALID_APP = "bad app"
+INVALID_ENV = "bad env"
+INVALID_TARGET_DATABASE = "bad-name"
+INVALID_ARCHIVE_NAME = "bad name.tar.gz"
+EMPTY_DATABASE = ""
+WRONG_CONFIRM = "wrong"
+NO_CONFIRM = ""
 
 
 @dataclass
@@ -48,6 +62,7 @@ class FakeConnection:
         self.insert_rows: dict[tuple[str, str], int] = {}
         self.parts: dict[str, list[tuple[str, int, int, int]]] = {}
         self.commands: list[str] = []
+        self.queries: list[str] = []
         self.inserts: list[tuple[str, bytes]] = []
         self.stream_queries: list[str] = []
         self.insert_fmt: list[str | None] = []
@@ -61,6 +76,7 @@ class FakeConnection:
         return match.group(1), match.group(2)
 
     def query(self, sql: str, parameters: dict[str, Any] | None = None) -> FakeResult:
+        self.queries.append(sql)
         params = parameters or {}
         if sql == "SELECT version()":
             return FakeResult([(CH_VERSION,)])
@@ -179,7 +195,7 @@ def test_backup_creates_full_archive_and_manifest(tmp_path: Path) -> None:
     manifest = create_clickhouse_backup(
         source,
         app="emo",
-        stage="dev",
+        env="dev",
         output_dir=tmp_path,
         database=SOURCE_DB,
     )
@@ -191,11 +207,12 @@ def test_backup_creates_full_archive_and_manifest(tmp_path: Path) -> None:
     sidecar = tmp_path / f"{manifest.archive_name}.manifest"
     assert archive.is_file() and sidecar.is_file()
     assert manifest.archive_bytes == archive.stat().st_size
+    assert json.loads(sidecar.read_text(encoding="utf-8"))["stage"] == "dev"
     tables = {table.name: table for table in manifest.tables}
     assert set(tables) == {SOLAR_TABLE, ALLIANCE_TABLE, VIEW_NAME}
-    assert tables[SOLAR_TABLE].kind == "table"
+    assert tables[SOLAR_TABLE].kind is ClickHouseTableKind.TABLE
     assert tables[SOLAR_TABLE].rows == SOLAR_ROWS
-    assert tables[VIEW_NAME].kind == "view"
+    assert tables[VIEW_NAME].kind is ClickHouseTableKind.VIEW
     assert tables[VIEW_NAME].data_file is None
     assert tables[SOLAR_TABLE].data_sha256 is not None
     assert source.stream_queries
@@ -204,6 +221,10 @@ def test_backup_creates_full_archive_and_manifest(tmp_path: Path) -> None:
     with tarfile.open(archive, "r:gz") as tar:
         names = set(tar.getnames())
         assert "manifest.json" in names
+        manifest_member = tar.extractfile("manifest.json")
+        assert manifest_member is not None
+        inner = json.loads(manifest_member.read().decode("utf-8"))
+        assert inner["stage"] == "dev"
         for table in manifest.tables:
             assert table.sql_file in names
             if table.data_file is not None:
@@ -227,7 +248,7 @@ def test_verify_backup_rejects_missing_manifest_and_tampered_archive(
     manifest = create_clickhouse_backup(
         source,
         app="emo",
-        stage="dev",
+        env="dev",
         output_dir=tmp_path,
         database=SOURCE_DB,
     )
@@ -246,7 +267,7 @@ def test_restore_plan_and_apply_to_empty_target(tmp_path: Path) -> None:
     manifest = create_clickhouse_backup(
         source,
         app="emo",
-        stage="dev",
+        env="dev",
         output_dir=tmp_path,
         database=SOURCE_DB,
     )
@@ -260,24 +281,33 @@ def test_restore_plan_and_apply_to_empty_target(tmp_path: Path) -> None:
         tmp_path,
         manifest.archive_name,
         target_database=TARGET_DB,
-        in_place=False,
+        mode=ClickHouseRestoreMode.EMPTY_TARGET,
     )
     assert plan.target_exists is False
     assert plan.existing_tables == ()
     assert len(plan.fingerprint) == 64
 
     before = list(target.commands)
-    with pytest.raises(ClickHouseBackupError):
+    queries_before = list(target.queries)
+    with pytest.raises(ValidationError, match="--confirm"):
         apply_clickhouse_restore(
-            target, backup_dir=tmp_path, plan=plan, confirm="wrong"
+            target, backup_dir=tmp_path, plan=plan, confirm=NO_CONFIRM
+        )
+    with pytest.raises(ValidationError, match="指纹不匹配"):
+        apply_clickhouse_restore(
+            target, backup_dir=tmp_path, plan=plan, confirm=WRONG_CONFIRM
         )
     assert target.commands == before
+    assert target.queries == queries_before
 
     result = apply_clickhouse_restore(
         target, backup_dir=tmp_path, plan=plan, confirm=plan.fingerprint
     )
     assert result.target_database == TARGET_DB
-    assert result.rows == ((ALLIANCE_TABLE, ALLIANCE_ROWS), (SOLAR_TABLE, SOLAR_ROWS))
+    assert result.row_counts == (
+        (ALLIANCE_TABLE, ALLIANCE_ROWS),
+        (SOLAR_TABLE, SOLAR_ROWS),
+    )
     assert any("CREATE DATABASE" in command for command in target.commands)
     assert all("DROP TABLE" not in command for command in target.commands)
     inserted = {ref: data for ref, data in target.inserts}
@@ -298,7 +328,7 @@ def test_restore_in_place_requires_matching_table_set_and_drops_views_first(
     manifest = create_clickhouse_backup(
         source,
         app="emo",
-        stage="dev",
+        env="dev",
         output_dir=tmp_path,
         database=SOURCE_DB,
     )
@@ -322,20 +352,23 @@ def test_restore_in_place_requires_matching_table_set_and_drops_views_first(
             tmp_path,
             manifest.archive_name,
             target_database=SOURCE_DB,
-            in_place=False,
+            mode=ClickHouseRestoreMode.EMPTY_TARGET,
         )
     plan = plan_clickhouse_restore(
         target,
         tmp_path,
         manifest.archive_name,
         target_database=SOURCE_DB,
-        in_place=True,
+        mode=ClickHouseRestoreMode.IN_PLACE,
     )
     assert plan.target_exists is True
     result = apply_clickhouse_restore(
         target, backup_dir=tmp_path, plan=plan, confirm=plan.fingerprint
     )
-    assert result.rows == ((ALLIANCE_TABLE, ALLIANCE_ROWS), (SOLAR_TABLE, SOLAR_ROWS))
+    assert result.row_counts == (
+        (ALLIANCE_TABLE, ALLIANCE_ROWS),
+        (SOLAR_TABLE, SOLAR_ROWS),
+    )
     drop_indexes = [
         index
         for index, command in enumerate(target.commands)
@@ -352,7 +385,78 @@ def test_backup_rejects_missing_database_tables(tmp_path: Path) -> None:
         create_clickhouse_backup(
             conn,
             app="emo",
-            stage="dev",
+            env="dev",
             output_dir=tmp_path,
             database=SOURCE_DB,
         )
+
+
+def test_plan_restore_rejects_invalid_mode(tmp_path: Path) -> None:
+    source = _source_connection()
+    manifest = create_clickhouse_backup(
+        source,
+        app="emo",
+        env="dev",
+        output_dir=tmp_path,
+        database=SOURCE_DB,
+    )
+    target = FakeConnection()
+    with pytest.raises(ValidationError, match="invalid restore mode"):
+        plan_clickhouse_restore(
+            target,
+            tmp_path,
+            manifest.archive_name,
+            target_database=TARGET_DB,
+            mode=INVALID_RESTORE_MODE,  # type: ignore[arg-type]
+        )
+    assert target.queries == []
+
+
+def test_public_validators_raise_validation_error() -> None:
+    with pytest.raises(ValidationError, match="备份归档文件名非法"):
+        validate_backup_filename(INVALID_ARCHIVE_NAME)
+    with pytest.raises(ValidationError, match="目标数据库名非法"):
+        validate_target_database(INVALID_TARGET_DATABASE)
+
+
+def test_backup_validation_errors_fail_before_io(tmp_path: Path) -> None:
+    source = _source_connection()
+    for app, env, database in (
+        (INVALID_APP, SOURCE_DB, SOURCE_DB),
+        (SOURCE_DB, INVALID_ENV, SOURCE_DB),
+        (SOURCE_DB, SOURCE_DB, EMPTY_DATABASE),
+    ):
+        with pytest.raises(ValidationError):
+            create_clickhouse_backup(
+                source,
+                app=app,
+                env=env,
+                output_dir=tmp_path,
+                database=database,
+            )
+    assert source.queries == []
+    assert source.commands == []
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_plan_restore_rejects_target_database_before_io(tmp_path: Path) -> None:
+    source = _source_connection()
+    manifest = create_clickhouse_backup(
+        source,
+        app=SOURCE_DB,
+        env=ENV_NAME,
+        output_dir=tmp_path,
+        database=SOURCE_DB,
+    )
+    target = FakeConnection()
+    with pytest.raises(ValidationError, match="目标数据库名非法"):
+        plan_clickhouse_restore(
+            target,
+            tmp_path,
+            manifest.archive_name,
+            target_database=INVALID_TARGET_DATABASE,
+            mode=ClickHouseRestoreMode.EMPTY_TARGET,
+        )
+    assert target.queries == []
+    with pytest.raises(ValidationError, match="备份归档文件名非法"):
+        load_backup_manifest(tmp_path, INVALID_ARCHIVE_NAME)

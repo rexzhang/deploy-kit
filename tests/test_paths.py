@@ -2,6 +2,7 @@
 
 import pytest
 
+from deploy_kit.errors import ValidationError
 from deploy_kit.paths import (
     path_expr,
     validate_static_backup_host_dir,
@@ -40,5 +41,5 @@ def test_validate_static_backup_host_dir() -> None:
         == STATIC_BACKUP_DIR_NORMALIZED
     )
     for bad in INVALID_STATIC_BACKUP_DIRS:
-        with pytest.raises(RuntimeError, match="static_backup_host_dir"):
+        with pytest.raises(ValidationError, match="static_backup_host_dir"):
             validate_static_backup_host_dir(bad)

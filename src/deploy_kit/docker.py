@@ -23,8 +23,15 @@ from deploy_kit.config import (
     Compressor,
     EnvContainerConfigAbc,
     ImageRef,
+    PullPolicy,
 )
-from deploy_kit.errors import CommandError, ConfigError, SshError
+from deploy_kit.errors import (
+    CommandError,
+    ConfigError,
+    DockerError,
+    SshError,
+    ValidationError,
+)
 from deploy_kit.execution import Executor
 from deploy_kit.paths import path_expr
 from deploy_kit.ssh import RunResult, SshSession
@@ -139,12 +146,12 @@ class ContainerSpec:
 
     def _validate(self) -> None:
         if not self.image or any(ch.isspace() for ch in self.image):
-            raise ValueError("invalid container image")
+            raise ValidationError("invalid container image")
         if self.name and any(ch.isspace() for ch in self.name):
-            raise ValueError("invalid container name")
+            raise ValidationError("invalid container name")
         for key, _ in self.env_vars:
             if not key or "=" in key:
-                raise ValueError("invalid environment key")
+                raise ValidationError("invalid environment key")
 
 
 def _render_command(spec: ContainerSpec, *, one_shot: bool) -> str:
@@ -208,7 +215,7 @@ def recreate_container(
     timeout: float | None = 30.0,
 ) -> None:
     if not spec.name:
-        raise ValueError("container name is required for recreate")
+        raise ValidationError("container name is required for recreate")
     command = render_run_command(spec, workdir=workdir)
     # Validate the complete command before the first destructive action.
     shlex.split(command)
@@ -240,9 +247,9 @@ def _parse_json_lines(output: str, *, command: str) -> list[dict[str, object]]:
         try:
             item = json.loads(line)
         except json.JSONDecodeError:
-            raise RuntimeError(f"invalid {command} output") from None
+            raise DockerError(f"invalid {command} output") from None
         if not isinstance(item, dict):
-            raise RuntimeError(f"invalid {command} output")
+            raise DockerError(f"invalid {command} output")
         items.append(item)
     return items
 
@@ -332,20 +339,21 @@ def format_container_stats(stats: list[ContainerStat]) -> str:
 def _policy_command(
     executor: Executor,
     command: str,
-    policy: str,
+    policy: PullPolicy,
     *,
     quiet: bool,
 ) -> None:
-    if policy == "skip":
+    if policy is PullPolicy.SKIP:
         return
-    check = policy == "check"
-    executor.local(command, check=check, quiet=quiet)
+    executor.local(command, check=policy is PullPolicy.CHECK, quiet=quiet)
 
 
 def _require_build_config(build: BuildConfigAbc) -> None:
     if not build.platform:
         raise ConfigError("container.build.platform: required")
-    if (build.pull_base != "skip" or build.inspect_base) and not build.base_image:
+    if (
+        build.pull_base is not PullPolicy.SKIP or build.inspect_base
+    ) and not build.base_image:
         raise ConfigError("container.build.base_image: required")
 
 
@@ -529,14 +537,12 @@ def stream_image(
     image: ImageRef,
     *,
     executor: Executor,
-    compressor: str | Compressor = "zstd",
+    compressor: Compressor = Compressor.ZSTD,
     remote_load_command: str | None = None,
 ) -> None:
-    try:
-        selected_compressor = Compressor(compressor)
-    except ValueError:
-        raise ValueError("unsupported compressor") from None
-    local_compress, default_remote = _COMPRESSOR_COMMANDS[selected_compressor]
+    if not isinstance(compressor, Compressor):
+        raise ValidationError("unsupported compressor")
+    local_compress, default_remote = _COMPRESSOR_COMMANDS[compressor]
     remote_cmd = remote_load_command or default_remote
     remote_error: Exception | None = None
     result: RunResult | None = None

@@ -104,3 +104,44 @@ def test_packaged_conventions_are_readable() -> None:
 def test_installed_metadata_matches_runtime_version() -> None:
     assert deploy_kit.__version__ == EXPECTED_VERSION
     assert importlib.metadata.version("deploy-kit") == EXPECTED_VERSION
+
+
+def test_modules_declare_explicit_all_and_error_ownership() -> None:
+    import importlib
+
+    from deploy_kit import errors
+
+    for filename in sorted(EXPECTED_MODULES):
+        module_name = (
+            "deploy_kit" if filename == "__init__.py" else f"deploy_kit.{filename[:-3]}"
+        )
+        module = importlib.import_module(module_name)
+        exported = getattr(module, "__all__", None)
+        assert isinstance(exported, list) and exported, filename
+
+    for legacy in ("AuthFailure", "ConnectError", "CommandTimedOut"):
+        assert legacy not in errors.__all__
+        assert not hasattr(errors, legacy)
+    for name in errors.__all__:
+        error_cls = getattr(errors, name)
+        assert issubclass(error_cls, errors.DeployError)
+    assert (
+        "ClickHouseBackupError"
+        not in importlib.import_module("deploy_kit.clickhouse").__all__
+    )
+    ssh_all = importlib.import_module("deploy_kit.ssh").__all__
+    assert not {"SshError", "SshConnectError", "SshAuthError", "SshTimeoutError"} & set(
+        ssh_all
+    )
+    assert "WheelConfigAbc" not in importlib.import_module("deploy_kit.wheel").__all__
+    postgres_all = importlib.import_module("deploy_kit.postgres").__all__
+    for name in (
+        "BackupArchive",
+        "BackupManifest",
+        "BackupToc",
+        "LoadedBackup",
+        "RestorePreflight",
+        "preflight_restore",
+        "run_restore_container",
+    ):
+        assert name in postgres_all

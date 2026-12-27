@@ -9,6 +9,7 @@ from deploy_kit.envfile import (
     validate_env_key,
     validate_env_value,
 )
+from deploy_kit.errors import EnvFileError, ValidationError
 from deploy_kit.ssh import RunResult
 from tests.fakes import RecordingSession
 
@@ -22,6 +23,7 @@ WORKPATH = "/srv/app"
 ENV_KEY = "CACHES_AUTO_COMPLETE_LOCATION"
 DEFAULT_LOCATION_KEY = "CACHES_DEFAULT_LOCATION"
 READ_VALUE = f"redis://{REDIS_HOST}:{REDIS_PORT}/9"
+FAILED_RUN = RunResult(1, "", "")
 
 
 def test_validation_and_redis_location() -> None:
@@ -31,13 +33,13 @@ def test_validation_and_redis_location() -> None:
     assert redis_location_with_db(REDIS_URL_SSL, REDIS_DB) == (
         f"rediss://:{SSL_PASSWORD}@{REDIS_HOST}:{REDIS_PORT + 1}/{REDIS_DB}?ssl=1"
     )
-    with pytest.raises(RuntimeError, match="invalid Redis db"):
+    with pytest.raises(ValidationError, match="invalid Redis db"):
         redis_location_with_db(REDIS_URL, -1)
-    with pytest.raises(RuntimeError, match="not a Redis URL"):
+    with pytest.raises(ValidationError, match="not a Redis URL"):
         redis_location_with_db(f"postgresql://{REDIS_HOST}/db", REDIS_DB)
-    with pytest.raises(RuntimeError, match="invalid env key"):
+    with pytest.raises(ValidationError, match="invalid env key"):
         validate_env_key("bad-key")
-    with pytest.raises(RuntimeError, match="single line"):
+    with pytest.raises(ValidationError, match="single line"):
         validate_env_value("line1\nline2")
 
 
@@ -66,3 +68,27 @@ def test_read_remote_env_value() -> None:
     assert (
         read_remote_env_value(FakeSsh(), WORKPATH, DEFAULT_LOCATION_KEY) == READ_VALUE
     )
+
+
+def test_read_remote_env_value_errors() -> None:
+    class FailingSsh(RecordingSession):
+        def __init__(self, result: RunResult) -> None:
+            self.result = result
+
+        def run(
+            self,
+            command: str,
+            *,
+            timeout: float | None = 30.0,
+            input: str | None = None,
+            sudo: bool = False,
+        ) -> RunResult:
+            del command, timeout, input, sudo
+            return self.result
+
+    with pytest.raises(EnvFileError, match="failed to read"):
+        read_remote_env_value(FailingSsh(FAILED_RUN), WORKPATH, DEFAULT_LOCATION_KEY)
+    with pytest.raises(EnvFileError, match="has no"):
+        read_remote_env_value(
+            FailingSsh(RunResult(0, "\n", "")), WORKPATH, DEFAULT_LOCATION_KEY
+        )

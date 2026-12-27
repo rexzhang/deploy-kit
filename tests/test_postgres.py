@@ -1,5 +1,6 @@
 """Tests for PostgreSQL backup/restore helpers."""
 
+import hashlib
 import json
 import re
 import shlex
@@ -16,10 +17,20 @@ from deploy_kit.config import (
     DeploymentContext,
     PostgresConfigAbc,
 )
-from deploy_kit.errors import CommandError, RestoreOutcomeUnknownError, SshTimeoutError
+from deploy_kit.errors import (
+    CommandError,
+    ConfigError,
+    PostgresBackupError,
+    RestoreOutcomeUnknownError,
+    SshTimeoutError,
+    ValidationError,
+)
 from deploy_kit.postgres import (
+    BackupArchive,
+    BackupToc,
     DatabaseCredentials,
     DatabaseIdentity,
+    LoadedBackup,
     RestoreMode,
     RestorePreflight,
     _backup_dir_expr,
@@ -101,6 +112,20 @@ UNKNOWN_QUERY_URI = (
 CUSTOM_BACKUP_PATH = "/srv/custom-backups/pg"
 SCHEMA_PAYLOAD_A = '{"relations":[],"functions":[{"body":"x"}]}'
 SCHEMA_PAYLOAD_B = '{"functions":[{"body":"x"}],"relations":[]}'
+RESTORE_DATABASE_OID = "16385"
+MANIFEST_SHA256 = "m" * 64
+INVALID_RESTORE_MODE = "invalid"
+BAD_MANIFEST_TEXT = "not-a-backup-manifest"
+SSH_TIMEOUT_SECONDS = 30.0
+PREFLIGHT_STAGED_FINGERPRINT = (
+    "b750b7badbe04bcbbcbc8bc5fc3f1ef706f9b1c0e25eab7148ba3813d8d4db3e"
+)
+PREFLIGHT_IN_PLACE_FINGERPRINT = (
+    "7bce643b5d70f461987f637850f55cb2a0f214bb4860db9d028aae87e1951510"
+)
+PREFLIGHT_FRESH_TARGET_FINGERPRINT = (
+    "dea906154045880139cf23c84a5865bcb3b5dff6f020ae0aa7136a4c2309aa35"
+)
 EXTRA_LIBPQ_PARAMS = {
     "ssl_min_protocol_version": "TLSv1.2",
     "ssl_max_protocol_version": "TLSv1.3",
@@ -126,7 +151,7 @@ def _context(**overrides: object) -> PostgresConfigAbc:
 def _deployment(**overrides: object) -> DeploymentContext:
     values: dict[str, object] = {
         "app_name": APP_NAME,
-        "env": ENV_NAME,
+        "env_name": ENV_NAME,
         "workpath": WORKPATH,
         "network": NETWORK,
         "env_file": DEFAULT_CONTAINER_ENV_FILE,
@@ -143,18 +168,18 @@ def test_parse_database_uri() -> None:
     assert parse_database_uri(TARGET_URI) == DatabaseCredentials(
         TARGET_HOST, TARGET_PORT, TARGET_USER, TARGET_PASSWORD, TARGET_DB
     )
-    with pytest.raises(RuntimeError, match="invalid DATABASE_URI"):
+    with pytest.raises(ValidationError, match="invalid DATABASE_URI"):
         parse_database_uri("sqlite://db.sqlite3")
 
 
 def test_deployment_context_and_container_name() -> None:
     deployment = _deployment()
     assert deployment.container_name("backup") == f"{APP_NAME}-{ENV_NAME}-backup"
-    with pytest.raises(RuntimeError, match="application_containers"):
+    with pytest.raises(PostgresBackupError, match="application_containers"):
         _ensure_containers_stopped(
             object(), _deployment(application_containers=()), executor=object()
         )
-    with pytest.raises(RuntimeError, match="admin_database_uri"):
+    with pytest.raises(ConfigError, match=r"postgres\.admin_database_uri"):
         require_admin_database_uri(_context(admin_database_uri=""))
 
 
@@ -165,7 +190,7 @@ def test_postgres_and_deployment_config_use_shared_defaults() -> None:
     )
     deployment = DeploymentContext(
         app_name=APP_NAME,
-        env=ENV_NAME,
+        env_name=ENV_NAME,
         workpath=WORKPATH,
     )
     assert config.migration_table == MIGRATION_TABLE
@@ -235,7 +260,7 @@ def test_backup_prune_cmd_quotes_backups_dir_name() -> None:
 def test_validate_backup_filename() -> None:
     assert validate_backup_filename(BACKUP_FILENAME) == BACKUP_FILENAME
     for bad in ("", "../x", "a/b", ".hidden", "bad name", "a;b", "-lead"):
-        with pytest.raises(RuntimeError, match="invalid backup filename"):
+        with pytest.raises(ValidationError, match="invalid backup filename"):
             validate_backup_filename(bad)
 
 
@@ -267,6 +292,10 @@ def test_parse_manifest_and_toc() -> None:
     )
     manifest = parse_manifest(manifest_text, migration_table=MIGRATION_TABLE)
     assert manifest.env == ENV_NAME
+    assert manifest.target == DatabaseIdentity(
+        CLUSTER_ID, DATABASE_OID, DB_NAME, SCHEMA, SERVER_ADDR, SERVER_PORT
+    )
+    assert manifest.archive == BackupArchive(BACKUP_FILENAME, "a" * 64, 123)
     assert manifest.tables == {MIGRATION_TABLE: 1, "t1": 2}
     assert manifest.migrations == (("app", "0001_initial"),)
     toc = "\n".join(
@@ -282,20 +311,21 @@ def test_parse_manifest_and_toc() -> None:
             "224; 1255 16398 FUNCTION public f1() postgres",
         ]
     )
-    tables, schemas, objects, functions = parse_toc(toc)
-    assert tables == {"t1"}
-    assert schemas == {SCHEMA}
-    assert objects == {
+    parsed_toc = parse_toc(toc)
+    assert isinstance(parsed_toc, BackupToc)
+    assert parsed_toc.tables == {"t1"}
+    assert parsed_toc.schemas == {SCHEMA}
+    assert parsed_toc.objects == {
         ("view", SCHEMA, "v1"),
         ("sequence", SCHEMA, "s1"),
         ("matview", SCHEMA, "mv1"),
     }
-    assert functions == {(SCHEMA, "f1")}
-    with pytest.raises(RuntimeError, match="duplicate"):
+    assert parsed_toc.functions == {(SCHEMA, "f1")}
+    with pytest.raises(ValidationError, match="duplicate"):
         parse_manifest(
             manifest_text + "\nTABLE\tt1\t2", migration_table=MIGRATION_TABLE
         )
-    with pytest.raises(RuntimeError, match=MIGRATION_TABLE):
+    with pytest.raises(ValidationError, match=MIGRATION_TABLE):
         parse_manifest(
             "\n".join(manifest_text.splitlines()[:5]),
             migration_table=MIGRATION_TABLE,
@@ -316,7 +346,7 @@ def test_parse_v2_manifest_requires_schema_digest() -> None:
     )
     parsed = parse_manifest(v2, migration_table=MIGRATION_TABLE)
     assert parsed.schema_sha256 == "b" * 64
-    with pytest.raises(RuntimeError, match="missing required"):
+    with pytest.raises(ValidationError, match="missing required"):
         parse_manifest(
             v2.replace(f"SCHEMA\t{'b' * 64}\n", ""), migration_table=MIGRATION_TABLE
         )
@@ -381,8 +411,8 @@ def _preflight(manifest: object) -> RestorePreflight:
         manifest=manifest,  # type: ignore[arg-type]
         manifest_sha256="c" * 64,
         target_identity=identity,
-        target_creds=replace(admin, dbname=RESTORE_TARGET_DB),
-        target_dbname=RESTORE_TARGET_DB,
+        target_credentials=replace(admin, dbname=RESTORE_TARGET_DB),
+        target_database=RESTORE_TARGET_DB,
         live_tables={},
         live_migrations=(),
         fingerprint="f" * 64,
@@ -430,7 +460,7 @@ def test_parse_database_uri_accepts_current_libpq_parameter_names() -> None:
 
 
 def test_parse_database_uri_rejects_unknown_query_parameter_without_value() -> None:
-    with pytest.raises(RuntimeError) as caught:
+    with pytest.raises(ValidationError) as caught:
         parse_database_uri(UNKNOWN_QUERY_URI)
     message = str(caught.value)
     assert UNKNOWN_QUERY_PARAM in message
@@ -467,7 +497,18 @@ def test_load_remote_backup_mounts_configured_backup_path(
         BACKUP_FILENAME,
         executor=executor,  # type: ignore[arg-type]
     )
-    assert loaded[0] == manifest
+    assert loaded.manifest == manifest
+    assert (
+        loaded.manifest_sha256
+        == hashlib.sha256(manifest_text.encode("utf-8")).hexdigest()
+    )
+    assert loaded.manifest_text == manifest_text
+    assert loaded.toc == BackupToc(
+        frozenset({"t1", MIGRATION_TABLE}),
+        frozenset({SCHEMA}),
+        frozenset(),
+        frozenset(),
+    )
     assert len(executor.commands) == 3
     toc_command = executor.commands[2]
     assert f"backup_dir={CUSTOM_BACKUP_PATH}" in toc_command
@@ -489,13 +530,16 @@ def test_preflight_rejects_live_row_count_difference(
     monkeypatch.setattr(
         postgres_module,
         "load_remote_backup",
-        lambda *_args, **_kwargs: (
-            manifest,
-            "m" * 64,
-            text,
-            set(manifest.tables),  # type: ignore[attr-defined]
-            set(),
-            set(),
+        lambda *_args, **_kwargs: LoadedBackup(
+            manifest=manifest,  # type: ignore[arg-type]
+            manifest_sha256="m" * 64,
+            manifest_text=text,
+            toc=BackupToc(
+                tables=frozenset(manifest.tables),  # type: ignore[attr-defined]
+                schemas=frozenset(),
+                objects=frozenset(),
+                functions=frozenset(),
+            ),
         ),
     )
     monkeypatch.setattr(
@@ -525,7 +569,7 @@ def test_preflight_rejects_live_row_count_difference(
             (("app", "0001_initial"),),
         ),
     )
-    with pytest.raises(RuntimeError, match="row counts"):
+    with pytest.raises(PostgresBackupError, match="row counts"):
         preflight_restore(
             object(),  # type: ignore[arg-type]
             ctx,
@@ -547,7 +591,7 @@ def test_perform_restore_rejects_state_change_before_write(
         postgres_module, "preflight_restore", lambda *_args, **_kwargs: changed
     )
     executor = RecordingRemoteExecutor()
-    with pytest.raises(RuntimeError, match="before write"):
+    with pytest.raises(PostgresBackupError, match="before write"):
         perform_restore(
             object(),  # type: ignore[arg-type]
             ctx,
@@ -568,7 +612,7 @@ def test_perform_restore_preparation_failure_is_not_unknown(
         postgres_module, "preflight_restore", lambda *_args, **_kwargs: preflight
     )
     executor = RecordingRemoteExecutor([CommandError("restore", 21, detail="prep")])
-    with pytest.raises(RuntimeError, match="preparation failed"):
+    with pytest.raises(PostgresBackupError, match="preparation failed"):
         perform_restore(
             object(),  # type: ignore[arg-type]
             ctx,
@@ -670,7 +714,7 @@ def test_restored_database_verification_checks_full_state(
             (("app", "0001_initial"),),
         ),
     )
-    with pytest.raises(RuntimeError, match="identity"):
+    with pytest.raises(PostgresBackupError, match="identity"):
         _verify_restored_database(
             object(),  # type: ignore[arg-type]
             ctx,
@@ -786,7 +830,7 @@ def test_fetch_fresh_target_objects_parses_and_rejects_invalid_output() -> None:
     ) == sorted(object_rows)
     assert len(executor.commands) == 1
     for bad_output in ("", "not json", "{}", "[1]"):
-        with pytest.raises(RuntimeError, match="fresh-target schema object"):
+        with pytest.raises(PostgresBackupError, match="fresh-target schema object"):
             postgres_module._fetch_fresh_target_objects(
                 object(),  # type: ignore[arg-type]
                 _context(),
@@ -811,7 +855,7 @@ def test_perform_restore_rejects_changed_fresh_target_before_write(
         postgres_module, "preflight_restore", lambda *_args, **_kwargs: changed
     )
     executor = RecordingRemoteExecutor()
-    with pytest.raises(RuntimeError, match="before write"):
+    with pytest.raises(PostgresBackupError, match="before write"):
         perform_restore(
             object(),  # type: ignore[arg-type]
             ctx,
@@ -847,7 +891,7 @@ def test_run_restore_container_fresh_target_confirm_and_callbacks(
         "run_backup_container",
         lambda *_args, **_kwargs: backup_calls.append("backup"),
     )
-    with pytest.raises(RuntimeError, match="requires --confirm"):
+    with pytest.raises(ValidationError, match="requires --confirm"):
         run_restore_container(
             object(),  # type: ignore[arg-type]
             ctx,
@@ -857,7 +901,7 @@ def test_run_restore_container_fresh_target_confirm_and_callbacks(
             mode=RestoreMode.FRESH_TARGET,
             executor=object(),  # type: ignore[arg-type]
         )
-    with pytest.raises(RuntimeError, match="fingerprint mismatch"):
+    with pytest.raises(ValidationError, match="fingerprint mismatch"):
         run_restore_container(
             object(),  # type: ignore[arg-type]
             ctx,
@@ -1046,11 +1090,11 @@ def test_download_remote_backup_rejects_conflicts_and_traversal(
     existing.write_bytes(b"old")
     session = TransferSession()
     executor = TransferExecutor(remote_dir)
-    with pytest.raises(RuntimeError, match="local backup already exists"):
+    with pytest.raises(PostgresBackupError, match="local backup already exists"):
         download_remote_backup(session, ctx, BACKUP_FILENAME, dest, executor=executor)
     assert existing.read_bytes() == b"old"
     assert session.gets == []
-    with pytest.raises(RuntimeError, match="invalid backup filename"):
+    with pytest.raises(ValidationError, match="invalid backup filename"):
         download_remote_backup(session, ctx, "../escape", dest, executor=executor)
     assert session.gets == []
 
@@ -1061,7 +1105,7 @@ def test_download_remote_backup_rejects_missing_and_size_mismatch(
     remote_dir, ctx = _remote_backup_setup(tmp_path)
     session = TransferSession()
     executor = TransferExecutor(remote_dir)
-    with pytest.raises(RuntimeError, match="missing or invalid"):
+    with pytest.raises(PostgresBackupError, match="missing or invalid"):
         download_remote_backup(
             session, ctx, BACKUP_FILENAME, tmp_path / "local", executor=executor
         )
@@ -1083,7 +1127,7 @@ def test_download_remote_backup_rejects_missing_and_size_mismatch(
 
     short = ShortSession()
     dest = tmp_path / "short-local"
-    with pytest.raises(RuntimeError, match="size mismatch"):
+    with pytest.raises(PostgresBackupError, match="size mismatch"):
         download_remote_backup(short, ctx, BACKUP_FILENAME, dest, executor=executor)
     assert not (dest / BACKUP_FILENAME).exists()
     assert not list(dest.glob(".*.part-*"))
@@ -1125,14 +1169,16 @@ def test_upload_remote_backup_rejects_conflicts_and_missing_manifest(
     (remote_dir / BACKUP_FILENAME).write_bytes(b"existing")
     session = TransferSession()
     executor = TransferExecutor(remote_dir)
-    with pytest.raises(RuntimeError, match="remote backup already exists"):
+    with pytest.raises(PostgresBackupError, match="remote backup already exists"):
         upload_remote_backup(session, ctx, archive, executor=executor)
     assert session.puts == []
     assert (remote_dir / BACKUP_FILENAME).read_bytes() == b"existing"
     archive.unlink()
     archive.write_bytes(b"new")
     (local_dir / f"{BACKUP_FILENAME}.manifest").unlink()
-    with pytest.raises(RuntimeError, match="local backup manifest does not exist"):
+    with pytest.raises(
+        PostgresBackupError, match="local backup manifest does not exist"
+    ):
         upload_remote_backup(session, ctx, archive, executor=executor)
     assert session.puts == []
 
@@ -1159,10 +1205,171 @@ def test_upload_remote_backup_cleans_temp_file_on_put_failure(tmp_path: Path) ->
             if mkdir:
                 target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(b"partial")
-            raise RuntimeError("upload interrupted")
+            raise SshTimeoutError(SSH_TIMEOUT_SECONDS)
 
     session = FailingPutSession()
     executor = TransferExecutor(remote_dir)
-    with pytest.raises(RuntimeError, match="upload interrupted"):
+    with pytest.raises(SshTimeoutError):
         upload_remote_backup(session, ctx, archive, executor=executor)
     assert list(remote_dir.iterdir()) == []
+
+
+def test_load_remote_backup_wraps_invalid_manifest_as_backup_error() -> None:
+    executor = RecordingRemoteExecutor([BAD_MANIFEST_TEXT])
+    with pytest.raises(
+        PostgresBackupError, match="backup manifest is invalid"
+    ) as caught:
+        load_remote_backup(
+            object(),  # type: ignore[arg-type]
+            _context(),
+            _deployment(backups_path=CUSTOM_BACKUP_PATH),
+            BACKUP_FILENAME,
+            executor=executor,  # type: ignore[arg-type]
+        )
+    assert len(executor.commands) == 1
+    assert BAD_MANIFEST_TEXT not in str(caught.value)
+    with pytest.raises(ValidationError, match="header/version"):
+        parse_manifest(BAD_MANIFEST_TEXT, migration_table=MIGRATION_TABLE)
+
+
+def test_preflight_restore_rejects_invalid_mode_before_reading_backup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+    monkeypatch.setattr(
+        postgres_module,
+        "load_remote_backup",
+        lambda *_args, **_kwargs: calls.append("loaded"),
+    )
+    with pytest.raises(ValidationError, match="invalid restore mode"):
+        preflight_restore(
+            object(),  # type: ignore[arg-type]
+            _context(),
+            _deployment(),
+            BACKUP_FILENAME,
+            mode=INVALID_RESTORE_MODE,  # type: ignore[arg-type]
+            executor=object(),  # type: ignore[arg-type]
+        )
+    assert calls == []
+
+
+def test_preflight_fingerprints_preserve_identity_payload_baseline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ctx = _context()
+    deployment = _deployment()
+    manifest, text = _v2_manifest()
+    admin = parse_database_uri(ADMIN_DATABASE_URI)
+    app = DatabaseCredentials(DB_HOST, DB_PORT, DB_USER, DB_PASSWORD, DB_NAME)
+    loaded = LoadedBackup(
+        manifest=manifest,  # type: ignore[arg-type]
+        manifest_sha256=MANIFEST_SHA256,
+        manifest_text=text,
+        toc=BackupToc(
+            tables=frozenset(manifest.tables),  # type: ignore[attr-defined]
+            schemas=frozenset({SCHEMA}),
+            objects=frozenset(),
+            functions=frozenset(),
+        ),
+    )
+    stage_state = postgres_module._RestoreTargetState(
+        target_identity=DatabaseIdentity(
+            CLUSTER_ID,
+            RESTORE_DATABASE_OID,
+            RESTORE_TARGET_DB,
+            SCHEMA,
+            SERVER_ADDR,
+            SERVER_PORT,
+        ),
+        target_credentials=replace(admin, dbname=RESTORE_TARGET_DB),
+        target_database=RESTORE_TARGET_DB,
+        live_tables={},
+        live_migrations=(),
+        live_schema_sha256=None,
+    )
+    in_place_state = postgres_module._RestoreTargetState(
+        target_identity=manifest.target,  # type: ignore[attr-defined]
+        target_credentials=admin,
+        target_database=DB_NAME,
+        live_tables=dict(manifest.tables),  # type: ignore[attr-defined]
+        live_migrations=tuple(sorted(manifest.migrations)),  # type: ignore[attr-defined]
+        live_schema_sha256=manifest.schema_sha256,  # type: ignore[attr-defined]
+    )
+    monkeypatch.setattr(
+        postgres_module, "load_remote_backup", lambda *_args, **_kwargs: loaded
+    )
+    monkeypatch.setattr(
+        postgres_module,
+        "_fetch_database_credentials",
+        lambda *_args, **_kwargs: app,
+    )
+    monkeypatch.setattr(
+        postgres_module,
+        "_verify_application_database_identity",
+        lambda *_args, **_kwargs: manifest.target,  # type: ignore[attr-defined]
+    )
+    monkeypatch.setattr(
+        postgres_module, "_ensure_containers_stopped", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr(
+        postgres_module,
+        "_preflight_staged_target",
+        lambda *_args, **_kwargs: stage_state,
+    )
+    monkeypatch.setattr(
+        postgres_module,
+        "_preflight_in_place_target",
+        lambda *_args, **_kwargs: in_place_state,
+    )
+    monkeypatch.setattr(
+        postgres_module,
+        "_require_restore_target_ready",
+        lambda *_args, **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        postgres_module,
+        "_query_identity",
+        lambda *_args, **_kwargs: manifest.target,  # type: ignore[attr-defined]
+    )
+    monkeypatch.setattr(
+        postgres_module,
+        "_fetch_fresh_target_objects",
+        lambda *_args, **_kwargs: [],
+    )
+    staged = preflight_restore(
+        object(),  # type: ignore[arg-type]
+        ctx,
+        deployment,
+        BACKUP_FILENAME,
+        mode=RestoreMode.STAGED,
+        executor=object(),  # type: ignore[arg-type]
+    )
+    in_place = preflight_restore(
+        object(),  # type: ignore[arg-type]
+        ctx,
+        deployment,
+        BACKUP_FILENAME,
+        mode=RestoreMode.IN_PLACE,
+        executor=object(),  # type: ignore[arg-type]
+    )
+    fresh_target = preflight_restore(
+        object(),  # type: ignore[arg-type]
+        ctx,
+        deployment,
+        BACKUP_FILENAME,
+        mode=RestoreMode.FRESH_TARGET,
+        executor=object(),  # type: ignore[arg-type]
+    )
+    assert staged.fingerprint == PREFLIGHT_STAGED_FINGERPRINT
+    assert in_place.fingerprint == PREFLIGHT_IN_PLACE_FINGERPRINT
+    assert fresh_target.fingerprint == PREFLIGHT_FRESH_TARGET_FINGERPRINT
+    staged_from_string = preflight_restore(
+        object(),  # type: ignore[arg-type]
+        ctx,
+        deployment,
+        BACKUP_FILENAME,
+        mode=RestoreMode.STAGED.value,  # type: ignore[arg-type]
+        executor=object(),  # type: ignore[arg-type]
+    )
+    assert staged_from_string.mode is RestoreMode.STAGED
+    assert staged_from_string.fingerprint == PREFLIGHT_STAGED_FINGERPRINT

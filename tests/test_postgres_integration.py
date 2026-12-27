@@ -14,7 +14,11 @@ from pathlib import Path
 import pytest
 
 from deploy_kit.config import DeploymentContext, PostgresConfigAbc
-from deploy_kit.errors import RestoreOutcomeUnknownError, SshTimeoutError
+from deploy_kit.errors import (
+    PostgresBackupError,
+    RestoreOutcomeUnknownError,
+    SshTimeoutError,
+)
 from deploy_kit.execution import CommandExecutor
 from deploy_kit.postgres import (
     RestoreMode,
@@ -270,7 +274,7 @@ def _context(
         ),
         DeploymentContext(
             app_name=APP_NAME,
-            env=ENV_NAME,
+            env_name=ENV_NAME,
             workpath=str(workdir),
             network=cluster.network,
             env_file=ENV_FILE_REL,
@@ -441,7 +445,7 @@ def test_postgres_restore_roundtrip_and_safety(
         SOURCE_DB,
         f"ALTER TABLE {WIDGETS_TABLE} ADD COLUMN note text;",
     )
-    with pytest.raises(RuntimeError, match="schema differs"):
+    with pytest.raises(PostgresBackupError, match="schema differs"):
         preflight_restore(
             session,
             *ctx,
@@ -454,7 +458,7 @@ def test_postgres_restore_roundtrip_and_safety(
     def schema_mutation(mutation: str, restore: str) -> None:
         _sql(cluster.container, SOURCE_DB, mutation)
         try:
-            with pytest.raises(RuntimeError, match="schema differs"):
+            with pytest.raises(PostgresBackupError, match="schema differs"):
                 preflight_restore(
                     session,
                     *ctx,
@@ -498,7 +502,7 @@ def test_postgres_restore_roundtrip_and_safety(
         SOURCE_DB,
         f"INSERT INTO {WIDGETS_TABLE}(id, name) VALUES (3, 'three');",
     )
-    with pytest.raises(RuntimeError, match="row counts"):
+    with pytest.raises(PostgresBackupError, match="row counts"):
         preflight_restore(
             session,
             *ctx,
@@ -562,7 +566,9 @@ def test_postgres_restore_roundtrip_and_safety(
     assert _widget_names(cluster.container, RESTORE_DB) == ["one", "two"]
 
     legacy_filename = _v1_copy(workdir, filename)
-    with pytest.raises(RuntimeError, match="v1 backup has no schema fingerprint"):
+    with pytest.raises(
+        PostgresBackupError, match="v1 backup has no schema fingerprint"
+    ):
         preflight_restore(
             session,
             *ctx,
@@ -605,7 +611,7 @@ def test_postgres_restore_roundtrip_and_safety(
         PREWRITE_DB,
         "CREATE TABLE late_writer (id integer PRIMARY KEY);",
     )
-    with pytest.raises(RuntimeError, match="not empty"):
+    with pytest.raises(PostgresBackupError, match="not empty"):
         perform_restore(
             session,
             *prewrite_ctx,

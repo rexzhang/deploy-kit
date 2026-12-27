@@ -25,6 +25,18 @@
         - Remove DbConfigAbc, BuildConfigAbc.env and EnvConfigAbc.use_sudo/unit_dir; move backups_dir_name to EnvConfigAbc and command timeouts out of PostgresConfigAbc
         - Remove runtime PostgresConfig; PostgreSQL helpers accept PostgresConfigAbc plus DeploymentContext for project, environment, container and backup context
         - Add DeploymentContext with container_name and shared backup directory settings
+    - refactor(api)!: unify public exceptions under deploy_kit.errors
+        - Remove AuthFailure, ConnectError and CommandTimedOut aliases; add ValidationError, DockerError, EnvFileError, BackupError and PostgresBackupError, and make ClickHouseBackupError inherit BackupError
+        - Replace public RuntimeError and ValueError raises with DeployError subclasses, require Compressor for stream_image, and stop re-exporting exceptions from ssh, clickhouse and wheel
+        - Raise ValidationError for ClickHouse public argument validation and direct manifest parsing, map remote PostgreSQL manifest parse failures to PostgresBackupError, and reject non-enum stream_image compressors before starting processes
+    - refactor(config)!: move wheel settings to selected env and add policy enums
+        - Remove top-level wheel, env wheel_build and wheel_delivery plus env container_registry overrides; expose DeployConfigAbc.wheel from EnvConfigAbc.wheel and read registry only from top-level container.registry
+        - Add PullPolicy, ReinstallMode and UninstallFailurePolicy enums; rename DeploymentContext.env to env_name and drop the from_toml name override
+    - refactor(postgres)!: structure backup models and preflight fields
+        - Nest DatabaseIdentity and BackupArchive in BackupManifest, return BackupToc from parse_toc and LoadedBackup from load_remote_backup, and rename RestorePreflight target_credentials and target_database
+        - Rename public config and credentials parameters and declare postgres.__all__ explicitly
+    - refactor(clickhouse)!: align env naming and restore mode
+        - Rename ClickHouseBackupManifest.stage to env while keeping the stage wire key, add ClickHouseTableKind and ClickHouseRestoreMode, rename result rows to row_counts and validate_backup_name to validate_backup_filename
 - Features:
     - feat(config): add shared DeployEnv enum
         - Define local, dev, test, uat and prd envs for shared CLI env selection

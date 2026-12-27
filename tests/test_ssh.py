@@ -8,13 +8,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from deploy_kit.ssh import (
-    SshConnection,
-    SshError,
-    SshTarget,
-    SshTimeoutError,
-    parse_ssh_jump,
-)
+from deploy_kit.errors import SshError, SshTimeoutError, ValidationError
+from deploy_kit.ssh import SshConnection, SshTarget, parse_ssh_jump
 
 JUMP_HOST = "jump.example.com"
 JUMP_USER = "jump-user"
@@ -47,7 +42,7 @@ def test_parse_ssh_jump_variants() -> None:
         host=IPV6_JUMP_HOST, port=APP_PORT, user=JUMP_USER
     )
     for invalid in INVALID_JUMPS:
-        with pytest.raises(RuntimeError, match="invalid jump value"):
+        with pytest.raises(ValidationError, match="invalid jump value"):
             parse_ssh_jump(invalid)
 
 

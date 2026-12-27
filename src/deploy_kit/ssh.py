@@ -17,17 +17,14 @@ from deploy_kit.errors import (
     SshConnectError,
     SshError,
     SshTimeoutError,
+    ValidationError,
 )
 
 __all__ = [
     "RunResult",
-    "SshAuthError",
-    "SshConnectError",
     "SshConnection",
-    "SshError",
     "SshSession",
     "SshTarget",
-    "SshTimeoutError",
     "parse_ssh_jump",
 ]
 
@@ -115,23 +112,23 @@ class SshTarget:
 def _parse_jump_value(value: str) -> tuple[str, str, int]:
     user, separator, hop = value.rpartition("@")
     if not separator or not user or not hop:
-        raise SshConnectError(_INVALID_JUMP_VALUE)
+        raise ValidationError(_INVALID_JUMP_VALUE)
     if hop.startswith("["):
         host, close, suffix = hop[1:].partition("]")
         if not close or not host or (suffix and not suffix.startswith(":")):
-            raise SshConnectError(_INVALID_JUMP_VALUE)
+            raise ValidationError(_INVALID_JUMP_VALUE)
         port_text = suffix[1:] if suffix else "22"
     else:
         host, separator, port_text = hop.partition(":")
         if not host or (separator and not port_text):
-            raise SshConnectError(_INVALID_JUMP_VALUE)
+            raise ValidationError(_INVALID_JUMP_VALUE)
         if not separator:
             port_text = "22"
     if not port_text.isdigit():
-        raise SshConnectError(_INVALID_JUMP_VALUE)
+        raise ValidationError(_INVALID_JUMP_VALUE)
     port = int(port_text)
     if not 0 < port < 65536:
-        raise SshConnectError("invalid jump value; port out of range")
+        raise ValidationError("invalid jump value; port out of range")
     return user, host, port
 
 
@@ -276,7 +273,7 @@ class SshConnection:
         if sudo:
             if self._target.sudo_password:
                 if input is not None:
-                    raise ValueError(
+                    raise ValidationError(
                         "sudo password input cannot be combined with command stdin"
                     )
                 actual = f"sudo -S -p '' {command}"

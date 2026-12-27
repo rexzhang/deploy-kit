@@ -19,7 +19,12 @@ from deploy_kit.config import (
 from deploy_kit.config import (
     DEFAULT_HEALTHCHECK_OPTIONS as CONFIG_DEFAULT_HEALTHCHECK_OPTIONS,
 )
-from deploy_kit.config import BuildConfigAbc, EnvContainerConfigAbc, RegistryConfigAbc
+from deploy_kit.config import (
+    BuildConfigAbc,
+    Compressor,
+    EnvContainerConfigAbc,
+    RegistryConfigAbc,
+)
 from deploy_kit.docker import (
     DEFAULT_HEALTHCHECK_OPTIONS,
     DOCKER_BUILD_CMD,
@@ -37,7 +42,13 @@ from deploy_kit.docker import (
     render_run_command,
     stream_image,
 )
-from deploy_kit.errors import CommandError, ConfigError, SshTimeoutError
+from deploy_kit.errors import (
+    CommandError,
+    ConfigError,
+    DockerError,
+    SshTimeoutError,
+    ValidationError,
+)
 from deploy_kit.execution import CommandExecutor
 from deploy_kit.ssh import RunResult
 
@@ -59,6 +70,8 @@ HEALTHCHECK_CMD = "python -m scripts.healthcheck_web"
 OTHER_CONTAINER_NAME = "other"
 INVALID_OUTPUT = "not-json\n"
 REQUIRED_ENV = (("A", "1"), ("B", "two"))
+INVALID_COMPRESSOR = "not-a-compressor"
+STRING_COMPRESSOR = "gzip"
 
 
 class RecordingExecutor:
@@ -155,7 +168,7 @@ def test_image_ref_env_tags() -> None:
     assert ImageRef.for_env(registry, ENV_NAME).full_name() == (
         "registry.example.com/example/demo:dev"
     )
-    with pytest.raises(ValueError):
+    with pytest.raises(ValidationError):
         ImageRef("host", "ns", "img", "")
 
 
@@ -191,7 +204,7 @@ def test_parse_and_format_observability() -> None:
     assert statuses[0].state == "running"
     assert statuses[1].state == "missing"
     assert "ROLE" in format_container_statuses(statuses)
-    with pytest.raises(RuntimeError, match="invalid docker ps output"):
+    with pytest.raises(DockerError, match="invalid docker ps output"):
         parse_container_statuses(INVALID_OUTPUT, {"web": CONTAINER_NAME})
 
     stats_output = json.dumps(
@@ -207,13 +220,13 @@ def test_parse_and_format_observability() -> None:
     )
     stats = parse_container_stats(stats_output)
     assert "CPU %" in format_container_stats(stats)
-    with pytest.raises(RuntimeError, match="invalid docker stats output"):
+    with pytest.raises(DockerError, match="invalid docker stats output"):
         parse_container_stats(INVALID_OUTPUT)
 
 
 def test_recreate_validates_name_before_stop() -> None:
     executor = RecordingExecutor()
-    with pytest.raises(ValueError, match="name is required"):
+    with pytest.raises(ValidationError, match="name is required"):
         recreate_container(
             object(),  # type: ignore[arg-type]
             ContainerSpec(image=IMAGE),
@@ -530,7 +543,7 @@ def test_stream_image_success_and_custom_remote_command(
         ssh,
         IMAGE_REF,
         executor=CommandExecutor(tmp_path),
-        compressor="gzip",
+        compressor=Compressor.GZIP,
         remote_load_command="custom remote load",
     )
     assert [call[0] for call in calls] == [
@@ -677,3 +690,21 @@ def test_shared_container_defaults_and_docker_constants() -> None:
         EnvContainerConfigAbc(name=CONTAINER_NAME), image=IMAGE
     )
     assert mapped == ContainerSpec(image=IMAGE, name=CONTAINER_NAME)
+
+
+@pytest.mark.parametrize("compressor", (INVALID_COMPRESSOR, STRING_COMPRESSOR))
+def test_stream_image_rejects_non_enum_compressor_before_start(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    compressor: str,
+) -> None:
+    calls, processes = _install_fake_popen(monkeypatch, [])
+    with pytest.raises(ValidationError, match="unsupported compressor"):
+        stream_image(
+            FakeStreamSsh(),
+            IMAGE_REF,
+            executor=CommandExecutor(tmp_path),
+            compressor=compressor,  # type: ignore[arg-type]
+        )
+    assert calls == []
+    assert processes == []

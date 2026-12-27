@@ -11,27 +11,29 @@ import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from enum import StrEnum
 from pathlib import Path
 from typing import Any, BinaryIO, Protocol, cast
 
-from deploy_kit.errors import ClickHouseBackupError
+from deploy_kit.errors import ClickHouseBackupError, ValidationError
 
 __all__ = [
     "BACKUP_FORMAT",
     "CHUNK_SIZE",
-    "ClickHouseBackupError",
     "ClickHouseBackupManifest",
     "ClickHouseBackupTable",
     "ClickHouseQueryResult",
+    "ClickHouseRestoreMode",
     "ClickHouseRestorePlan",
     "ClickHouseRestoreResult",
     "ClickHouseSession",
+    "ClickHouseTableKind",
     "RawClickHouseClient",
     "apply_clickhouse_restore",
     "create_clickhouse_backup",
     "load_backup_manifest",
     "plan_clickhouse_restore",
-    "validate_backup_name",
+    "validate_backup_filename",
     "validate_target_database",
     "verify_backup_archive",
 ]
@@ -48,6 +50,16 @@ _TABLE_DATA_RE = re.compile(r"^tables/\d{4}\.native\.gz$")
 _SCHEMA_ONLY_ENGINES = frozenset(
     {"View", "MaterializedView", "LiveView", "WindowView", "Dictionary"}
 )
+
+
+class ClickHouseTableKind(StrEnum):
+    TABLE = "table"
+    VIEW = "view"
+
+
+class ClickHouseRestoreMode(StrEnum):
+    EMPTY_TARGET = "empty-target"
+    IN_PLACE = "in-place"
 
 
 class ClickHouseQueryResult(Protocol):
@@ -93,7 +105,7 @@ class ClickHouseSession(Protocol):
 class ClickHouseBackupTable:
     name: str
     engine: str
-    kind: str
+    kind: ClickHouseTableKind
     rows: int
     sql_file: str
     data_file: str | None
@@ -106,7 +118,7 @@ class ClickHouseBackupTable:
 class ClickHouseBackupManifest:
     format_version: int
     app: str
-    stage: str
+    env: str
     source_database: str
     clickhouse_version: str
     created_at: str
@@ -120,7 +132,7 @@ class ClickHouseBackupManifest:
 class ClickHouseRestorePlan:
     manifest: ClickHouseBackupManifest
     target_database: str
-    in_place: bool
+    mode: ClickHouseRestoreMode
     target_exists: bool
     existing_tables: tuple[tuple[str, str], ...]
     fingerprint: str
@@ -129,7 +141,7 @@ class ClickHouseRestorePlan:
 @dataclass(frozen=True, slots=True)
 class ClickHouseRestoreResult:
     target_database: str
-    rows: tuple[tuple[str, int], ...]
+    row_counts: tuple[tuple[str, int], ...]
 
 
 def _quote_identifier(name: str) -> str:
@@ -140,13 +152,13 @@ def _quote_identifier(name: str) -> str:
 
 def validate_target_database(name: str) -> str:
     if not _TARGET_DATABASE_RE.fullmatch(name):
-        raise ClickHouseBackupError(f"目标数据库名非法: {name!r}")
+        raise ValidationError(f"目标数据库名非法: {name!r}")
     return name
 
 
-def validate_backup_name(name: str) -> str:
+def validate_backup_filename(name: str) -> str:
     if not _ARCHIVE_NAME_RE.fullmatch(name):
-        raise ClickHouseBackupError(f"备份归档文件名非法: {name!r}")
+        raise ValidationError(f"备份归档文件名非法: {name!r}")
     return name
 
 
@@ -206,7 +218,7 @@ def _fsync_dir(path: Path) -> None:
 def _base_payload(
     *,
     app: str,
-    stage: str,
+    env: str,
     source_database: str,
     clickhouse_version: str,
     created_at: str,
@@ -215,7 +227,7 @@ def _base_payload(
     return {
         "format": BACKUP_FORMAT,
         "app": app,
-        "stage": stage,
+        "stage": env,
         "source_database": source_database,
         "clickhouse_version": clickhouse_version,
         "created_at": created_at,
@@ -223,7 +235,7 @@ def _base_payload(
             {
                 "name": table.name,
                 "engine": table.engine,
-                "kind": table.kind,
+                "kind": table.kind.value,
                 "rows": table.rows,
                 "sql_file": table.sql_file,
                 "data_file": table.data_file,
@@ -241,7 +253,7 @@ def _manifest_base_from_object(
 ) -> dict[str, Any]:
     return _base_payload(
         app=manifest.app,
-        stage=manifest.stage,
+        env=manifest.env,
         source_database=manifest.source_database,
         clickhouse_version=manifest.clickhouse_version,
         created_at=manifest.created_at,
@@ -258,15 +270,17 @@ def _parse_table(raw: object) -> ClickHouseBackupTable:
         raise ClickHouseBackupError("备份清单表条目格式无效")
     name = _require_str(raw, "name")
     engine = _require_str(raw, "engine")
-    kind = _require_str(raw, "kind")
-    if kind not in {"table", "view"}:
-        raise ClickHouseBackupError(f"备份清单表类型无效: {kind!r}")
+    raw_kind = _require_str(raw, "kind")
+    try:
+        kind = ClickHouseTableKind(raw_kind)
+    except ValueError:
+        raise ClickHouseBackupError(f"备份清单表类型无效: {raw_kind!r}") from None
     rows = _require_int(raw, "rows")
     sql_file = _require_str(raw, "sql_file")
     if not _TABLE_SQL_RE.fullmatch(sql_file):
         raise ClickHouseBackupError(f"备份清单 SQL 文件路径非法: {sql_file!r}")
     sql_sha = _require_sha(raw, "sql_sha256")
-    if kind == "view":
+    if kind is ClickHouseTableKind.VIEW:
         if (
             raw.get("data_file") is not None
             or raw.get("data_sha256") is not None
@@ -298,7 +312,7 @@ def _parse_table(raw: object) -> ClickHouseBackupTable:
 def load_backup_manifest(
     backup_dir: Path, archive_name: str
 ) -> ClickHouseBackupManifest:
-    archive_name = validate_backup_name(archive_name)
+    archive_name = validate_backup_filename(archive_name)
     manifest_path = backup_dir / f"{archive_name}.manifest"
     try:
         raw_text = manifest_path.read_text(encoding="utf-8")
@@ -315,8 +329,8 @@ def load_backup_manifest(
     if _require_int(raw, "format") != BACKUP_FORMAT:
         raise ClickHouseBackupError("不支持的备份格式版本")
     app = _require_str(raw, "app")
-    stage = _require_str(raw, "stage")
-    if not _NAME_RE.fullmatch(app) or not _NAME_RE.fullmatch(stage):
+    env = _require_str(raw, "stage")
+    if not _NAME_RE.fullmatch(app) or not _NAME_RE.fullmatch(env):
         raise ClickHouseBackupError("备份清单 app/stage 非法")
     source_database = _require_str(raw, "source_database")
     clickhouse_version = _require_str(raw, "clickhouse_version")
@@ -338,7 +352,7 @@ def load_backup_manifest(
     return ClickHouseBackupManifest(
         format_version=BACKUP_FORMAT,
         app=app,
-        stage=stage,
+        env=env,
         source_database=source_database,
         clickhouse_version=clickhouse_version,
         created_at=created_at,
@@ -503,19 +517,19 @@ def create_clickhouse_backup(
     conn: ClickHouseSession,
     *,
     app: str,
-    stage: str,
+    env: str,
     output_dir: Path,
     database: str,
 ) -> ClickHouseBackupManifest:
-    if not _NAME_RE.fullmatch(app) or not _NAME_RE.fullmatch(stage):
-        raise ClickHouseBackupError("app/stage 名称非法")
+    if not _NAME_RE.fullmatch(app) or not _NAME_RE.fullmatch(env):
+        raise ValidationError("app/stage 名称非法")
     if not database:
-        raise ClickHouseBackupError("ClickHouse 数据库名不能为空")
+        raise ValidationError("ClickHouse 数据库名不能为空")
     output_dir.mkdir(parents=True, exist_ok=True)
     if not output_dir.is_dir():
         raise ClickHouseBackupError("备份输出路径不是目录")
     archive_name = (
-        f"{app}-{stage}-clickhouse-"
+        f"{app}-{env}-clickhouse-"
         f"{datetime.now(UTC).strftime('%Y%m%d-%H%M%S')}.tar.gz"
     )
     archive_path = output_dir / archive_name
@@ -541,7 +555,11 @@ def create_clickhouse_backup(
         tables_dir.mkdir()
         tables: list[ClickHouseBackupTable] = []
         for index, (table_name, engine) in enumerate(schema_entries):
-            kind = "view" if engine in _SCHEMA_ONLY_ENGINES else "table"
+            kind = (
+                ClickHouseTableKind.VIEW
+                if engine in _SCHEMA_ONLY_ENGINES
+                else ClickHouseTableKind.TABLE
+            )
             sql_file = f"tables/{index:04d}.sql"
             sql_bytes = _show_create(conn, database, table_name).encode("utf-8")
             sql_path = staging / sql_file
@@ -552,7 +570,7 @@ def create_clickhouse_backup(
             data_file: str | None = None
             data_sha: str | None = None
             data_bytes: int | None = None
-            if kind == "table":
+            if kind is ClickHouseTableKind.TABLE:
                 rows = _table_rows(conn, database, table_name)
                 data_file = f"tables/{index:04d}.native.gz"
                 data_path = staging / data_file
@@ -576,7 +594,7 @@ def create_clickhouse_backup(
         created_at = datetime.now(UTC).isoformat()
         base_payload = _base_payload(
             app=app,
-            stage=stage,
+            env=env,
             source_database=database,
             clickhouse_version=version,
             created_at=created_at,
@@ -607,7 +625,7 @@ def create_clickhouse_backup(
         return ClickHouseBackupManifest(
             format_version=BACKUP_FORMAT,
             app=app,
-            stage=stage,
+            env=env,
             source_database=database,
             clickhouse_version=version,
             created_at=created_at,
@@ -655,7 +673,7 @@ def _target_state(
 def _restore_fingerprint(
     manifest: ClickHouseBackupManifest,
     target_database: str,
-    in_place: bool,
+    mode: ClickHouseRestoreMode,
     state: tuple[
         bool, tuple[tuple[str, str], ...], tuple[tuple[str, int, int, int], ...]
     ],
@@ -666,7 +684,7 @@ def _restore_fingerprint(
         "archive_name": manifest.archive_name,
         "archive_sha256": manifest.archive_sha256,
         "target_database": target_database,
-        "in_place": in_place,
+        "in_place": mode is ClickHouseRestoreMode.IN_PLACE,
         "target_exists": exists,
         "existing_tables": [[name, engine] for name, engine in tables],
         "existing_parts": [
@@ -684,8 +702,12 @@ def plan_clickhouse_restore(
     archive_name: str,
     *,
     target_database: str,
-    in_place: bool,
+    mode: ClickHouseRestoreMode,
 ) -> ClickHouseRestorePlan:
+    try:
+        selected_mode = ClickHouseRestoreMode(mode)
+    except ValueError:
+        raise ValidationError("invalid restore mode") from None
     target_database = validate_target_database(target_database)
     manifest = load_backup_manifest(backup_dir, archive_name)
     verify_backup_archive(backup_dir, manifest)
@@ -694,7 +716,7 @@ def plan_clickhouse_restore(
     existing_names = {name for name, _engine in existing_tables}
     backup_names = {table.name for table in manifest.tables}
     if existing_names:
-        if not in_place:
+        if selected_mode is not ClickHouseRestoreMode.IN_PLACE:
             raise ClickHouseBackupError(
                 f"目标数据库 {target_database} 已有表，拒绝覆盖；"
                 "请使用空库或显式 --in-place"
@@ -703,11 +725,11 @@ def plan_clickhouse_restore(
             raise ClickHouseBackupError(
                 f"目标数据库 {target_database} 表集合与备份不一致，拒绝覆盖"
             )
-    fingerprint = _restore_fingerprint(manifest, target_database, in_place, state)
+    fingerprint = _restore_fingerprint(manifest, target_database, selected_mode, state)
     return ClickHouseRestorePlan(
         manifest=manifest,
         target_database=target_database,
-        in_place=in_place,
+        mode=selected_mode,
         target_exists=state[0],
         existing_tables=existing_tables,
         fingerprint=fingerprint,
@@ -762,12 +784,12 @@ def apply_clickhouse_restore(
     confirm: str,
 ) -> ClickHouseRestoreResult:
     if not confirm:
-        raise ClickHouseBackupError("restore --apply 需要 --confirm <指纹>")
+        raise ValidationError("restore --apply 需要 --confirm <指纹>")
     if confirm != plan.fingerprint:
-        raise ClickHouseBackupError("恢复确认指纹不匹配；请重新运行预检")
+        raise ValidationError("恢复确认指纹不匹配；请重新运行预检")
     state = _target_state(conn, plan.target_database)
     current_fingerprint = _restore_fingerprint(
-        plan.manifest, plan.target_database, plan.in_place, state
+        plan.manifest, plan.target_database, plan.mode, state
     )
     if current_fingerprint != plan.fingerprint:
         raise ClickHouseBackupError("恢复目标状态在确认后发生变化；请重新运行预检")
@@ -784,8 +806,14 @@ def apply_clickhouse_restore(
         ]
         for name in [*views, *base_tables]:
             conn.command(f"DROP TABLE IF EXISTS {target_q}.{_quote_identifier(name)}")
-        base_backup = [table for table in manifest.tables if table.kind == "table"]
-        view_backup = [table for table in manifest.tables if table.kind == "view"]
+        base_backup = [
+            table
+            for table in manifest.tables
+            if table.kind is ClickHouseTableKind.TABLE
+        ]
+        view_backup = [
+            table for table in manifest.tables if table.kind is ClickHouseTableKind.VIEW
+        ]
         _apply_table_ddl(conn, extracted, manifest, base_backup, plan.target_database)
         raw_client = conn.raw_client()
         for table in base_backup:
@@ -826,5 +854,5 @@ def apply_clickhouse_restore(
             raise ClickHouseBackupError("恢复后目标数据库表集合与备份不一致")
         return ClickHouseRestoreResult(
             target_database=plan.target_database,
-            rows=tuple(restored_rows),
+            row_counts=tuple(restored_rows),
         )

@@ -31,7 +31,10 @@ from deploy_kit.config import (
     EnvContainerDeliveryConfigAbc,
     EnvSshConfigAbc,
     PostgresConfigAbc,
+    PullPolicy,
     RegistryConfigAbc,
+    ReinstallMode,
+    UninstallFailurePolicy,
     WheelBuildConfigAbc,
     WheelConfigAbc,
     WheelDeliveryConfigAbc,
@@ -39,7 +42,7 @@ from deploy_kit.config import (
     render_command_template,
 )
 from deploy_kit.docker import ImageRef
-from deploy_kit.errors import CommandError, ConfigError, SshError
+from deploy_kit.errors import CommandError, ConfigError, RegistryError, SshError
 from deploy_kit.execution import (
     CommandExecutor,
     redact_secrets,
@@ -88,12 +91,13 @@ STAGING_TWO = "two"
 PRD_ENV = DeployEnv.PRD.value
 DEV_ENV = DeployEnv.DEV.value
 DEPLOY_CONFIG_NAME = "deploy.toml"
-CONFIG_OVERRIDE_NAME = "custom-deploy"
 REGISTRY_PATH_PATTERN = r"container\.registry"
 NON_DATACLASS_ERROR = "deploy: config class must be a dataclass"
 OLD_WHEEL_VERSION = "0.9.0"
 BUILD_ARGS_FILE = "pyproject.toml"
 EXPECTED_DEPLOY_ENVS = ("local", "dev", "test", "uat", "prd")
+REMOVED_NAME_OVERRIDE = "custom"
+INVALID_SSH_JUMP = "invalid-jump"
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,13 +150,11 @@ class EnvContainerConfig(EnvContainerConfigAbc):
 @dataclass(frozen=True, slots=True)
 class EnvConfig(EnvConfigAbc[EnvContainerConfig]):
     ssh: EnvSshConfig = field(default_factory=EnvSshConfig)
-    container_registry: RegistryConfig = field(default_factory=RegistryConfig)
     container_delivery: EnvContainerDeliveryConfig = field(
         default_factory=EnvContainerDeliveryConfig
     )
-    wheel_delivery: WheelDeliveryConfig = field(default_factory=WheelDeliveryConfig)
-    wheel_build: WheelBuildConfig = field(default_factory=WheelBuildConfig)
     containers: dict[str, EnvContainerConfig] = field(default_factory=dict)
+    wheel: WheelConfig = field(default_factory=WheelConfig)
     web_publish: str = ""
     secret_token: str = field(default="", repr=False)
 
@@ -160,7 +162,6 @@ class EnvConfig(EnvConfigAbc[EnvContainerConfig]):
 @dataclass(frozen=True, slots=True)
 class DeployConfig(DeployConfigAbc[EnvConfig]):
     container: ContainerConfig = field(default_factory=ContainerConfig)
-    wheel: WheelConfig = field(default_factory=WheelConfig)
     env: EnvConfig = field(default_factory=EnvConfig)
 
 
@@ -192,20 +193,20 @@ pull_base = "check"
 [container.build.build_args]
 FOO = "bar"
 
-[wheel.build]
-dist_name = "{IMAGE_NAME}"
-repo_dir = "pkg"
-build_command = ["python", "-m", "build"]
-
-[wheel.delivery]
-remote_dir = "{REMOTE_DIR}"
-remote_python = "python3"
-pip_timeout = {PIP_TIMEOUT}
-
 [env.base]
 workpath = "{WORKPATH}"
 container_env_file = "container.env"
 container_network = "server"
+
+[env.base.wheel.build]
+dist_name = "{IMAGE_NAME}"
+repo_dir = "pkg"
+build_command = ["python", "-m", "build"]
+
+[env.base.wheel.delivery]
+remote_dir = "{REMOTE_DIR}"
+remote_python = "python3"
+pip_timeout = {PIP_TIMEOUT}
 
 [env.base.ssh]
 host = "{SSH_HOST}"
@@ -229,10 +230,7 @@ host = "dev.example.com"
 [env.dev.containers.web]
 env_vars = {{ FOO = "1" }}
 
-[env.dev.wheel_build]
-dist_name = "override"
-
-[env.dev.wheel_delivery]
+[env.dev.wheel.delivery]
 pip_timeout = {UPLOAD_TIMEOUT}
 """,
     )
@@ -254,8 +252,10 @@ pip_timeout = {UPLOAD_TIMEOUT}
     assert env.containers[CONTAINER_KEY].name == CONTAINER_KEY
     assert isinstance(env.containers[CONTAINER_KEY], EnvContainerConfig)
     assert env.containers[CONTAINER_KEY].env_vars == (("FOO", "1"),)
-    assert env.wheel_build.dist_name == "override"
-    assert env.wheel_delivery.pip_timeout == UPLOAD_TIMEOUT
+    assert project.container.build.pull_base is PullPolicy.CHECK
+    assert env.wheel.build.dist_name == IMAGE_NAME
+    assert env.wheel.delivery.remote_dir == REMOTE_DIR
+    assert env.wheel.delivery.pip_timeout == UPLOAD_TIMEOUT
 
 
 def test_config_loads_postgres_and_clickhouse_sections(tmp_path: Path) -> None:
@@ -343,11 +343,15 @@ def test_config_strict_types_unknown_keys_and_no_compat_aliases(
         ("[env.dev.ssh]\nload_ssh_config = 1\n", "load_ssh_config"),
         ("[env.dev]\nsecret_token = 1\n", "secret_token"),
         ('[env.dev.containers.web]\nlabels = "x"\n', "labels"),
-        ("[wheel.delivery]\npip_timeout = false\n[env.dev]\n", "pip_timeout"),
+        (
+            "[env.dev.wheel.delivery]\npip_timeout = false\n",
+            "pip_timeout",
+        ),
+        ('[wheel.build]\ndist_name = "x"\n[env.dev]\n', "deploy.wheel"),
         ('[registry]\nhost = "x"\n', "deploy.registry"),
         ('[env.dev]\nssh_host = "x"\n', "ssh_host"),
         ('[env.dev.delivery]\nmode = "registry"\n', "delivery"),
-        ('[env.dev.wheel]\ndist_name = "x"\n', "wheel"),
+        ('[env.dev]\nwheel = "x"\n', "env.dev.wheel"),
     )
     for content, expected in snippets:
         path = _write_config(tmp_path, content)
@@ -383,10 +387,9 @@ def test_config_defaults_allow_missing_optional_sections(tmp_path: Path) -> None
     assert env.container_restart_policy == DEFAULT_CONTAINER_RESTART_POLICY
     assert env.backups_path == ""
     assert env.backups_dir_name == "backups"
-    assert isinstance(env.container_registry, RegistryConfig)
     assert env.container_delivery.mode is DeliveryMode.REGISTRY
-    assert env.wheel_build.dist_name == ""
-    assert env.wheel_delivery.remote_dir == ""
+    assert env.wheel.build.dist_name == ""
+    assert env.wheel.delivery.remote_dir == ""
     assert env.containers == {}
     with pytest.raises(ConfigError, match=REGISTRY_PATH_PATTERN):
         _ = project.registry
@@ -422,19 +425,19 @@ image = ""
 [container.build]
 base_image = ""
 
-[wheel.build]
-dist_name = ""
-repo_dir = ""
-
-[wheel.delivery]
-remote_dir = ""
-venv_path = ""
-tmp_dir = ""
-
 [env.dev]
 workpath = ""
 web_publish = ""
 secret_token = ""
+
+[env.dev.wheel.build]
+dist_name = ""
+repo_dir = ""
+
+[env.dev.wheel.delivery]
+remote_dir = ""
+venv_path = ""
+tmp_dir = ""
 """,
     )
     project = DeployConfig.from_toml(path, env=DEV_ENV)
@@ -485,20 +488,16 @@ def test_config_policy_error_paths_use_nested_keys(tmp_path: Path) -> None:
             r"env\.dev\.container_delivery\.compressor",
         ),
         (
-            '[wheel.delivery]\nreinstall = "bad"\n[env.dev]\n',
-            r"wheel\.delivery\.reinstall",
+            '[env.dev.wheel.delivery]\nreinstall = "bad"\n',
+            r"env\.dev\.wheel\.delivery\.reinstall",
         ),
         (
-            '[env.dev.wheel_delivery]\nreinstall = "bad"\n',
-            r"env\.dev\.wheel_delivery\.reinstall",
+            '[env.dev.wheel.delivery]\nuninstall_failure = "bad"\n',
+            r"env\.dev\.wheel\.delivery\.uninstall_failure",
         ),
         (
-            '[env.dev.wheel_delivery]\nuninstall_failure = "bad"\n',
-            r"env\.dev\.wheel_delivery\.uninstall_failure",
-        ),
-        (
-            "[env.dev.wheel_delivery]\npip_timeout = 0\n",
-            r"env\.dev\.wheel_delivery\.pip_timeout",
+            "[env.dev.wheel.delivery]\npip_timeout = 0\n",
+            r"env\.dev\.wheel\.delivery\.pip_timeout",
         ),
     )
     for content, pattern in cases:
@@ -510,7 +509,7 @@ def test_config_policy_error_paths_use_nested_keys(tmp_path: Path) -> None:
 def test_config_rejects_non_table_env_fields(tmp_path: Path) -> None:
     cases = (
         ("env = false\n", r"env"),
-        ("[env.dev]\nwheel_delivery = []\n", r"env\.dev\.wheel_delivery"),
+        ("[env.dev]\nwheel = []\n", r"env\.dev\.wheel"),
     )
     for content, pattern in cases:
         path = _write_config(tmp_path, content)
@@ -520,53 +519,76 @@ def test_config_rejects_non_table_env_fields(tmp_path: Path) -> None:
 
 def test_config_programmatic_policy_errors_use_nested_paths() -> None:
     with pytest.raises(ConfigError, match=r"container\.build\.pull_base"):
-        BuildConfig(pull_base="bad")
+        BuildConfig(pull_base="bad")  # type: ignore[arg-type]
     with pytest.raises(ConfigError, match=r"wheel\.delivery\.reinstall"):
-        WheelDeliveryConfig(reinstall="bad")
+        WheelDeliveryConfig(reinstall="bad")  # type: ignore[arg-type]
     with pytest.raises(ConfigError, match=r"container_delivery\.compressor"):
         EnvContainerDeliveryConfig(compressor="bad")  # type: ignore[arg-type]
 
 
-def test_config_registry_fallbacks_and_overrides(tmp_path: Path) -> None:
-    base = f"""
+def test_config_policy_enums_coerce_strings_and_keep_defaults() -> None:
+    build = BuildConfig(
+        pull_base=PullPolicy.CHECK.value, prune=PullPolicy.WARN.value
+    )  # type: ignore[arg-type]
+    assert build.pull_base is PullPolicy.CHECK
+    assert build.prune is PullPolicy.WARN
+    wheel = WheelDeliveryConfig(
+        reinstall=ReinstallMode.ALWAYS.value,
+        uninstall_failure=UninstallFailurePolicy.WARN.value,
+    )  # type: ignore[arg-type]
+    assert wheel.reinstall is ReinstallMode.ALWAYS
+    assert wheel.uninstall_failure is UninstallFailurePolicy.WARN
+    assert BuildConfig().pull_base is PullPolicy.WARN
+    assert BuildConfig().prune is PullPolicy.SKIP
+    assert WheelDeliveryConfig().reinstall is ReinstallMode.SAME_VERSION
+    assert WheelDeliveryConfig().uninstall_failure is UninstallFailurePolicy.ABORT
+
+
+def test_config_registry_requires_top_level_components(tmp_path: Path) -> None:
+    path = _write_config(
+        tmp_path,
+        f"""
+[container.registry]
+host = "{REGISTRY_HOST}"
+
+[env.dev]
+[env.dev.container_registry]
+host = "env-registry.example.com"
+""",
+    )
+    with pytest.raises(ConfigError, match=r"env\.dev\.container_registry: unknown key"):
+        DeployConfig.from_toml(path, env=DEV_ENV)
+
+    partial = _write_config(
+        tmp_path,
+        f"""
+[container.registry]
+host = "{REGISTRY_HOST}"
+
+[env.dev]
+""",
+    )
+    project = DeployConfig.from_toml(partial, env=DEV_ENV)
+    with pytest.raises(ConfigError, match=r"container\.registry\.namespace"):
+        _ = project.registry
+
+    complete = _write_config(
+        tmp_path,
+        f"""
 [container.registry]
 host = "{REGISTRY_HOST}"
 namespace = "{REGISTRY_NAMESPACE}"
 image = "{IMAGE_NAME}"
-"""
-    path = _write_config(tmp_path, f"{base}\n[env.dev]\n[env.dev.container_registry]\n")
-    project = DeployConfig.from_toml(path, env=DEV_ENV)
-    registry = project.registry
+
+[env.dev]
+""",
+    )
+    registry = DeployConfig.from_toml(complete, env=DEV_ENV).registry
     assert (registry.host, registry.namespace, registry.image) == (
         REGISTRY_HOST,
         REGISTRY_NAMESPACE,
         IMAGE_NAME,
     )
-
-    override = f"""
-{base}
-[env.dev.container_registry]
-host = "env-registry.example.com"
-namespace = "envns"
-image = "envimg"
-"""
-    path = _write_config(tmp_path, override)
-    project = DeployConfig.from_toml(path, env=DEV_ENV)
-    registry = project.registry
-    assert (registry.host, registry.namespace, registry.image) == (
-        "env-registry.example.com",
-        "envns",
-        "envimg",
-    )
-
-    partial = f"""
-{base}
-[env.dev.container_registry]
-host = "env-registry.example.com"
-"""
-    path = _write_config(tmp_path, partial)
-    with pytest.raises(ConfigError, match=r"container\.registry\.namespace"):
-        DeployConfig.from_toml(path, env=DEV_ENV).registry
 
 
 def test_config_base_merge_and_env_override(tmp_path: Path) -> None:
@@ -671,9 +693,6 @@ image = "{IMAGE_NAME}"
         REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME, None
     )
     assert prd.image_full_name == f"{REGISTRY_HOST}/{REGISTRY_NAMESPACE}/{IMAGE_NAME}"
-    named = DeployConfig.from_toml(path, env=DEV_ENV, name=CONFIG_OVERRIDE_NAME)
-    assert named.name == CONFIG_OVERRIDE_NAME
-
     from deploy_kit.config import ImageRef as ConfigImageRef
     from deploy_kit.registry import ImageRef as RegistryImageRef
 
@@ -685,10 +704,32 @@ class FakeSsh(RecordingSession):
 
 
 def test_deployment_context_container_name() -> None:
-    context = DeploymentContext(app_name=IMAGE_NAME, env=DEV_ENV, workpath=WORKPATH)
+    context = DeploymentContext(
+        app_name=IMAGE_NAME, env_name=DEV_ENV, workpath=WORKPATH
+    )
     assert context.container_name(CONTAINER_KEY) == (
         f"{IMAGE_NAME}-{DEV_ENV}-{CONTAINER_KEY}"
     )
+
+
+def test_config_from_toml_rejects_removed_name_override(tmp_path: Path) -> None:
+    path = _write_config(tmp_path, f"[env.{DEV_ENV}]\n")
+    with pytest.raises(TypeError):
+        DeployConfig.from_toml(path, env=DEV_ENV, name=REMOVED_NAME_OVERRIDE)  # type: ignore[call-arg]
+
+
+def test_config_invalid_ssh_jump_wraps_config_error(tmp_path: Path) -> None:
+    path = _write_config(
+        tmp_path,
+        f"""
+[env.{DEV_ENV}.ssh]
+host = "{SSH_HOST}"
+user = "{SSH_USER}"
+jump = "{INVALID_SSH_JUMP}"
+""",
+    )
+    with pytest.raises(ConfigError, match=r"env\.dev\.ssh\.jump"):
+        _ = DeployConfig.from_toml(path, env=DEV_ENV).ssh_target
 
 
 def test_config_derived_context_and_ssh_target(tmp_path: Path) -> None:
@@ -710,7 +751,7 @@ user = "{SSH_USER}"
     assert project.container_name(CONTAINER_KEY) == CONTAINER_NAME
     context = project.deployment_context_for((CONTAINER_NAME,))
     assert context.app_name == IMAGE_NAME
-    assert context.env == DEV_ENV
+    assert context.env_name == DEV_ENV
     assert context.workpath == WORKPATH
     assert context.application_containers == (CONTAINER_NAME,)
     assert context.container_name(CONTAINER_KEY) == CONTAINER_NAME
@@ -950,7 +991,7 @@ def test_prune_tags_protects_shared_digests_and_aborts_before_delete() -> None:
     assert deleted == ("old2",)
     assert registry.deleted == ["sha256:b"]
     registry = FakeRegistry({"old": "sha256:a"})
-    with pytest.raises(RuntimeError, match="does not exist"):
+    with pytest.raises(RegistryError, match="does not exist"):
         prune_tags(registry, delete=("old",), protect=("missing",))
     assert registry.deleted == []
 

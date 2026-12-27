@@ -6,6 +6,10 @@
 
 重设计配置模型、类名、TOML 键名和公开接口时，不考虑旧版本兼容性，不保留兼容别名、旧键映射或迁移层；直接使用新设计并同步更新调用方。
 
+## 公开异常
+
+所有公开异常位于 `deploy_kit.errors` 并继承 `DeployError`；消费项目应从该模块导入具体异常，不使用兼容别名。配置错误为 `ConfigError`，公开参数/值对象校验为 `ValidationError`，命令、SSH、registry、Docker、环境文件使用对应领域异常；备份失败基类为 `BackupError`，PostgreSQL 与 ClickHouse 分别使用 `PostgresBackupError`、`ClickHouseBackupError`；`RestoreOutcomeUnknownError` 要求显式处理，不得自动重试恢复。
+
 ## 共享默认值与常量
 
 `container.env`、`server`、`linux/amd64`、`unless-stopped` 等容器部署默认值，以及 Docker pull/build 前缀、Watchtower label、基础镜像与 PostgreSQL 镜像默认值，都由 deploy-kit 统一导出或作为基类字段默认值提供。消费项目不得复制常量；跨项目共有的部署设置应由 deploy-kit 增加或扩展 `*ConfigAbc` 配置基类。
@@ -17,9 +21,11 @@
 必须重新声明的情况：
 
 - 泛型字段具体化（例如 `EnvConfig.containers`、`DeployConfig.env`）；`containers` 重新声明时需重复 `field(default_factory=dict)`，`DeployConfig.env` 声明为单个具体环境类型并提供 `field(default_factory=<EnvConfig>)`，否则字段变成必填。
-- 修改默认值（例如 `base_image`、`prune`、项目名称）；若基类字段带 metadata（`choices`、`port`、`positive` 等），必须用 `field(default=..., metadata=...)` 一并保留，否则校验丢失。
-- 嵌套字段改为项目具体子类（例如 `ContainerConfig.build`、`DeployConfig.container`），否则加载结果是基类实例。
+- 修改默认值（例如 `base_image`、`prune`、项目名称）；若基类字段带 metadata（`port`、`positive`、`non_negative` 等），必须用 `field(default=..., metadata=...)` 一并保留，否则校验丢失。
+- 嵌套字段改为项目具体子类（例如 `ContainerConfig.build`、`DeployConfig.container`、`EnvConfig.wheel`），否则加载结果是基类实例。
 - 项目新增字段必须写在具体配置类中。
+
+配置归属：registry 只来自顶层 `[container.registry]`；wheel 配置只位于选中环境 `[env.<env>.wheel.build]` 与 `[env.<env>.wheel.delivery]`，通过 `DeployConfigAbc.wheel` 只读属性访问；不提供顶层 wheel 或环境级 registry/wheel 覆盖字段。策略字段类型为 `PullPolicy`、`ReinstallMode`、`UninstallFailurePolicy` 等枚举，TOML 中仍填写其字符串值。
 
 ## 项目侧部署脚本布局
 

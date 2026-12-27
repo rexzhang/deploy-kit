@@ -13,7 +13,6 @@ from dataclasses import (
     field,
     fields,
     is_dataclass,
-    replace,
 )
 from enum import Enum, StrEnum
 from pathlib import Path
@@ -30,7 +29,7 @@ from typing import (
 
 from dataclass_wizard import fromdict
 
-from deploy_kit.errors import ConfigError
+from deploy_kit.errors import ConfigError, ValidationError
 from deploy_kit.paths import path_expr
 from deploy_kit.ssh import SshTarget, parse_ssh_jump
 
@@ -51,6 +50,9 @@ __all__ = [
     "DeployConfigAbc",
     "DeployEnv",
     "EnvConfigAbc",
+    "PullPolicy",
+    "ReinstallMode",
+    "UninstallFailurePolicy",
     "EnvContainerConfigAbc",
     "EnvContainerDeliveryConfigAbc",
     "EnvSshConfigAbc",
@@ -72,9 +74,18 @@ DEFAULT_CONTAINER_ENV_FILE = "container.env"
 DEFAULT_CONTAINER_NETWORK = "server"
 DEFAULT_CONTAINER_PLATFORM = "linux/amd64"
 DEFAULT_CONTAINER_RESTART_POLICY = "unless-stopped"
-_PULL_POLICIES = frozenset({"skip", "warn", "check"})
-_REINSTALL_MODES = frozenset({"same_version", "always", "never"})
-_UNINSTALL_FAILURE = frozenset({"abort", "warn"})
+_TEnum = TypeVar("_TEnum", bound=StrEnum)
+
+
+def _coerce_enum(value: object, enum_cls: type[_TEnum], path: str) -> _TEnum:
+    if isinstance(value, enum_cls):
+        return value
+    if isinstance(value, str):
+        try:
+            return enum_cls(value)
+        except ValueError:
+            pass
+    raise ConfigError(f"{path}: invalid value")
 
 
 def _is_positive_number(value: object) -> bool:
@@ -101,6 +112,23 @@ class DeployEnv(StrEnum):
     TEST = "test"
     UAT = "uat"
     PRD = "prd"
+
+
+class PullPolicy(StrEnum):
+    SKIP = "skip"
+    WARN = "warn"
+    CHECK = "check"
+
+
+class ReinstallMode(StrEnum):
+    SAME_VERSION = "same_version"
+    ALWAYS = "always"
+    NEVER = "never"
+
+
+class UninstallFailurePolicy(StrEnum):
+    ABORT = "abort"
+    WARN = "warn"
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,11 +159,11 @@ class ImageRef:
     def __post_init__(self) -> None:
         for value in (self.host, self.namespace, self.image):
             if not value or any(ch.isspace() or ch in "\x00'\";$`" for ch in value):
-                raise ValueError("invalid image reference component")
+                raise ValidationError("invalid image reference component")
         if self.tag is not None and (
             not self.tag or any(ch.isspace() or ch in "\x00'\";$`" for ch in self.tag)
         ):
-            raise ValueError("invalid image tag")
+            raise ValidationError("invalid image tag")
 
     @classmethod
     def for_env(
@@ -154,7 +182,7 @@ class ImageRef:
             selected_tag = env
         try:
             return cls(registry.host, registry.namespace, registry.image, selected_tag)
-        except ValueError:
+        except ValidationError:
             raise ConfigError("container.registry: invalid image reference") from None
 
     def full_name(self) -> str:
@@ -167,18 +195,24 @@ class BuildConfigAbc:
     base_image: str = ""
     platform: str = DEFAULT_CONTAINER_PLATFORM
     build_args: tuple[tuple[str, str], ...] = ()
-    pull_base: str = field(default="warn", metadata={"choices": _PULL_POLICIES})
+    pull_base: PullPolicy = PullPolicy.WARN
     pull_base_quiet: bool = False
     inspect_base: bool = False
-    prune: str = field(default="skip", metadata={"choices": _PULL_POLICIES})
+    prune: PullPolicy = PullPolicy.SKIP
     prune_quiet: bool = False
     pre_commands: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        if self.pull_base not in _PULL_POLICIES:
-            raise ConfigError("container.build.pull_base: invalid policy")
-        if self.prune not in _PULL_POLICIES:
-            raise ConfigError("container.build.prune: invalid policy")
+        object.__setattr__(
+            self,
+            "pull_base",
+            _coerce_enum(self.pull_base, PullPolicy, "container.build.pull_base"),
+        )
+        object.__setattr__(
+            self,
+            "prune",
+            _coerce_enum(self.prune, PullPolicy, "container.build.prune"),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -205,7 +239,7 @@ def _deployment_container_name(app_name: str, env: str, role: str) -> str:
 @dataclass(frozen=True, slots=True)
 class DeploymentContext:
     app_name: str
-    env: str
+    env_name: str
     workpath: str
     network: str = DEFAULT_CONTAINER_NETWORK
     env_file: str = DEFAULT_CONTAINER_ENV_FILE
@@ -214,7 +248,7 @@ class DeploymentContext:
     backups_dir_name: str = "backups"
 
     def container_name(self, role: str) -> str:
-        return _deployment_container_name(self.app_name, self.env, role)
+        return _deployment_container_name(self.app_name, self.env_name, role)
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,16 +275,16 @@ class EnvContainerDeliveryConfigAbc:
     restart_command: str = ""
 
     def __post_init__(self) -> None:
-        try:
-            mode = DeliveryMode(self.mode)
-        except ValueError:
-            raise ConfigError("container_delivery.mode: invalid value") from None
-        try:
-            compressor = Compressor(self.compressor)
-        except ValueError:
-            raise ConfigError("container_delivery.compressor: invalid value") from None
-        object.__setattr__(self, "mode", mode)
-        object.__setattr__(self, "compressor", compressor)
+        object.__setattr__(
+            self,
+            "mode",
+            _coerce_enum(self.mode, DeliveryMode, "container_delivery.mode"),
+        )
+        object.__setattr__(
+            self,
+            "compressor",
+            _coerce_enum(self.compressor, Compressor, "container_delivery.compressor"),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -261,12 +295,8 @@ class WheelDeliveryConfigAbc:
     pip_command: tuple[str, ...] | None = None
     tmp_dir: str = ""
     pip_args: tuple[str, ...] = ()
-    reinstall: str = field(
-        default="same_version", metadata={"choices": _REINSTALL_MODES}
-    )
-    uninstall_failure: str = field(
-        default="abort", metadata={"choices": _UNINSTALL_FAILURE}
-    )
+    reinstall: ReinstallMode = ReinstallMode.SAME_VERSION
+    uninstall_failure: UninstallFailurePolicy = UninstallFailurePolicy.ABORT
     pip_timeout: float | None = field(default=None, metadata={"positive": True})
     command_timeout: float | None = field(default=None, metadata={"positive": True})
     upload_timeout: float | None = field(default=None, metadata={"positive": True})
@@ -276,10 +306,20 @@ class WheelDeliveryConfigAbc:
     verify_services: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        if self.reinstall not in _REINSTALL_MODES:
-            raise ConfigError("wheel.delivery.reinstall: invalid value")
-        if self.uninstall_failure not in _UNINSTALL_FAILURE:
-            raise ConfigError("wheel.delivery.uninstall_failure: invalid value")
+        object.__setattr__(
+            self,
+            "reinstall",
+            _coerce_enum(self.reinstall, ReinstallMode, "wheel.delivery.reinstall"),
+        )
+        object.__setattr__(
+            self,
+            "uninstall_failure",
+            _coerce_enum(
+                self.uninstall_failure,
+                UninstallFailurePolicy,
+                "wheel.delivery.uninstall_failure",
+            ),
+        )
         for name in ("pip_timeout", "command_timeout", "upload_timeout"):
             value: object = getattr(self, name)
             if value is not None and not _is_positive_number(value):
@@ -327,19 +367,15 @@ class EnvConfigAbc(Generic[_TContainer]):
     container_network: str = DEFAULT_CONTAINER_NETWORK
     container_platform: str = DEFAULT_CONTAINER_PLATFORM
     container_restart_policy: str = DEFAULT_CONTAINER_RESTART_POLICY
-    backups_path: str = ""
-    backups_dir_name: str = "backups"
-    container_registry: RegistryConfigAbc = field(default_factory=RegistryConfigAbc)
     container_delivery: EnvContainerDeliveryConfigAbc = field(
         default_factory=EnvContainerDeliveryConfigAbc
     )
-    wheel_delivery: WheelDeliveryConfigAbc = field(
-        default_factory=WheelDeliveryConfigAbc
-    )
-    wheel_build: WheelBuildConfigAbc = field(default_factory=WheelBuildConfigAbc)
+    backups_path: str = ""
+    backups_dir_name: str = "backups"
     postgres: PostgresConfigAbc = field(default_factory=PostgresConfigAbc)
     clickhouse: ClickHouseConfigAbc = field(default_factory=ClickHouseConfigAbc)
     containers: dict[str, _TContainer] = field(default_factory=dict)
+    wheel: WheelConfigAbc = field(default_factory=WheelConfigAbc)
     post_deploy_commands: tuple[str, ...] = ()
 
     def to_ssh_target(self) -> SshTarget | None:
@@ -354,12 +390,16 @@ class EnvConfigAbc(Generic[_TContainer]):
             else None
         )
         known_hosts = ssh.known_hosts or None
+        try:
+            jump = parse_ssh_jump(ssh.jump or None, known_hosts=known_hosts)
+        except ValidationError:
+            raise ConfigError(f"env.{self.name}.ssh.jump: invalid value") from None
         return SshTarget(
             host=ssh.host,
             port=ssh.port,
             user=ssh.user,
             known_hosts=known_hosts,
-            jump=parse_ssh_jump(ssh.jump or None, known_hosts=known_hosts),
+            jump=jump,
             client_keys=keys,
             ssh_password=ssh.ssh_password or None,
             key_passphrase=ssh.key_passphrase or None,
@@ -377,45 +417,29 @@ class ContainerConfigAbc:
 _TEnv = TypeVar("_TEnv", bound=EnvConfigAbc[Any])
 
 
-def _registry_is_empty(registry: RegistryConfigAbc) -> bool:
-    if registry.host or registry.namespace or registry.image:
-        return False
-    default_untagged: object = None
-    for item in fields(type(registry)):
-        if item.name == "untagged_env" and item.default is not MISSING:
-            default_untagged = item.default
-            break
-    return registry.untagged_env == default_untagged
-
-
 @dataclass(frozen=True, slots=True)
 class DeployConfigAbc(Generic[_TEnv]):
     env: _TEnv
     name: str = ""
     container: ContainerConfigAbc = field(default_factory=ContainerConfigAbc)
-    wheel: WheelConfigAbc = field(default_factory=WheelConfigAbc)
 
     @classmethod
     def from_toml(
         cls,
         path: Path | str = "deploy.toml",
         *,
-        name: str | None = None,
         env: str | None = None,
     ) -> Self:
         """Load deploy.toml into this concrete configuration class."""
-        return _load_config(cls, path, name=name, env=env)
+        return _load_config(cls, path, env=env)
+
+    @property
+    def wheel(self) -> WheelConfigAbc:
+        return self.env.wheel
 
     @property
     def registry(self) -> RegistryConfigAbc:
-        env_registry = self.env.container_registry
-        registry = (
-            env_registry
-            if not _registry_is_empty(env_registry)
-            else self.container.registry
-        )
-        if _registry_is_empty(registry):
-            raise ConfigError("container.registry: required")
+        registry = self.container.registry
         registry.require_components()
         return registry
 
@@ -443,7 +467,7 @@ class DeployConfigAbc(Generic[_TEnv]):
         env = self.env
         return DeploymentContext(
             app_name=self.name,
-            env=env.name,
+            env_name=env.name,
             workpath=env.workpath,
             network=env.container_network,
             env_file=env.container_env_file,
@@ -853,11 +877,7 @@ def _select_env_name(env_table: Mapping[str, object], env: str | None) -> str:
     )
 
 
-def _normalize_top_sections(
-    payload: dict[str, object],
-    *,
-    base_dir: Path,
-) -> tuple[dict[str, object], dict[str, object]]:
+def _normalize_root_sections(payload: dict[str, object]) -> None:
     if "container" in payload:
         container_data = _as_table(payload["container"], "container")
         if "build" in container_data:
@@ -866,28 +886,12 @@ def _normalize_top_sections(
             )
         payload["container"] = container_data
 
-    top_wheel_build: dict[str, object] = {}
-    top_wheel_delivery: dict[str, object] = {}
-    if "wheel" in payload:
-        wheel_data = _as_table(payload["wheel"], "wheel")
-        if "build" in wheel_data:
-            top_wheel_build = _normalize_wheel_build(
-                wheel_data["build"], base_dir=base_dir, path="wheel.build"
-            )
-            wheel_data["build"] = top_wheel_build
-        if "delivery" in wheel_data:
-            top_wheel_delivery = _as_table(wheel_data["delivery"], "wheel.delivery")
-        payload["wheel"] = wheel_data
-    return top_wheel_build, top_wheel_delivery
-
 
 def _normalize_env_section(
     merged: dict[str, object],
     *,
     selected_env: str,
     base_dir: Path,
-    top_wheel_build: Mapping[str, object],
-    top_wheel_delivery: Mapping[str, object],
 ) -> None:
     env_path = f"env.{selected_env}"
     merged["name"] = selected_env
@@ -903,31 +907,21 @@ def _normalize_env_section(
         }
     if "ssh" in merged:
         merged["ssh"] = _as_table(merged["ssh"], f"{env_path}.ssh")
-    env_wheel_build_table = (
-        _as_table(merged.pop("wheel_build"), f"{env_path}.wheel_build")
-        if "wheel_build" in merged
-        else {}
-    )
-    env_wheel_delivery_table = (
-        _as_table(merged.pop("wheel_delivery"), f"{env_path}.wheel_delivery")
-        if "wheel_delivery" in merged
-        else {}
-    )
-    merged["wheel_build"] = _normalize_wheel_build(
-        _deep_merge(dict(top_wheel_build), env_wheel_build_table),
-        base_dir=base_dir,
-        path=f"{env_path}.wheel_build",
-    )
-    merged["wheel_delivery"] = _deep_merge(
-        dict(top_wheel_delivery), env_wheel_delivery_table
-    )
+    if "wheel" in merged:
+        wheel_data = _as_table(merged["wheel"], f"{env_path}.wheel")
+        if "build" in wheel_data:
+            wheel_data["build"] = _normalize_wheel_build(
+                wheel_data["build"],
+                base_dir=base_dir,
+                path=f"{env_path}.wheel.build",
+            )
+        merged["wheel"] = wheel_data
 
 
 def _load_config(
     config_cls: type[_TConfig],
     path: Path | str = "deploy.toml",
     *,
-    name: str | None = None,
     env: str | None = None,
 ) -> _TConfig:
     if not is_dataclass(config_cls):
@@ -942,9 +936,7 @@ def _load_config(
     _reject_unknown(root, field_names, "deploy")
     base_dir = config_path.resolve().parent
     payload = dict(root)
-    top_wheel_build, top_wheel_delivery = _normalize_top_sections(
-        payload, base_dir=base_dir
-    )
+    _normalize_root_sections(payload)
     if "env" in payload:
         env_table = _as_table(payload.pop("env"), "env")
     else:
@@ -957,13 +949,8 @@ def _load_config(
         merged,
         selected_env=selected_env,
         base_dir=base_dir,
-        top_wheel_build=top_wheel_build,
-        top_wheel_delivery=top_wheel_delivery,
     )
     _validate_dataclass(config_cls, payload, "deploy", skip=frozenset({"env"}))
     _validate_dataclass(env_cls, merged, f"env.{selected_env}")
     payload["env"] = merged
-    config = _from_mapping(config_cls, payload, "deploy")
-    if name is not None:
-        return replace(config, name=name)
-    return config
+    return _from_mapping(config_cls, payload, "deploy")

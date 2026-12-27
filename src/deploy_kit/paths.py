@@ -3,6 +3,14 @@
 import shlex
 from pathlib import PurePosixPath
 
+from deploy_kit.errors import ValidationError
+
+__all__ = [
+    "path_expr",
+    "validate_static_backup_host_dir",
+    "work_prelude",
+]
+
 
 def path_expr(raw: str) -> str:
     """Convert a configured path (supporting a leading ~) to a shell expression."""
@@ -21,16 +29,16 @@ def work_prelude(workpath: str) -> str:
 def validate_static_backup_host_dir(raw: str) -> str:
     """Validate and normalize a host-side static backup directory path."""
     if not raw or raw != raw.strip() or "\n" in raw or "\x00" in raw:
-        raise RuntimeError(
+        raise ValidationError(
             "static_backup_host_dir must be a non-empty single-line path"
         )
     if not raw.startswith("/"):
-        raise RuntimeError("static_backup_host_dir must be an absolute path")
+        raise ValidationError("static_backup_host_dir must be an absolute path")
     if ".." in raw.split("/"):
-        raise RuntimeError(f"static_backup_host_dir cannot contain '..': {raw!r}")
+        raise ValidationError(f"static_backup_host_dir cannot contain '..': {raw!r}")
     normalized = str(PurePosixPath(raw))
     if normalized == "/" or normalized.startswith("//"):
-        raise RuntimeError(
+        raise ValidationError(
             f"static_backup_host_dir is not a controlled directory: {raw!r}"
         )
     return normalized
