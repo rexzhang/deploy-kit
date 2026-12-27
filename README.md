@@ -10,22 +10,26 @@ Python 3.11+ 的跨项目部署原语，发布包名 `deploy-kit`，导入名 `d
 deploy-kit @ git+https://git.example/org/deploy-kit.git@<commit-sha>
 ```
 
+## 使用约定
+
+包内 `CONVENTIONS.md` 保存跨项目使用约定（包括 `*ConfigAbc` 继承规则）；消费项目可通过 `deploy_kit.read_conventions()` 读取，并在自身说明文档中引用该约定。
+
 ## 模块
 
 - `errors`：公共异常层级与兼容别名
 - `ssh`：同步 SSH/SFTP 门面、并发命令、文件下载上传与流式传输
-- `execution`：脱敏执行器、原始结果边界与统一项目运行器助手（`run_local`、`run_local_warn`、`run_checked`、`run_warn`、`remote_output`）
-- `config`：`deploy.toml` 嵌套配置模型（`*ConfigAbc` 基类 + 项目 `DeployConfig`）、`DeployConfigAbc.from_toml` 加载、`ImageRef`、严格校验与命令模板；提供 `DeployEnv` 标准环境枚举
+- `execution`：脱敏执行器、原始结果边界、统一项目运行器助手（`run_local`、`run_local_warn`、`run_checked`、`run_warn`、`remote_output`）与 `say_it` 里程碑输出
+- `config`：`deploy.toml` 嵌套配置模型（`*ConfigAbc` 基类 + 项目 `DeployConfig`）、`DeployConfigAbc.from_toml` 加载、`ImageRef`、严格校验与命令模板；提供 `DeployEnv` 标准环境枚举、`EnvConfigAbc` 内嵌的 `PostgresConfigAbc`/`ClickHouseConfigAbc` 数据库配置基类，以及承载项目/环境/容器与备份上下文的运行时 `DeploymentContext`
 - `registry`：镜像引用、Registry v2 读写与安全清理 tag
 - `docker`：容器规格、镜像构建/交付、状态观测与共享 Docker 命令/标签常量
 - `wheel`：wheel 构建、上传、安装与版本校验；上传超时由 `WheelDeliveryConfigAbc.upload_timeout` 配置
 - `systemd`：单元安装、重载与服务动作
 - `pipeline`：可组合的构建/交付/部署阶段
-- `paths`、`envfile`、`postgres`：远端路径、环境文件与 PostgreSQL 整库备份恢复（含 fresh-target 恢复和备份文件上下传）
+- `paths`、`envfile`、`postgres`：远端路径、环境文件与 PostgreSQL 整库备份恢复（含 fresh-target 恢复和备份文件上下传）；PostgreSQL helper 使用 `PostgresConfigAbc` 与 `DeploymentContext`
 
 ## 共享默认值与常量
 
-`config` 导出跨项目容器默认值 `DEFAULT_CONTAINER_ENV_FILE = "container.env"`、`DEFAULT_CONTAINER_NETWORK = "server"`、`DEFAULT_CONTAINER_PLATFORM = "linux/amd64"`、`DEFAULT_CONTAINER_RESTART_POLICY = "unless-stopped"`，并作为 `EnvConfigAbc`、`EnvContainerConfigAbc`、`ContainerSpec` 和 `PostgresConfig` 的默认值。`docker` 导出 `DOCKER_PULL_CMD`、`DOCKER_BUILD_CMD`、`WATCHTOWER_DISABLE_LABEL`。配置字段有明确默认值时不必声明为 Optional，避免把“某个仓库未使用”编码成 `None`。`config` 同时导出共享镜像默认值 `DEFAULT_BASE_IMAGE = "python:3.15-alpine"`、`DEFAULT_PG_IMAGE = "postgres:18-alpine"`。
+`config` 导出跨项目容器默认值 `DEFAULT_CONTAINER_ENV_FILE = "container.env"`、`DEFAULT_CONTAINER_NETWORK = "server"`、`DEFAULT_CONTAINER_PLATFORM = "linux/amd64"`、`DEFAULT_CONTAINER_RESTART_POLICY = "unless-stopped"`，并作为 `EnvConfigAbc`、`EnvContainerConfigAbc`、`ContainerSpec` 和 `DeploymentContext` 的默认值。`docker` 导出 `DOCKER_PULL_CMD`、`DOCKER_BUILD_CMD`、`WATCHTOWER_DISABLE_LABEL`。配置字段有明确默认值时不必声明为 Optional，避免把“某个仓库未使用”编码成 `None`。`config` 同时导出共享镜像默认值 `DEFAULT_BASE_IMAGE = "python:3.15-alpine"`、`DEFAULT_PG_IMAGE = "postgres:18-alpine"`。
 
 ## 配置模型继承约定
 

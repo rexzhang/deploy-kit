@@ -13,10 +13,10 @@ from pathlib import Path
 
 import pytest
 
+from deploy_kit.config import DeploymentContext, PostgresConfigAbc
 from deploy_kit.errors import RestoreOutcomeUnknownError, SshTimeoutError
 from deploy_kit.execution import CommandExecutor
 from deploy_kit.postgres import (
-    PostgresConfig,
     RestoreMode,
     _backup_dir_expr,
     perform_restore,
@@ -258,21 +258,25 @@ def workdir(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 def _context(
     cluster: Cluster, workdir: Path, *, restore_db: str = RESTORE_DB
-) -> PostgresConfig:
-    return PostgresConfig(
-        app_name=APP_NAME,
-        env=ENV_NAME,
-        workpath=str(workdir),
-        pg_image=PG_IMAGE,
-        network=cluster.network,
-        admin_database_uri=(
-            f"postgresql://{DB_USER}:{ADMIN_PASSWORD}"
-            f"@{cluster.host}:{cluster.port}/{SOURCE_DB}?sslmode=disable"
+) -> tuple[PostgresConfigAbc, DeploymentContext]:
+    return (
+        PostgresConfigAbc(
+            image=PG_IMAGE,
+            admin_database_uri=(
+                f"postgresql://{DB_USER}:{ADMIN_PASSWORD}"
+                f"@{cluster.host}:{cluster.port}/{SOURCE_DB}?sslmode=disable"
+            ),
+            restore_target_db=restore_db,
         ),
-        restore_target_db=restore_db,
-        application_containers=ADMIN_CONTAINERS,
-        env_file=ENV_FILE_REL,
-        backups_path=BACKUPS_REL,
+        DeploymentContext(
+            app_name=APP_NAME,
+            env=ENV_NAME,
+            workpath=str(workdir),
+            network=cluster.network,
+            env_file=ENV_FILE_REL,
+            application_containers=ADMIN_CONTAINERS,
+            backups_path=BACKUPS_REL,
+        ),
     )
 
 
@@ -398,11 +402,11 @@ def test_postgres_restore_roundtrip_and_safety(
     ctx = _context(cluster, workdir)
     session = LocalShellSession()
     executor = CommandExecutor(workdir)
-    assert _backup_dir_expr(ctx) == f'"$work"/{BACKUPS_REL}'
+    assert _backup_dir_expr(ctx[1]) == f'"$work"/{BACKUPS_REL}'
 
     filename = run_backup_container(
         session,
-        ctx,
+        *ctx,
         executor=executor,
     )
     assert filename.startswith(BACKUP_PREFIX)
@@ -421,7 +425,7 @@ def test_postgres_restore_roundtrip_and_safety(
 
     preflight = preflight_restore(
         session,
-        ctx,
+        *ctx,
         filename,
         mode=RestoreMode.IN_PLACE,
         executor=executor,
@@ -440,7 +444,7 @@ def test_postgres_restore_roundtrip_and_safety(
     with pytest.raises(RuntimeError, match="schema differs"):
         preflight_restore(
             session,
-            ctx,
+            *ctx,
             filename,
             mode=RestoreMode.IN_PLACE,
             executor=executor,
@@ -453,7 +457,7 @@ def test_postgres_restore_roundtrip_and_safety(
             with pytest.raises(RuntimeError, match="schema differs"):
                 preflight_restore(
                     session,
-                    ctx,
+                    *ctx,
                     filename,
                     mode=RestoreMode.IN_PLACE,
                     executor=executor,
@@ -497,7 +501,7 @@ def test_postgres_restore_roundtrip_and_safety(
     with pytest.raises(RuntimeError, match="row counts"):
         preflight_restore(
             session,
-            ctx,
+            *ctx,
             filename,
             mode=RestoreMode.IN_PLACE,
             executor=executor,
@@ -516,7 +520,7 @@ def test_postgres_restore_roundtrip_and_safety(
     assert _widget_names(cluster.container, SOURCE_DB) == ["one", "changed"]
     preflight = preflight_restore(
         session,
-        ctx,
+        *ctx,
         filename,
         mode=RestoreMode.IN_PLACE,
         executor=executor,
@@ -524,7 +528,7 @@ def test_postgres_restore_roundtrip_and_safety(
     time.sleep(1.1)
     assert run_restore_container(
         session,
-        ctx,
+        *ctx,
         filename,
         apply=True,
         confirm=preflight.fingerprint,
@@ -539,14 +543,14 @@ def test_postgres_restore_roundtrip_and_safety(
     staged_ctx = _context(cluster, workdir, restore_db=RESTORE_DB)
     staged = preflight_restore(
         session,
-        staged_ctx,
+        *staged_ctx,
         filename,
         mode=RestoreMode.STAGED,
         executor=executor,
     )
     assert run_restore_container(
         session,
-        staged_ctx,
+        *staged_ctx,
         filename,
         apply=True,
         confirm=staged.fingerprint,
@@ -561,7 +565,7 @@ def test_postgres_restore_roundtrip_and_safety(
     with pytest.raises(RuntimeError, match="v1 backup has no schema fingerprint"):
         preflight_restore(
             session,
-            ctx,
+            *ctx,
             legacy_filename,
             mode=RestoreMode.IN_PLACE,
             executor=executor,
@@ -570,14 +574,14 @@ def test_postgres_restore_roundtrip_and_safety(
     legacy_ctx = _context(cluster, workdir, restore_db=LEGACY_DB)
     legacy_preflight = preflight_restore(
         session,
-        legacy_ctx,
+        *legacy_ctx,
         legacy_filename,
         mode=RestoreMode.STAGED,
         executor=executor,
     )
     assert run_restore_container(
         session,
-        legacy_ctx,
+        *legacy_ctx,
         legacy_filename,
         apply=True,
         confirm=legacy_preflight.fingerprint,
@@ -591,7 +595,7 @@ def test_postgres_restore_roundtrip_and_safety(
     prewrite_ctx = _context(cluster, workdir, restore_db=PREWRITE_DB)
     prewrite = preflight_restore(
         session,
-        prewrite_ctx,
+        *prewrite_ctx,
         filename,
         mode=RestoreMode.STAGED,
         executor=executor,
@@ -604,7 +608,7 @@ def test_postgres_restore_roundtrip_and_safety(
     with pytest.raises(RuntimeError, match="not empty"):
         perform_restore(
             session,
-            prewrite_ctx,
+            *prewrite_ctx,
             prewrite,
             executor=executor,
         )
@@ -613,7 +617,7 @@ def test_postgres_restore_roundtrip_and_safety(
     interrupt_ctx = _context(cluster, workdir, restore_db=INTERRUPT_DB)
     interrupt_preflight = preflight_restore(
         session,
-        interrupt_ctx,
+        *interrupt_ctx,
         filename,
         mode=RestoreMode.STAGED,
         executor=executor,
@@ -622,7 +626,7 @@ def test_postgres_restore_roundtrip_and_safety(
     with pytest.raises(RestoreOutcomeUnknownError) as caught:
         perform_restore(
             interrupted,
-            interrupt_ctx,
+            *interrupt_ctx,
             interrupt_preflight,
             executor=executor,
         )
@@ -636,7 +640,7 @@ def test_postgres_restore_roundtrip_and_safety(
     mutate_ctx = _context(cluster, workdir, restore_db=MUTATE_DB)
     mutate_preflight = preflight_restore(
         session,
-        mutate_ctx,
+        *mutate_ctx,
         filename,
         mode=RestoreMode.STAGED,
         executor=executor,
@@ -653,7 +657,7 @@ def test_postgres_restore_roundtrip_and_safety(
     with pytest.raises(RestoreOutcomeUnknownError) as caught:
         perform_restore(
             mutating,
-            mutate_ctx,
+            *mutate_ctx,
             mutate_preflight,
             executor=executor,
         )
@@ -665,7 +669,7 @@ def test_postgres_restore_roundtrip_and_safety(
     schema_mutate_ctx = _context(cluster, workdir, restore_db=SCHEMA_MUTATE_DB)
     schema_mutate_preflight = preflight_restore(
         session,
-        schema_mutate_ctx,
+        *schema_mutate_ctx,
         filename,
         mode=RestoreMode.STAGED,
         executor=executor,
@@ -683,7 +687,7 @@ def test_postgres_restore_roundtrip_and_safety(
     with pytest.raises(RestoreOutcomeUnknownError) as schema_caught:
         perform_restore(
             schema_mutating,
-            schema_mutate_ctx,
+            *schema_mutate_ctx,
             schema_mutate_preflight,
             executor=executor,
         )

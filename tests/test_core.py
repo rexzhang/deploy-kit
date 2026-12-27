@@ -20,14 +20,17 @@ from deploy_kit.config import (
     DEFAULT_CONTAINER_RESTART_POLICY,
     DEFAULT_PG_IMAGE,
     BuildConfigAbc,
+    ClickHouseConfigAbc,
     ContainerConfigAbc,
     DeliveryMode,
     DeployConfigAbc,
     DeployEnv,
+    DeploymentContext,
     EnvConfigAbc,
     EnvContainerConfigAbc,
     EnvContainerDeliveryConfigAbc,
     EnvSshConfigAbc,
+    PostgresConfigAbc,
     RegistryConfigAbc,
     WheelBuildConfigAbc,
     WheelConfigAbc,
@@ -185,7 +188,6 @@ image = "{IMAGE_NAME}"
 
 [container.build]
 base_image = "{BASE_IMAGE}"
-env = "rex"
 pull_base = "check"
 
 [container.build.build_args]
@@ -240,7 +242,6 @@ pip_timeout = {UPLOAD_TIMEOUT}
     assert project.container.registry is not None
     assert project.container.registry.host == REGISTRY_HOST
     assert project.container.build is not None
-    assert project.container.build.env == "rex"
     assert project.container.build.build_args == (("FOO", "bar"),)
     assert project.wheel.build.repo_dir == (tmp_path / "pkg").resolve()
     assert project.wheel.delivery.remote_dir == REMOTE_DIR
@@ -256,6 +257,60 @@ pip_timeout = {UPLOAD_TIMEOUT}
     assert env.containers[CONTAINER_KEY].env_vars == (("FOO", "1"),)
     assert env.wheel_build.dist_name == "override"
     assert env.wheel_delivery.pip_timeout == UPLOAD_TIMEOUT
+
+
+def test_config_loads_postgres_and_clickhouse_sections(tmp_path: Path) -> None:
+    path = _write_config(
+        tmp_path,
+        f"""
+[env.base]
+backups_dir_name = "snapshots"
+
+[env.base.postgres]
+image = "{PG_IMAGE}"
+keep_days = 7
+admin_database_uri = "postgresql://postgres:secret@db.example/app"
+restore_target_db = "app_restore"
+
+[env.base.clickhouse]
+backup_container_dir = "/data/backups"
+schema_timeout = 30.0
+
+[env.dev.postgres]
+keep_days = 14
+
+[env.dev.clickhouse]
+backup_timeout = 120.0
+""",
+    )
+    project = DeployConfig.from_toml(path, env=DEV_ENV)
+    env = project.get_env(DEV_ENV)
+    assert isinstance(env.postgres, PostgresConfigAbc)
+    assert isinstance(env.clickhouse, ClickHouseConfigAbc)
+    assert env.postgres.image == PG_IMAGE
+    assert (
+        env.postgres.admin_database_uri == "postgresql://postgres:secret@db.example/app"
+    )
+    assert env.postgres.restore_target_db == "app_restore"
+    assert env.backups_dir_name == "snapshots"
+    assert env.postgres.keep_days == 14
+    assert env.postgres.migration_table == "django_migrations"
+    assert env.clickhouse.backup_container_dir == "/data/backups"
+    assert env.clickhouse.schema_timeout == 30.0
+    assert env.clickhouse.backup_timeout == 120.0
+    assert env.clickhouse.restore_timeout == 7200.0
+
+
+def test_config_rejects_invalid_clickhouse_timeout(tmp_path: Path) -> None:
+    clickhouse_path = _write_config(
+        tmp_path,
+        """
+[env.dev.clickhouse]
+schema_timeout = -1
+""",
+    )
+    with pytest.raises(ConfigError, match=r"env\.dev\.clickhouse\.schema_timeout"):
+        DeployConfig.from_toml(clickhouse_path, env=DEV_ENV)
 
 
 def test_config_selected_env_skips_other_env_validation(tmp_path: Path) -> None:
@@ -328,7 +383,7 @@ def test_config_defaults_allow_missing_optional_sections(tmp_path: Path) -> None
     assert env.container_platform == DEFAULT_CONTAINER_PLATFORM
     assert env.container_restart_policy == DEFAULT_CONTAINER_RESTART_POLICY
     assert env.backups_path == ""
-    assert env.unit_dir == ""
+    assert env.backups_dir_name == "backups"
     assert isinstance(env.container_registry, RegistryConfig)
     assert env.container_delivery.mode is DeliveryMode.REGISTRY
     assert env.wheel_build.dist_name == ""
@@ -371,7 +426,6 @@ image = ""
 
 [container.build]
 base_image = ""
-env = ""
 
 [wheel.build]
 dist_name = ""
@@ -384,7 +438,6 @@ tmp_dir = ""
 
 [env.dev]
 workpath = ""
-unit_dir = ""
 web_publish = ""
 secret_token = ""
 """,
@@ -401,7 +454,6 @@ secret_token = ""
     assert project.wheel.build.repo_dir is None
     assert project.wheel.delivery.remote_dir == ""
     assert env.workpath == ""
-    assert env.unit_dir == ""
     assert env.web_publish == ""
     assert env.secret_token == ""
 
@@ -645,6 +697,13 @@ class FakeSsh(RecordingSession):
     pass
 
 
+def test_deployment_context_container_name() -> None:
+    context = DeploymentContext(app_name=IMAGE_NAME, env=DEV_ENV, workpath=WORKPATH)
+    assert context.container_name(CONTAINER_KEY) == (
+        f"{IMAGE_NAME}-{DEV_ENV}-{CONTAINER_KEY}"
+    )
+
+
 def test_config_exports_shared_image_defaults() -> None:
     assert DEFAULT_BASE_IMAGE == BASE_IMAGE
     assert DEFAULT_PG_IMAGE == PG_IMAGE
@@ -801,6 +860,46 @@ def test_project_runner_helpers_delegate_to_executor() -> None:
         PIP_TIMEOUT,
         True,
     )
+
+
+def test_say_it_redacts_and_skips_voice_under_pytest(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import deploy_kit.execution as execution
+
+    calls: list[object] = []
+    monkeypatch.setattr(
+        execution.subprocess,
+        "run",
+        lambda *args, **kwargs: calls.append((args, kwargs)),
+    )
+    execution.say_it(f"uri={URI}")
+    assert capsys.readouterr().out == f"uri={redact_secrets(URI)}\n"
+    assert calls == []
+
+
+def test_say_it_speaks_outside_pytest(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import deploy_kit.execution as execution
+
+    calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    class FakeSys:
+        modules: dict[str, object] = {}
+
+    monkeypatch.setattr(execution, "sys", FakeSys())
+    monkeypatch.setattr(
+        execution.subprocess,
+        "run",
+        lambda *args, **kwargs: calls.append((args, kwargs)),
+    )
+    execution.say_it(f"uri={URI}")
+    message = f"say uri={redact_secrets(URI)}"
+    assert capsys.readouterr().out == f"uri={redact_secrets(URI)}\n"
+    assert calls == [((message,), {"shell": True, "check": False})]
 
 
 class FakeRegistry:

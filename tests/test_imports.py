@@ -86,6 +86,18 @@ def test_installed_package_and_marker_are_non_empty() -> None:
     assert (PACKAGE_ROOT / "py.typed").stat().st_size >= 0
 
 
+CONVENTIONS_MARKER = "ConfigAbc"
+CONVENTIONS_VERSION_MARKER = "跨版本"
+
+
+def test_packaged_conventions_are_readable() -> None:
+    from deploy_kit import read_conventions
+
+    text = read_conventions()
+    assert CONVENTIONS_MARKER in text
+    assert CONVENTIONS_VERSION_MARKER in text
+
+
 def test_installed_metadata_matches_runtime_version() -> None:
     assert deploy_kit.__version__ == EXPECTED_VERSION
     assert importlib.metadata.version("deploy-kit") == EXPECTED_VERSION

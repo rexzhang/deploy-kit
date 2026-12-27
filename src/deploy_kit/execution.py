@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+import sys
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,6 +22,7 @@ __all__ = [
     "run_local",
     "run_local_warn",
     "run_warn",
+    "say_it",
 ]
 
 _URI_CREDENTIALS_RE = re.compile(
@@ -36,6 +38,15 @@ def redact_secrets(text: str, *, secrets: Iterable[str] = ()) -> str:
         result = result.replace(secret, "***")
     result = _URI_CREDENTIALS_RE.sub(r"\g<prefix>:***@", result)
     return _PGPASSWORD_RE.sub(r"\g<prefix>***", result)
+
+
+def say_it(message: str) -> None:
+    """Print a redacted milestone and speak it outside pytest."""
+    message = redact_secrets(message)
+    print(message)
+    if "pytest" in sys.modules:
+        return
+    subprocess.run(f"say {message}", shell=True, check=False)
 
 
 class Executor(Protocol):

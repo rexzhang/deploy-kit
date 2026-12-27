@@ -14,7 +14,7 @@ dependencies = ["asyncssh~=2.24.2", "dataclass-wizard~=1.0.0"]
 where = ["src"]
 
 [tool.setuptools.package-data]
-deploy_kit = ["py.typed"]
+deploy_kit = ["py.typed", "CONVENTIONS.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

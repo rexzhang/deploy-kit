@@ -13,15 +13,17 @@ from deploy_kit import postgres as postgres_module
 from deploy_kit.config import (
     DEFAULT_CONTAINER_ENV_FILE,
     DEFAULT_CONTAINER_NETWORK,
+    DeploymentContext,
+    PostgresConfigAbc,
 )
 from deploy_kit.errors import CommandError, RestoreOutcomeUnknownError, SshTimeoutError
 from deploy_kit.postgres import (
     DatabaseCredentials,
     DatabaseIdentity,
-    PostgresConfig,
     RestoreMode,
     RestorePreflight,
     _backup_dir_expr,
+    _ensure_containers_stopped,
     _env_file_expr,
     _verify_restored_database,
     backup_dir_prelude,
@@ -111,19 +113,30 @@ EXTRA_LIBPQ_PARAMS = {
 }
 
 
-def _context(**overrides: object) -> PostgresConfig:
+def _context(**overrides: object) -> PostgresConfigAbc:
+    values: dict[str, object] = {
+        "image": PG_IMAGE,
+        "admin_database_uri": ADMIN_DATABASE_URI,
+        "restore_target_db": RESTORE_TARGET_DB,
+    }
+    values.update(overrides)
+    return PostgresConfigAbc(**values)  # type: ignore[arg-type]
+
+
+def _deployment(**overrides: object) -> DeploymentContext:
     values: dict[str, object] = {
         "app_name": APP_NAME,
         "env": ENV_NAME,
         "workpath": WORKPATH,
-        "pg_image": PG_IMAGE,
         "network": NETWORK,
-        "admin_database_uri": ADMIN_DATABASE_URI,
-        "restore_target_db": RESTORE_TARGET_DB,
+        "env_file": DEFAULT_CONTAINER_ENV_FILE,
         "application_containers": APPLICATION_CONTAINERS,
     }
     values.update(overrides)
-    return PostgresConfig(**values)  # type: ignore[arg-type]
+    return DeploymentContext(**values)  # type: ignore[arg-type]
+
+
+DEFAULT_DEPLOYMENT = _deployment()
 
 
 def test_parse_database_uri() -> None:
@@ -134,54 +147,74 @@ def test_parse_database_uri() -> None:
         parse_database_uri("sqlite://db.sqlite3")
 
 
-def test_context_validation_and_container_name() -> None:
-    ctx = _context()
-    assert ctx.container_name("backup") == f"{APP_NAME}-{ENV_NAME}-backup"
-    assert ctx.migration_table == MIGRATION_TABLE
-    assert ctx.backups_dir_name == BACKUPS_DIR_NAME
+def test_deployment_context_and_container_name() -> None:
+    deployment = _deployment()
+    assert deployment.container_name("backup") == f"{APP_NAME}-{ENV_NAME}-backup"
     with pytest.raises(RuntimeError, match="application_containers"):
-        _context(application_containers=())
+        _ensure_containers_stopped(
+            object(), _deployment(application_containers=()), executor=object()
+        )
     with pytest.raises(RuntimeError, match="admin_database_uri"):
         require_admin_database_uri(_context(admin_database_uri=""))
 
 
-def test_postgres_config_uses_shared_defaults() -> None:
-    ctx = PostgresConfig(
+def test_postgres_and_deployment_config_use_shared_defaults() -> None:
+    config = PostgresConfigAbc(
+        image=PG_IMAGE,
+        admin_database_uri=ADMIN_DATABASE_URI,
+    )
+    deployment = DeploymentContext(
         app_name=APP_NAME,
         env=ENV_NAME,
         workpath=WORKPATH,
-        pg_image=PG_IMAGE,
-        admin_database_uri=ADMIN_DATABASE_URI,
-        application_containers=APPLICATION_CONTAINERS,
     )
-    assert ctx.network == DEFAULT_CONTAINER_NETWORK
-    assert ctx.env_file == DEFAULT_CONTAINER_ENV_FILE
-    assert ctx.restore_target_db == ""
-    assert ctx.backups_path == ""
+    assert config.migration_table == MIGRATION_TABLE
+    assert config.keep_days == 10
+    assert config.restore_target_db == ""
+    assert deployment.network == DEFAULT_CONTAINER_NETWORK
+    assert deployment.env_file == DEFAULT_CONTAINER_ENV_FILE
+    assert deployment.backups_path == ""
+    assert deployment.backups_dir_name == BACKUPS_DIR_NAME
 
 
 def test_backup_dir_prelude_uses_configured_path() -> None:
-    custom = _context(backups_path=CUSTOM_BACKUP_PATH)
+    custom = _deployment(backups_path=CUSTOM_BACKUP_PATH)
     assert f"backup_dir={CUSTOM_BACKUP_PATH}" in backup_dir_prelude(custom)
-    relative = _context(backups_path="snapshots/pg")
+    relative = _deployment(backups_path="snapshots/pg")
     assert 'backup_dir="$work"/snapshots/pg' in backup_dir_prelude(relative)
-    default = _context()
+    default = _deployment()
     assert f'backup_dir="$work"/{BACKUPS_DIR_NAME}' in backup_dir_prelude(default)
 
 
 def test_psql_query_command_uses_context() -> None:
     ctx = _context()
+    deployment = _deployment()
     creds = DatabaseCredentials(DB_HOST, DB_PORT, DB_USER, DB_PASSWORD, DB_NAME)
-    command = psql_query_command(ctx, creds, "SELECT 1")
+    command = psql_query_command(ctx, deployment, creds, "SELECT 1")
     assert f"--name {APP_NAME}-{ENV_NAME}-psql" in command
     assert f"PGPASSWORD={DB_PASSWORD}" in command
     assert PG_IMAGE in command
     assert "SELECT 1" in command
 
 
+def test_psql_query_command_uses_explicit_empty_deployment() -> None:
+    ctx = _context()
+    deployment = _deployment(
+        application_containers=(),
+        env_file="",
+        network="",
+    )
+    creds = DatabaseCredentials(DB_HOST, DB_PORT, DB_USER, DB_PASSWORD, DB_NAME)
+    command = psql_query_command(ctx, deployment, creds, "SELECT 1")
+    assert f"--name {APP_NAME}-{ENV_NAME}-psql" in command
+    tokens = shlex.split(command)
+    assert tokens[tokens.index("--network") + 1] == ""
+
+
 def test_backup_prune_cmd_targets_env_pattern() -> None:
     ctx = _context(keep_days=30)
-    command = backup_prune_cmd(ctx)
+    deployment = _deployment()
+    command = backup_prune_cmd(ctx, deployment)
     assert f"-name '{APP_NAME}-{ENV_NAME}-*.dump'" in command
     assert "-mtime +30" in command
     assert "-maxdepth 1" in command
@@ -192,8 +225,9 @@ def test_backup_prune_cmd_targets_env_pattern() -> None:
 
 
 def test_backup_prune_cmd_quotes_backups_dir_name() -> None:
-    ctx = _context(backups_dir_name="db backups")
-    command = backup_prune_cmd(ctx)
+    ctx = _context()
+    deployment = _deployment(backups_dir_name="db backups")
+    command = backup_prune_cmd(ctx, deployment)
     assert "backup_dir=\"$work\"/'db backups'" in command
     assert 'find "$backup_dir"' in command
 
@@ -289,10 +323,12 @@ def test_parse_v2_manifest_requires_schema_digest() -> None:
 
 
 def test_context_supports_explicit_env_and_backup_paths() -> None:
-    ctx = _context(env_file="/etc/bmp/app.env", backups_path="/srv/backups/pg")
-    assert _env_file_expr(ctx) == "/etc/bmp/app.env"
-    assert _backup_dir_expr(ctx) == "/srv/backups/pg"
-    relative = _context(env_file="config/app.env", backups_path="snapshots/pg")
+    deployment = _deployment(
+        env_file="/etc/bmp/app.env", backups_path="/srv/backups/pg"
+    )
+    assert _env_file_expr(deployment) == "/etc/bmp/app.env"
+    assert _backup_dir_expr(deployment) == "/srv/backups/pg"
+    relative = _deployment(env_file="config/app.env", backups_path="snapshots/pg")
     assert _env_file_expr(relative) == '"$work"/config/app.env'
     assert _backup_dir_expr(relative) == '"$work"/snapshots/pg'
 
@@ -369,7 +405,7 @@ def test_parse_database_uri_preserves_libpq_and_ignores_django_options() -> None
     assert TARGET_PASSWORD not in rendered
     assert ADMIN_PASSWORD not in rendered
     assert PARAM_OPTIONS not in rendered
-    command = psql_query_command(_context(), creds, "SELECT 1")
+    command = psql_query_command(_context(), DEFAULT_DEPLOYMENT, creds, "SELECT 1")
     tokens = shlex.split(command)
     conninfo = tokens[tokens.index("-d") + 1]
     assert "sslmode='require'" in conninfo
@@ -386,7 +422,7 @@ def test_parse_database_uri_accepts_current_libpq_parameter_names() -> None:
     creds = parse_database_uri(uri)
     assert creds.libpq_params == tuple(EXTRA_LIBPQ_PARAMS.items())
     assert SECRET_PARAM_VALUE not in repr(creds)
-    command = psql_query_command(_context(), creds, "SELECT 1")
+    command = psql_query_command(_context(), DEFAULT_DEPLOYMENT, creds, "SELECT 1")
     tokens = shlex.split(command)
     conninfo = tokens[tokens.index("-d") + 1]
     assert "ssl_min_protocol_version='TLSv1.2'" in conninfo
@@ -410,7 +446,8 @@ def test_postgres_config_hides_admin_uri_from_repr() -> None:
 def test_load_remote_backup_mounts_configured_backup_path(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    ctx = _context(backups_path=CUSTOM_BACKUP_PATH)
+    ctx = _context()
+    deployment = _deployment(backups_path=CUSTOM_BACKUP_PATH)
     manifest, manifest_text = _v2_manifest()
     toc = "\n".join(
         [
@@ -426,6 +463,7 @@ def test_load_remote_backup_mounts_configured_backup_path(
     loaded = load_remote_backup(
         object(),  # type: ignore[arg-type]
         ctx,
+        deployment,
         BACKUP_FILENAME,
         executor=executor,  # type: ignore[arg-type]
     )
@@ -440,7 +478,8 @@ def test_load_remote_backup_mounts_configured_backup_path(
 def test_preflight_rejects_live_row_count_difference(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    ctx = _context(backups_path=CUSTOM_BACKUP_PATH)
+    ctx = _context()
+    deployment = _deployment(backups_path=CUSTOM_BACKUP_PATH)
     manifest, text = _v2_manifest()
     admin = DatabaseCredentials(DB_HOST, DB_PORT, ADMIN_USER, ADMIN_PASSWORD, DB_NAME)
     app = DatabaseCredentials(DB_HOST, DB_PORT, DB_USER, DB_PASSWORD, DB_NAME)
@@ -490,6 +529,7 @@ def test_preflight_rejects_live_row_count_difference(
         preflight_restore(
             object(),  # type: ignore[arg-type]
             ctx,
+            deployment,
             BACKUP_FILENAME,
             mode=RestoreMode.IN_PLACE,
             executor=object(),  # type: ignore[arg-type]
@@ -511,6 +551,7 @@ def test_perform_restore_rejects_state_change_before_write(
         perform_restore(
             object(),  # type: ignore[arg-type]
             ctx,
+            DEFAULT_DEPLOYMENT,
             preflight,
             executor=executor,  # type: ignore[arg-type]
         )
@@ -531,6 +572,7 @@ def test_perform_restore_preparation_failure_is_not_unknown(
         perform_restore(
             object(),  # type: ignore[arg-type]
             ctx,
+            DEFAULT_DEPLOYMENT,
             preflight,
             executor=executor,  # type: ignore[arg-type]
         )
@@ -555,6 +597,7 @@ def test_perform_restore_unknown_result_preserves_safe_context(
             perform_restore(
                 object(),  # type: ignore[arg-type]
                 ctx,
+                DEFAULT_DEPLOYMENT,
                 preflight,
                 executor=executor,  # type: ignore[arg-type]
             )
@@ -588,6 +631,7 @@ def test_perform_restore_post_verification_failure_is_unknown(
         perform_restore(
             object(),  # type: ignore[arg-type]
             ctx,
+            DEFAULT_DEPLOYMENT,
             preflight,
             executor=executor,  # type: ignore[arg-type]
         )
@@ -630,6 +674,7 @@ def test_restored_database_verification_checks_full_state(
         _verify_restored_database(
             object(),  # type: ignore[arg-type]
             ctx,
+            DEFAULT_DEPLOYMENT,
             preflight,
             executor=object(),  # type: ignore[arg-type]
         )
@@ -639,6 +684,7 @@ def test_restored_database_verification_checks_full_state(
     _verify_restored_database(
         object(),  # type: ignore[arg-type]
         ctx,
+        DEFAULT_DEPLOYMENT,
         matching,
         executor=object(),  # type: ignore[arg-type]
     )
@@ -648,7 +694,8 @@ def test_restored_database_verification_checks_full_state(
 def test_backup_protection_can_skip_retention_pruning(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    ctx = _context(backups_path=CUSTOM_BACKUP_PATH)
+    ctx = _context()
+    deployment = _deployment(backups_path=CUSTOM_BACKUP_PATH)
     admin = DatabaseCredentials(DB_HOST, DB_PORT, ADMIN_USER, ADMIN_PASSWORD, DB_NAME)
     app = DatabaseCredentials(DB_HOST, DB_PORT, DB_USER, DB_PASSWORD, DB_NAME)
     identity = DatabaseIdentity(
@@ -674,6 +721,7 @@ def test_backup_protection_can_skip_retention_pruning(
     run_backup_container(
         object(),  # type: ignore[arg-type]
         ctx,
+        deployment,
         executor=protected,  # type: ignore[arg-type]
         prune=False,
     )
@@ -682,11 +730,12 @@ def test_backup_protection_can_skip_retention_pruning(
     run_backup_container(
         object(),  # type: ignore[arg-type]
         ctx,
+        deployment,
         executor=pruned,  # type: ignore[arg-type]
         prune=True,
     )
     assert len(pruned.commands) == 2
-    assert pruned.commands[1] == backup_prune_cmd(ctx)
+    assert pruned.commands[1] == backup_prune_cmd(ctx, deployment)
 
 
 def test_schema_fingerprint_hashes_canonical_object_definitions() -> None:
@@ -695,12 +744,14 @@ def test_schema_fingerprint_hashes_canonical_object_definitions() -> None:
     first = schema_fingerprint(
         object(),
         _context(),
+        DEFAULT_DEPLOYMENT,
         creds,
         executor=executor,
     )
     second = schema_fingerprint(
         object(),
         _context(),
+        DEFAULT_DEPLOYMENT,
         creds,
         executor=executor,
     )
@@ -729,6 +780,7 @@ def test_fetch_fresh_target_objects_parses_and_rejects_invalid_output() -> None:
     assert postgres_module._fetch_fresh_target_objects(
         object(),  # type: ignore[arg-type]
         _context(),
+        DEFAULT_DEPLOYMENT,
         creds,
         executor=executor,  # type: ignore[arg-type]
     ) == sorted(object_rows)
@@ -738,6 +790,7 @@ def test_fetch_fresh_target_objects_parses_and_rejects_invalid_output() -> None:
             postgres_module._fetch_fresh_target_objects(
                 object(),  # type: ignore[arg-type]
                 _context(),
+                DEFAULT_DEPLOYMENT,
                 creds,
                 executor=FakeExecutor(bad_output),  # type: ignore[arg-type]
             )
@@ -762,6 +815,7 @@ def test_perform_restore_rejects_changed_fresh_target_before_write(
         perform_restore(
             object(),  # type: ignore[arg-type]
             ctx,
+            DEFAULT_DEPLOYMENT,
             preflight,
             executor=executor,  # type: ignore[arg-type]
         )
@@ -797,6 +851,7 @@ def test_run_restore_container_fresh_target_confirm_and_callbacks(
         run_restore_container(
             object(),  # type: ignore[arg-type]
             ctx,
+            DEFAULT_DEPLOYMENT,
             BACKUP_FILENAME,
             apply=True,
             mode=RestoreMode.FRESH_TARGET,
@@ -806,6 +861,7 @@ def test_run_restore_container_fresh_target_confirm_and_callbacks(
         run_restore_container(
             object(),  # type: ignore[arg-type]
             ctx,
+            DEFAULT_DEPLOYMENT,
             BACKUP_FILENAME,
             apply=True,
             confirm="b" * 64,
@@ -815,6 +871,7 @@ def test_run_restore_container_fresh_target_confirm_and_callbacks(
     assert run_restore_container(
         object(),  # type: ignore[arg-type]
         ctx,
+        DEFAULT_DEPLOYMENT,
         BACKUP_FILENAME,
         apply=True,
         confirm="a" * 64,
@@ -941,10 +998,10 @@ class TransferExecutor:
         raise AssertionError(command)
 
 
-def _remote_backup_setup(tmp_path: Path) -> tuple[Path, PostgresConfig]:
+def _remote_backup_setup(tmp_path: Path) -> tuple[Path, DeploymentContext]:
     remote_dir = tmp_path / "remote"
     remote_dir.mkdir()
-    return remote_dir, _context(backups_path=str(remote_dir))
+    return remote_dir, _deployment(backups_path=str(remote_dir))
 
 
 def test_download_remote_backup_saves_archive_and_manifest(

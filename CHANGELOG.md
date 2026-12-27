@@ -18,6 +18,10 @@
     - refactor(config)!: move TOML loading into DeployConfigAbc
         - Replace module-level load_config with DeployConfigAbc.from_toml and remove the old export without a compatibility wrapper
         - Add active environment, registry and image properties and move ImageRef into deploy_kit.config while keeping docker and registry exports
+    - refactor(config)!: separate database config from deployment context
+        - Remove DbConfigAbc, BuildConfigAbc.env and EnvConfigAbc.use_sudo/unit_dir; move backups_dir_name to EnvConfigAbc and command timeouts out of PostgresConfigAbc
+        - Remove runtime PostgresConfig; PostgreSQL helpers accept PostgresConfigAbc plus DeploymentContext for project, environment, container and backup context
+        - Add DeploymentContext with container_name and shared backup directory settings
 - Features:
     - feat(config): add shared DeployEnv enum
         - Define local, dev, test, uat and prd envs for shared CLI env selection
@@ -32,6 +36,12 @@
         - Add run_local, run_local_warn, run_checked, run_warn and remote_output accepting Executor and SshSession protocols with keyword-only executor
     - feat(config): export shared base and PostgreSQL image defaults
         - Export DEFAULT_BASE_IMAGE and DEFAULT_PG_IMAGE from deploy_kit.config for consumer configuration defaults
+    - feat(config): add PostgreSQL and ClickHouse config bases
+        - Add PostgresConfigAbc and ClickHouseConfigAbc as nested env configuration tables with shared defaults and positive timeout validation
+    - feat(package): expose bundled cross-project conventions
+        - Bundle CONVENTIONS.md in the package and read it through deploy_kit.read_conventions for consuming projects
+    - feat(execution): add say_it milestone helper
+        - Move the redacted print and macOS say helper from eve-map-online into deploy_kit.execution, skipping speech under pytest
 - Docs:
     - docs: add AGENTS.md repository conventions
         - Document module boundaries, verification commands, protocol contracts and implementation invariants for AI coding agents

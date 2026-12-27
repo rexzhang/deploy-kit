@@ -35,6 +35,7 @@ from deploy_kit.ssh import SshTarget, parse_ssh_jump
 
 __all__ = [
     "BuildConfigAbc",
+    "ClickHouseConfigAbc",
     "Compressor",
     "DEFAULT_BASE_IMAGE",
     "DEFAULT_CONTAINER_ENV_FILE",
@@ -44,7 +45,7 @@ __all__ = [
     "DEFAULT_HEALTHCHECK_OPTIONS",
     "DEFAULT_PG_IMAGE",
     "ContainerConfigAbc",
-    "DbConfigAbc",
+    "DeploymentContext",
     "DeliveryMode",
     "DeployConfigAbc",
     "DeployEnv",
@@ -53,6 +54,7 @@ __all__ = [
     "EnvContainerDeliveryConfigAbc",
     "EnvSshConfigAbc",
     "ImageRef",
+    "PostgresConfigAbc",
     "RegistryConfigAbc",
     "WheelBuildConfigAbc",
     "WheelConfigAbc",
@@ -155,7 +157,6 @@ class ImageRef:
 @dataclass(frozen=True, slots=True)
 class BuildConfigAbc:
     base_image: str = ""
-    env: str = ""
     platform: str = DEFAULT_CONTAINER_PLATFORM
     build_args: tuple[tuple[str, str], ...] = ()
     pull_base: str = field(default="warn", metadata={"choices": _PULL_POLICIES})
@@ -173,8 +174,35 @@ class BuildConfigAbc:
 
 
 @dataclass(frozen=True, slots=True)
-class DbConfigAbc:
+class PostgresConfigAbc:
+    image: str = DEFAULT_PG_IMAGE
+    admin_database_uri: str = field(default="", repr=False)
+    restore_target_db: str = ""
     keep_days: int = 10
+    migration_table: str = "django_migrations"
+
+
+@dataclass(frozen=True, slots=True)
+class ClickHouseConfigAbc:
+    backup_container_dir: str = "/backups"
+    schema_timeout: float = field(default=600.0, metadata={"positive": True})
+    backup_timeout: float = field(default=7200.0, metadata={"positive": True})
+    restore_timeout: float = field(default=7200.0, metadata={"positive": True})
+
+
+@dataclass(frozen=True, slots=True)
+class DeploymentContext:
+    app_name: str
+    env: str
+    workpath: str
+    network: str = DEFAULT_CONTAINER_NETWORK
+    env_file: str = DEFAULT_CONTAINER_ENV_FILE
+    application_containers: tuple[str, ...] = ()
+    backups_path: str = ""
+    backups_dir_name: str = "backups"
+
+    def container_name(self, role: str) -> str:
+        return f"{self.app_name}-{self.env}-{role}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -295,6 +323,7 @@ class EnvConfigAbc(Generic[_TContainer]):
     container_platform: str = DEFAULT_CONTAINER_PLATFORM
     container_restart_policy: str = DEFAULT_CONTAINER_RESTART_POLICY
     backups_path: str = ""
+    backups_dir_name: str = "backups"
     container_registry: RegistryConfigAbc = field(default_factory=RegistryConfigAbc)
     container_delivery: EnvContainerDeliveryConfigAbc = field(
         default_factory=EnvContainerDeliveryConfigAbc
@@ -303,10 +332,10 @@ class EnvConfigAbc(Generic[_TContainer]):
         default_factory=WheelDeliveryConfigAbc
     )
     wheel_build: WheelBuildConfigAbc = field(default_factory=WheelBuildConfigAbc)
+    postgres: PostgresConfigAbc = field(default_factory=PostgresConfigAbc)
+    clickhouse: ClickHouseConfigAbc = field(default_factory=ClickHouseConfigAbc)
     containers: dict[str, _TContainer] = field(default_factory=dict)
     post_deploy_commands: tuple[str, ...] = ()
-    use_sudo: bool = False
-    unit_dir: str = ""
 
     def to_ssh_target(self) -> SshTarget | None:
         ssh = self.ssh
