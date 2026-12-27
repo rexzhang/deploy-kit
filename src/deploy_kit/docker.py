@@ -460,29 +460,37 @@ def _start_local_process(
     return process
 
 
+def _wait_or_terminate(proc: subprocess.Popen[bytes]) -> None:
+    try:
+        proc.wait(timeout=10)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        proc.terminate()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=10)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=10)
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+
+
 def _finish_local_process(process: _LocalProcess) -> None:
     proc = process.proc
     try:
         _close_stream(cast(BinaryIO | None, proc.stdout))
         if proc.poll() is None:
-            try:
-                proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
-                try:
-                    proc.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    try:
-                        proc.kill()
-                    except OSError:
-                        pass
-                    try:
-                        proc.wait(timeout=10)
-                    except (subprocess.TimeoutExpired, OSError):
-                        pass
+            _wait_or_terminate(proc)
     finally:
         thread = process.drain
         if thread is not None:

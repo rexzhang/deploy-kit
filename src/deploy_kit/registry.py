@@ -26,6 +26,19 @@ _MANIFEST_TYPES = ", ".join(
     ]
 )
 _NEXT_LINK_RE = re.compile(r"<([^>]+)>;\s*rel=\"?next\"?")
+_HTTP_ERROR_MESSAGES = {
+    401: "registry authentication failed",
+    404: "registry resource not found",
+    405: "registry does not allow manifest deletion",
+}
+
+
+def _next_page_path(next_url: str, base: str) -> str:
+    if next_url.startswith(base):
+        return next_url[len(base) :]
+    if next_url.startswith("https://"):
+        return next_url[7:]
+    return next_url
 
 
 class RegistryV2Client:
@@ -90,14 +103,9 @@ class RegistryV2Client:
                 }
                 return body, headers
         except urllib.error.HTTPError as exc:
-            if exc.code == 401:
-                raise RegistryError("registry authentication failed") from None
-            if exc.code == 404:
-                raise RegistryError("registry resource not found") from None
-            if exc.code == 405:
-                raise RegistryError(
-                    "registry does not allow manifest deletion"
-                ) from None
+            message = _HTTP_ERROR_MESSAGES.get(exc.code)
+            if message is not None:
+                raise RegistryError(message) from None
             raise RegistryError(f"registry request failed (HTTP {exc.code})") from None
         except (urllib.error.URLError, TimeoutError, OSError):
             raise RegistryError("registry transport failed") from None
@@ -120,13 +128,7 @@ class RegistryV2Client:
             link = headers.get("link", "")
             match = _NEXT_LINK_RE.search(link)
             if match:
-                next_url = match.group(1)
-                prefix = self._base
-                page = (
-                    next_url[len(prefix) :]
-                    if next_url.startswith(prefix)
-                    else next_url[7:] if next_url.startswith("https://") else next_url
-                )
+                page = _next_page_path(match.group(1), self._base)
             else:
                 page = None
         return tags

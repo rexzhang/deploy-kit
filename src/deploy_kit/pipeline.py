@@ -218,10 +218,10 @@ def _execute_env_command(
     config: EnvConfigAbc[Any],
     rendered: str,
     *,
+    behaviour: _DeliveryBehaviour,
     executor: Executor,
     conn: SshSession | None,
 ) -> None:
-    behaviour = _delivery_behaviour(config)
     if behaviour.is_local:
         local_cwd = executor.cwd
         if config.workpath:
@@ -274,6 +274,7 @@ def deploy_env(
             _execute_env_command(
                 plan.config,
                 plan.restart_command,
+                behaviour=plan.behaviour,
                 executor=executor,
                 conn=connection,
             )
@@ -291,6 +292,7 @@ def deploy_env(
             _execute_env_command(
                 plan.config,
                 command,
+                behaviour=plan.behaviour,
                 executor=executor,
                 conn=connection,
             )

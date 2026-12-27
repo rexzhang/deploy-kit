@@ -32,6 +32,7 @@ __all__ = [
 ]
 
 _T = TypeVar("_T")
+_INVALID_JUMP_VALUE = "invalid jump value; expected user@host[:port]"
 
 
 class SshSession(Protocol):
@@ -114,20 +115,20 @@ class SshTarget:
 def _parse_jump_value(value: str) -> tuple[str, str, int]:
     user, separator, hop = value.rpartition("@")
     if not separator or not user or not hop:
-        raise SshConnectError("invalid jump value; expected user@host[:port]")
+        raise SshConnectError(_INVALID_JUMP_VALUE)
     if hop.startswith("["):
         host, close, suffix = hop[1:].partition("]")
         if not close or not host or (suffix and not suffix.startswith(":")):
-            raise SshConnectError("invalid jump value; expected user@host[:port]")
+            raise SshConnectError(_INVALID_JUMP_VALUE)
         port_text = suffix[1:] if suffix else "22"
     else:
         host, separator, port_text = hop.partition(":")
         if not host or (separator and not port_text):
-            raise SshConnectError("invalid jump value; expected user@host[:port]")
+            raise SshConnectError(_INVALID_JUMP_VALUE)
         if not separator:
             port_text = "22"
     if not port_text.isdigit():
-        raise SshConnectError("invalid jump value; expected user@host[:port]")
+        raise SshConnectError(_INVALID_JUMP_VALUE)
     port = int(port_text)
     if not 0 < port < 65536:
         raise SshConnectError("invalid jump value; port out of range")
@@ -341,16 +342,12 @@ class SshConnection:
                 for command in commands
             ]
             try:
-                pending: set[asyncio.Task[RunResult]] = set(tasks)
-                while pending:
-                    done, pending = await asyncio.wait(
-                        pending, return_when=asyncio.FIRST_EXCEPTION
-                    )
-                    for task in tasks:
-                        if task in done and not task.cancelled():
-                            error = task.exception()
-                            if error is not None:
-                                raise error
+                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+                for task in tasks:
+                    if task in done and not task.cancelled():
+                        error = task.exception()
+                        if error is not None:
+                            raise error
                 return [task.result() for task in tasks]
             except BaseException:
                 for task in tasks:

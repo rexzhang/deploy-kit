@@ -479,6 +479,13 @@ SELECT jsonb_build_object(
 """
 
 
+def _fingerprint(payload: object) -> str:
+    encoded = json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def schema_fingerprint(
     conn: SshSession,
     ctx: PostgresConfigAbc,
@@ -493,13 +500,9 @@ def schema_fingerprint(
         timeout=120.0,
     ).strip()
     try:
-        payload = json.loads(output)
-        canonical = json.dumps(
-            payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-        ).encode("utf-8")
+        return _fingerprint(json.loads(output))
     except (json.JSONDecodeError, TypeError, ValueError):
         raise RuntimeError("could not read PostgreSQL schema fingerprint") from None
-    return hashlib.sha256(canonical).hexdigest()
 
 
 def validate_backup_filename(filename: str) -> str:
@@ -907,6 +910,149 @@ def _fetch_database_metadata(
     return tables, tuple(migrations)
 
 
+def _require_restore_target_ready(
+    conn: SshSession,
+    ctx: PostgresConfigAbc,
+    deployment: DeploymentContext,
+    creds: DatabaseCredentials,
+    *,
+    executor: Executor,
+) -> None:
+    schema_ok = _query_scalar(
+        conn,
+        ctx,
+        deployment,
+        creds,
+        "SELECT has_schema_privilege(current_user, current_schema(), 'CREATE')",
+        executor=executor,
+    )
+    if schema_ok not in ("t", "true", "1"):
+        raise RuntimeError("restore connection lacks CREATE privilege on target schema")
+    session_count = int(
+        _query_scalar(
+            conn,
+            ctx,
+            deployment,
+            creds,
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+            "AND pid <> pg_backend_pid() AND backend_type = 'client backend'",
+            executor=executor,
+        )
+    )
+    if session_count > 0:
+        raise RuntimeError(
+            "target database still has active client/PgBouncer sessions; "
+            "drain them before restore"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _RestoreTargetState:
+    target_identity: DatabaseIdentity
+    target_creds: DatabaseCredentials
+    target_dbname: str
+    live_tables: dict[str, int]
+    live_migrations: tuple[tuple[str, str], ...]
+    live_schema_sha256: str | None
+
+
+def _preflight_in_place_target(
+    conn: SshSession,
+    ctx: PostgresConfigAbc,
+    deployment: DeploymentContext,
+    manifest: BackupManifest,
+    admin_creds: DatabaseCredentials,
+    admin_identity: DatabaseIdentity,
+    *,
+    executor: Executor,
+) -> _RestoreTargetState:
+    if manifest.schema_sha256 is None:
+        raise RuntimeError(
+            "in-place restore refused: v1 backup has no schema fingerprint; restore to a new database"
+        )
+    live_schema_state = schema_fingerprint(
+        conn, ctx, deployment, admin_creds, executor=executor
+    )
+    if live_schema_state != manifest.schema_sha256:
+        raise RuntimeError(
+            "in-place restore refused: live database schema differs from backup"
+        )
+    live_tables, live_migrations = _fetch_database_metadata(
+        conn, ctx, deployment, admin_creds, executor=executor
+    )
+    if live_tables != manifest.tables:
+        raise RuntimeError(
+            "in-place restore refused: live table row counts differ from backup archive"
+        )
+    if tuple(sorted(live_migrations)) != tuple(sorted(manifest.migrations)):
+        raise RuntimeError(
+            f"in-place restore refused: live {ctx.migration_table} ledger differs from backup"
+        )
+    return _RestoreTargetState(
+        target_identity=admin_identity,
+        target_creds=admin_creds,
+        target_dbname=manifest.database,
+        live_tables=live_tables,
+        live_migrations=tuple(sorted(live_migrations)),
+        live_schema_sha256=live_schema_state,
+    )
+
+
+def _preflight_staged_target(
+    conn: SshSession,
+    ctx: PostgresConfigAbc,
+    deployment: DeploymentContext,
+    manifest: BackupManifest,
+    admin_creds: DatabaseCredentials,
+    admin_identity: DatabaseIdentity,
+    *,
+    executor: Executor,
+) -> _RestoreTargetState:
+    if not ctx.restore_target_db:
+        raise RuntimeError("staged restore requires restore_target_db in deploy.toml")
+    target_dbname = ctx.restore_target_db
+    target_creds = replace(admin_creds, dbname=target_dbname)
+    target_identity = _query_identity(
+        conn, ctx, deployment, target_creds, executor=executor
+    )
+    if (
+        target_identity.cluster_id != manifest.cluster_id
+        or target_identity.schema != manifest.schema
+        or (target_identity.server_addr, target_identity.server_port)
+        != (admin_identity.server_addr, admin_identity.server_port)
+        or target_identity.database != target_dbname
+    ):
+        raise RuntimeError(
+            "staged restore target is not the configured empty database in the same cluster"
+        )
+    if (
+        target_identity.database_oid == manifest.database_oid
+        or target_dbname == manifest.database
+    ):
+        raise RuntimeError("staged restore target must differ from the source database")
+    object_count = int(
+        _query_scalar(
+            conn,
+            ctx,
+            deployment,
+            target_creds,
+            "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = current_schema() AND c.relkind IN ('r','p','v','m','S','f')",
+            executor=executor,
+        )
+    )
+    if object_count != 0:
+        raise RuntimeError("staged restore target database is not empty")
+    return _RestoreTargetState(
+        target_identity=target_identity,
+        target_creds=target_creds,
+        target_dbname=target_dbname,
+        live_tables={},
+        live_migrations=(),
+        live_schema_sha256=None,
+    )
+
+
 def _ensure_containers_stopped(
     conn: SshSession,
     deployment: DeploymentContext,
@@ -1044,33 +1190,7 @@ def _preflight_fresh_restore(
     )
     if target_objects:
         raise RuntimeError("fresh-target restore refused: target schema is not empty")
-    schema_ok = _query_scalar(
-        conn,
-        ctx,
-        deployment,
-        admin_creds,
-        "SELECT has_schema_privilege(current_user, current_schema(), 'CREATE')",
-        executor=executor,
-    )
-    if schema_ok not in ("t", "true", "1"):
-        raise RuntimeError("restore connection lacks CREATE privilege on target schema")
-    session_count = int(
-        _query_scalar(
-            conn,
-            ctx,
-            deployment,
-            admin_creds,
-            "SELECT count(*) FROM pg_stat_activity "
-            "WHERE datname = current_database() AND pid <> pg_backend_pid() "
-            "AND backend_type = 'client backend'",
-            executor=executor,
-        )
-    )
-    if session_count > 0:
-        raise RuntimeError(
-            "target database still has active client/PgBouncer sessions; "
-            "drain them before restore"
-        )
+    _require_restore_target_ready(conn, ctx, deployment, admin_creds, executor=executor)
     payload = {
         "operation": "deploy-restore-fresh-target",
         "env": deployment.env,
@@ -1090,11 +1210,7 @@ def _preflight_fresh_restore(
         "target_identity": list(target_identity.as_tuple()),
         "target_schema_objects": target_objects,
     }
-    fingerprint = hashlib.sha256(
-        json.dumps(
-            payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-        ).encode("utf-8")
-    ).hexdigest()
+    fingerprint = _fingerprint(payload)
     return RestorePreflight(
         mode=RestoreMode.FRESH_TARGET,
         filename=filename,
@@ -1152,102 +1268,29 @@ def preflight_restore(
     if manifest.env != deployment.env:
         raise RuntimeError("backup manifest env does not match current env")
     _ensure_containers_stopped(conn, deployment, executor=executor)
-    live_schema_state: str | None = None
     if mode is RestoreMode.IN_PLACE:
-        if manifest.schema_sha256 is None:
-            raise RuntimeError(
-                "in-place restore refused: v1 backup has no schema fingerprint; restore to a new database"
-            )
-        live_schema_state = schema_fingerprint(
-            conn, ctx, deployment, admin_creds, executor=executor
-        )
-        if live_schema_state != manifest.schema_sha256:
-            raise RuntimeError(
-                "in-place restore refused: live database schema differs from backup"
-            )
-        target_creds = admin_creds
-        target_identity = admin_identity
-        target_dbname = manifest.database
-        live_tables, live_migrations = _fetch_database_metadata(
-            conn, ctx, deployment, target_creds, executor=executor
-        )
-        if live_tables != manifest.tables:
-            raise RuntimeError(
-                "in-place restore refused: live table row counts differ from backup archive"
-            )
-        if tuple(sorted(live_migrations)) != tuple(sorted(manifest.migrations)):
-            raise RuntimeError(
-                f"in-place restore refused: live {ctx.migration_table} ledger differs from backup"
-            )
-        live_tables_state = live_tables
-        live_migrations_state = tuple(sorted(live_migrations))
-    else:
-        if not ctx.restore_target_db:
-            raise RuntimeError(
-                "staged restore requires restore_target_db in deploy.toml"
-            )
-        target_dbname = ctx.restore_target_db
-        target_creds = replace(admin_creds, dbname=target_dbname)
-        target_identity = _query_identity(
-            conn, ctx, deployment, target_creds, executor=executor
-        )
-        if (
-            target_identity.cluster_id != manifest.cluster_id
-            or target_identity.schema != manifest.schema
-            or (target_identity.server_addr, target_identity.server_port)
-            != (admin_identity.server_addr, admin_identity.server_port)
-            or target_identity.database != target_dbname
-        ):
-            raise RuntimeError(
-                "staged restore target is not the configured empty database in the same cluster"
-            )
-        if (
-            target_identity.database_oid == manifest.database_oid
-            or target_dbname == manifest.database
-        ):
-            raise RuntimeError(
-                "staged restore target must differ from the source database"
-            )
-        object_count = int(
-            _query_scalar(
-                conn,
-                ctx,
-                deployment,
-                target_creds,
-                "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
-                "WHERE n.nspname = current_schema() AND c.relkind IN ('r','p','v','m','S','f')",
-                executor=executor,
-            )
-        )
-        if object_count != 0:
-            raise RuntimeError("staged restore target database is not empty")
-        live_tables_state = {}
-        live_migrations_state = ()
-    schema_ok = _query_scalar(
-        conn,
-        ctx,
-        deployment,
-        target_creds,
-        "SELECT has_schema_privilege(current_user, current_schema(), 'CREATE')",
-        executor=executor,
-    )
-    if schema_ok not in ("t", "true", "1"):
-        raise RuntimeError("restore connection lacks CREATE privilege on target schema")
-    session_count = int(
-        _query_scalar(
+        target = _preflight_in_place_target(
             conn,
             ctx,
             deployment,
-            target_creds,
-            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
-            "AND pid <> pg_backend_pid() AND backend_type = 'client backend'",
+            manifest,
+            admin_creds,
+            admin_identity,
             executor=executor,
         )
-    )
-    if session_count > 0:
-        raise RuntimeError(
-            "target database still has active client/PgBouncer sessions; drain them before restore"
+    else:
+        target = _preflight_staged_target(
+            conn,
+            ctx,
+            deployment,
+            manifest,
+            admin_creds,
+            admin_identity,
+            executor=executor,
         )
+    _require_restore_target_ready(
+        conn, ctx, deployment, target.target_creds, executor=executor
+    )
     payload = {
         "operation": "deploy-restore",
         "mode": mode.value,
@@ -1257,7 +1300,7 @@ def preflight_restore(
         "archive_bytes": manifest.archive_bytes,
         "manifest_sha256": manifest_sha,
         "backup_schema_sha256": manifest.schema_sha256,
-        "live_schema_sha256": live_schema_state,
+        "live_schema_sha256": target.live_schema_sha256,
         "source_target": {
             "cluster_id": manifest.cluster_id,
             "database_oid": manifest.database_oid,
@@ -1266,28 +1309,23 @@ def preflight_restore(
             "server_addr": manifest.server_addr,
             "server_port": manifest.server_port,
         },
-        "target_identity": list(target_identity.as_tuple()),
-        "target_database": target_dbname,
-        "live_tables": live_tables_state,
-        "live_migrations": [list(item) for item in live_migrations_state],
+        "target_identity": list(target.target_identity.as_tuple()),
+        "target_database": target.target_dbname,
+        "live_tables": target.live_tables,
+        "live_migrations": [list(item) for item in target.live_migrations],
     }
-    fingerprint = hashlib.sha256(
-        json.dumps(
-            payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-        ).encode("utf-8")
-    ).hexdigest()
     return RestorePreflight(
         mode=mode,
         filename=filename,
         manifest=manifest,
         manifest_sha256=manifest_sha,
-        target_identity=target_identity,
-        target_creds=target_creds,
-        target_dbname=target_dbname,
-        live_tables=live_tables_state,
-        live_migrations=live_migrations_state,
-        fingerprint=fingerprint,
-        live_schema_sha256=live_schema_state,
+        target_identity=target.target_identity,
+        target_creds=target.target_creds,
+        target_dbname=target.target_dbname,
+        live_tables=target.live_tables,
+        live_migrations=target.live_migrations,
+        fingerprint=_fingerprint(payload),
+        live_schema_sha256=target.live_schema_sha256,
     )
 
 

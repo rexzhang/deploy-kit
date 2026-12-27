@@ -212,6 +212,42 @@ def _run_remote_command(
     )
 
 
+def _should_uninstall(reinstall: str, installed: str, target_version: str) -> bool:
+    if reinstall == "always":
+        return bool(installed)
+    if reinstall == "same_version":
+        return installed == target_version
+    return False
+
+
+def _uninstall_package(
+    conn: SshSession,
+    uploaded: UploadedWheel,
+    config: WheelConfigAbc,
+    pip: Sequence[str],
+    *,
+    executor: Executor,
+    sudo: bool,
+) -> None:
+    uninstall = shlex.join(
+        [*pip, "uninstall", "-y", *config.delivery.pip_args, uploaded.dist_name]
+    )
+    result = conn.run(uninstall, timeout=config.delivery.pip_timeout, sudo=sudo)
+    if result.ok:
+        return
+    if config.delivery.uninstall_failure != "warn":
+        raise CommandError(
+            "pip uninstall", result.return_code, detail="uninstall failed"
+        )
+    remaining = remote_version(conn, config, executor=executor)
+    if remaining:
+        raise CommandError(
+            "pip uninstall",
+            result.return_code,
+            detail="uninstall failed and package is still installed",
+        )
+
+
 def deploy_remote_wheel(
     conn: SshSession,
     uploaded: UploadedWheel,
@@ -224,26 +260,8 @@ def deploy_remote_wheel(
     for command in config.delivery.pre_install_commands:
         _run_remote_command(conn, executor, command, config, sudo=sudo, pip=False)
     installed = remote_version(conn, config, executor=executor)
-    should_uninstall = (config.delivery.reinstall == "always" and bool(installed)) or (
-        config.delivery.reinstall == "same_version" and installed == uploaded.version
-    )
-    if should_uninstall:
-        uninstall = shlex.join(
-            [*pip, "uninstall", "-y", *config.delivery.pip_args, uploaded.dist_name]
-        )
-        result = conn.run(uninstall, timeout=config.delivery.pip_timeout, sudo=sudo)
-        if not result.ok:
-            if config.delivery.uninstall_failure != "warn":
-                raise CommandError(
-                    "pip uninstall", result.return_code, detail="uninstall failed"
-                )
-            remaining = remote_version(conn, config, executor=executor)
-            if remaining:
-                raise CommandError(
-                    "pip uninstall",
-                    result.return_code,
-                    detail="uninstall failed and package is still installed",
-                )
+    if _should_uninstall(config.delivery.reinstall, installed, uploaded.version):
+        _uninstall_package(conn, uploaded, config, pip, executor=executor, sudo=sudo)
     install = shlex.join(
         [*pip, "install", "-U", *config.delivery.pip_args, uploaded.remote_path]
     )

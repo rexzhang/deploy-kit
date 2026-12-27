@@ -8,6 +8,7 @@ import types
 from collections.abc import Mapping, Sequence
 from dataclasses import (
     MISSING,
+    Field,
     dataclass,
     field,
     fields,
@@ -74,6 +75,13 @@ DEFAULT_CONTAINER_RESTART_POLICY = "unless-stopped"
 _PULL_POLICIES = frozenset({"skip", "warn", "check"})
 _REINSTALL_MODES = frozenset({"same_version", "always", "never"})
 _UNINSTALL_FAILURE = frozenset({"abort", "warn"})
+
+
+def _is_positive_number(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    number = float(value)
+    return math.isfinite(number) and number > 0
 
 
 class DeliveryMode(StrEnum):
@@ -274,14 +282,7 @@ class WheelDeliveryConfigAbc:
             raise ConfigError("wheel.delivery.uninstall_failure: invalid value")
         for name in ("pip_timeout", "command_timeout", "upload_timeout"):
             value: object = getattr(self, name)
-            if value is None:
-                continue
-            if (
-                isinstance(value, bool)
-                or not isinstance(value, (int, float))
-                or not math.isfinite(float(value))
-                or float(value) <= 0
-            ):
+            if value is not None and not _is_positive_number(value):
                 raise ConfigError(f"wheel.delivery.{name}: must be a positive number")
 
 
@@ -535,83 +536,92 @@ def _normalize_wheel_build(
     return data
 
 
-def _validate_value(
+@dataclass(frozen=True, slots=True)
+class _ValueRules:
+    allow_empty: bool = True
+    positive: bool = False
+    non_negative: bool = False
+    port: bool = False
+    choices: frozenset[str] | None = None
+
+
+_DEFAULT_RULES = _ValueRules()
+_ITEM_RULES = _ValueRules(allow_empty=False)
+
+
+def _validate_union(
+    value: object,
+    args: tuple[object, ...],
+    path: str,
+    rules: _ValueRules,
+) -> None:
+    if value is None and type(None) in args:
+        return
+    errors: list[ConfigError] = []
+    for arg in args:
+        if arg is type(None):
+            continue
+        try:
+            _validate_value(value, arg, path, rules)
+            return
+        except ConfigError as exc:
+            errors.append(exc)
+    if len(errors) == 1:
+        raise errors[0] from None
+    raise _error(path, "invalid field type")
+
+
+def _validate_array(
+    value: object,
+    args: tuple[object, ...],
+    path: str,
+) -> None:
+    if not isinstance(value, (list, tuple)):
+        raise _error(path, "must be an array")
+    if not args:
+        return
+    if len(args) == 2 and args[1] is Ellipsis:
+        for index, item in enumerate(value):
+            _validate_value(item, args[0], f"{path}[{index}]", _ITEM_RULES)
+        return
+    if len(value) != len(args):
+        raise _error(path, "invalid array length")
+    for index, (item, item_type) in enumerate(zip(value, args)):
+        _validate_value(item, item_type, f"{path}[{index}]", _ITEM_RULES)
+
+
+def _validate_mapping(
+    value: object,
+    args: tuple[object, ...],
+    path: str,
+) -> None:
+    if not isinstance(value, Mapping):
+        raise _error(path, "must be a table")
+    key_type = args[0] if len(args) == 2 else str
+    value_type = args[1] if len(args) == 2 else object
+    for key, item in value.items():
+        _validate_value(key, key_type, f"{path}.{key}", _ITEM_RULES)
+        _validate_value(item, value_type, f"{path}.{key}", _DEFAULT_RULES)
+
+
+def _validate_enum(value: object, annotation: type[Enum], path: str) -> None:
+    if isinstance(value, annotation):
+        return
+    if isinstance(value, str):
+        try:
+            annotation(value)
+            return
+        except ValueError:
+            pass
+    raise _error(path, "invalid value")
+
+
+def _validate_scalar(
     value: object,
     annotation: object,
     path: str,
-    *,
-    allow_empty: bool = True,
-    positive: bool = False,
-    non_negative: bool = False,
-    port: bool = False,
-    choices: frozenset[str] | None = None,
+    rules: _ValueRules,
 ) -> None:
-    origin = get_origin(annotation)
-    args = get_args(annotation)
-    if origin in (Union, types.UnionType):
-        if value is None and type(None) in args:
-            return
-        errors: list[ConfigError] = []
-        for arg in args:
-            if arg is type(None):
-                continue
-            try:
-                _validate_value(
-                    value,
-                    arg,
-                    path,
-                    allow_empty=allow_empty,
-                    positive=positive,
-                    non_negative=non_negative,
-                    port=port,
-                    choices=choices,
-                )
-                return
-            except ConfigError as exc:
-                errors.append(exc)
-        if len(errors) == 1:
-            raise errors[0] from None
-        raise _error(path, "invalid field type")
-    if annotation is type(None):
-        if value is not None:
-            raise _error(path, "invalid field type")
-        return
-    if origin in (tuple, list):
-        if not isinstance(value, (list, tuple)):
-            raise _error(path, "must be an array")
-        if not args:
-            return
-        if len(args) == 2 and args[1] is Ellipsis:
-            for index, item in enumerate(value):
-                _validate_value(item, args[0], f"{path}[{index}]", allow_empty=False)
-            return
-        if len(value) != len(args):
-            raise _error(path, "invalid array length")
-        for index, (item, item_type) in enumerate(zip(value, args)):
-            _validate_value(item, item_type, f"{path}[{index}]", allow_empty=False)
-        return
-    if origin in (dict, Mapping):
-        if not isinstance(value, Mapping):
-            raise _error(path, "must be a table")
-        key_type = args[0] if len(args) == 2 else str
-        value_type = args[1] if len(args) == 2 else object
-        for key, item in value.items():
-            _validate_value(key, key_type, f"{path}.{key}", allow_empty=False)
-            _validate_value(item, value_type, f"{path}.{key}", allow_empty=True)
-        return
-    if isinstance(annotation, type) and is_dataclass(annotation):
-        _validate_dataclass(annotation, value, path)
-        return
-    if isinstance(annotation, type) and issubclass(annotation, Enum):
-        if isinstance(value, annotation):
-            return
-        if isinstance(value, str):
-            try:
-                annotation(value)
-                return
-            except ValueError:
-                pass
-        raise _error(path, "invalid value")
     if annotation is bool:
         if type(value) is not bool:
             raise _error(path, "must be a boolean")
@@ -619,23 +629,23 @@ def _validate_value(
     if annotation is int:
         if type(value) is not int:
             raise _error(path, "must be an integer")
-        if non_negative and value < 0:
+        if rules.non_negative and value < 0:
             raise _error(path, "must be >= 0")
-        if port and not (1 <= value <= 65535):
+        if rules.port and not (1 <= value <= 65535):
             raise _error(path, "must be a valid port")
         return
     if annotation is float:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise _error(path, "must be a number")
-        if positive and (not math.isfinite(float(value)) or float(value) <= 0):
+        if rules.positive and not _is_positive_number(value):
             raise _error(path, "must be a positive number")
         return
     if annotation is str:
         if not isinstance(value, str):
             raise _error(path, "must be a string")
-        if not allow_empty and not value:
+        if not rules.allow_empty and not value:
             raise _error(path, "must be a non-empty string")
-        if choices is not None and value not in choices:
+        if rules.choices is not None and value not in rules.choices:
             raise _error(path, "invalid value")
         return
     if annotation is Path:
@@ -645,6 +655,51 @@ def _validate_value(
     if annotation is object or annotation is Any:
         return
     raise _error(path, "invalid field type")
+
+
+def _validate_value(
+    value: object,
+    annotation: object,
+    path: str,
+    rules: _ValueRules = _DEFAULT_RULES,
+) -> None:
+    origin = get_origin(annotation)
+    args = get_args(annotation)
+    if origin in (Union, types.UnionType):
+        _validate_union(value, args, path, rules)
+        return
+    if annotation is type(None):
+        if value is not None:
+            raise _error(path, "invalid field type")
+        return
+    if origin in (tuple, list):
+        _validate_array(value, args, path)
+        return
+    if origin in (dict, Mapping):
+        _validate_mapping(value, args, path)
+        return
+    if isinstance(annotation, type) and is_dataclass(annotation):
+        _validate_dataclass(annotation, value, path)
+        return
+    if isinstance(annotation, type) and issubclass(annotation, Enum):
+        _validate_enum(value, annotation, path)
+        return
+    _validate_scalar(value, annotation, path, rules)
+
+
+def _field_rules(item: Field[Any]) -> _ValueRules:
+    choices_raw = item.metadata.get("choices")
+    choices = (
+        frozenset(str(choice) for choice in choices_raw)
+        if isinstance(choices_raw, frozenset)
+        else None
+    )
+    return _ValueRules(
+        positive=bool(item.metadata.get("positive", False)),
+        non_negative=bool(item.metadata.get("non_negative", False)),
+        port=bool(item.metadata.get("port", False)),
+        choices=choices,
+    )
 
 
 def _validate_dataclass(
@@ -666,22 +721,11 @@ def _validate_dataclass(
         if item.name in skip:
             continue
         if item.name in mapping:
-            field_value = mapping[item.name]
-            choices_raw = item.metadata.get("choices")
-            choices = (
-                frozenset(str(choice) for choice in choices_raw)
-                if isinstance(choices_raw, frozenset)
-                else None
-            )
             _validate_value(
-                field_value,
+                mapping[item.name],
                 hints[item.name],
                 f"{path}.{item.name}",
-                allow_empty=True,
-                positive=bool(item.metadata.get("positive", False)),
-                non_negative=bool(item.metadata.get("non_negative", False)),
-                port=bool(item.metadata.get("port", False)),
-                choices=choices,
+                _field_rules(item),
             )
         elif item.default is MISSING and item.default_factory is MISSING:
             raise _error(f"{path}.{item.name}", "required")
@@ -794,26 +838,26 @@ def _read_toml(config_path: Path) -> dict[str, object]:
     return {str(key): value for key, value in decoded.items()}
 
 
-def _load_config(
-    config_cls: type[_TConfig],
-    path: Path | str = "deploy.toml",
-    *,
-    name: str | None = None,
-    env: str | None = None,
-) -> _TConfig:
-    if not is_dataclass(config_cls):
-        raise ConfigError("deploy: config class must be a dataclass")
-    config_path = Path(path)
-    root = _read_toml(config_path)
-    hints = get_type_hints(config_cls)
-    if "env" not in hints:
-        raise ConfigError("deploy.env: required environment config field")
-    env_cls = _env_config_type(hints["env"])
-    field_names = frozenset(item.name for item in fields(config_cls))
-    _reject_unknown(root, field_names, "deploy")
-    base_dir = config_path.resolve().parent
-    payload = dict(root)
+def _select_env_name(env_table: Mapping[str, object], env: str | None) -> str:
+    env_names = [key for key in env_table if key != "base"]
+    available = ", ".join(sorted(env_names)) or "(none)"
+    if env is not None:
+        if env == "base" or env not in env_table:
+            raise ConfigError(f"env.{env}: unknown env; available: {available}")
+        return env
+    if len(env_names) == 1:
+        return env_names[0]
+    raise ConfigError(
+        "env: expected a single environment; "
+        f"pass env explicitly; available: {available}"
+    )
 
+
+def _normalize_top_sections(
+    payload: dict[str, object],
+    *,
+    base_dir: Path,
+) -> tuple[dict[str, object], dict[str, object]]:
     if "container" in payload:
         container_data = _as_table(payload["container"], "container")
         if "build" in container_data:
@@ -834,61 +878,88 @@ def _load_config(
         if "delivery" in wheel_data:
             top_wheel_delivery = _as_table(wheel_data["delivery"], "wheel.delivery")
         payload["wheel"] = wheel_data
+    return top_wheel_build, top_wheel_delivery
 
+
+def _normalize_env_section(
+    merged: dict[str, object],
+    *,
+    selected_env: str,
+    base_dir: Path,
+    top_wheel_build: Mapping[str, object],
+    top_wheel_delivery: Mapping[str, object],
+) -> None:
+    env_path = f"env.{selected_env}"
+    merged["name"] = selected_env
+    if "containers" in merged:
+        containers_raw = _as_table(merged["containers"], f"{env_path}.containers")
+        merged["containers"] = {
+            container_name: _normalize_container(
+                container_name,
+                raw_container,
+                f"{env_path}.containers.{container_name}",
+            )
+            for container_name, raw_container in containers_raw.items()
+        }
+    if "ssh" in merged:
+        merged["ssh"] = _as_table(merged["ssh"], f"{env_path}.ssh")
+    env_wheel_build_table = (
+        _as_table(merged.pop("wheel_build"), f"{env_path}.wheel_build")
+        if "wheel_build" in merged
+        else {}
+    )
+    env_wheel_delivery_table = (
+        _as_table(merged.pop("wheel_delivery"), f"{env_path}.wheel_delivery")
+        if "wheel_delivery" in merged
+        else {}
+    )
+    merged["wheel_build"] = _normalize_wheel_build(
+        _deep_merge(dict(top_wheel_build), env_wheel_build_table),
+        base_dir=base_dir,
+        path=f"{env_path}.wheel_build",
+    )
+    merged["wheel_delivery"] = _deep_merge(
+        dict(top_wheel_delivery), env_wheel_delivery_table
+    )
+
+
+def _load_config(
+    config_cls: type[_TConfig],
+    path: Path | str = "deploy.toml",
+    *,
+    name: str | None = None,
+    env: str | None = None,
+) -> _TConfig:
+    if not is_dataclass(config_cls):
+        raise ConfigError("deploy: config class must be a dataclass")
+    config_path = Path(path)
+    root = _read_toml(config_path)
+    hints = get_type_hints(config_cls)
+    if "env" not in hints:
+        raise ConfigError("deploy.env: required environment config field")
+    env_cls = _env_config_type(hints["env"])
+    field_names = frozenset(item.name for item in fields(config_cls))
+    _reject_unknown(root, field_names, "deploy")
+    base_dir = config_path.resolve().parent
+    payload = dict(root)
+    top_wheel_build, top_wheel_delivery = _normalize_top_sections(
+        payload, base_dir=base_dir
+    )
     if "env" in payload:
         env_table = _as_table(payload.pop("env"), "env")
     else:
         env_table = {}
     base_table = _as_table(env_table["base"], "env.base") if "base" in env_table else {}
-    env_names = [key for key in env_table if key != "base"]
-    if env is not None:
-        if env == "base" or env not in env_table:
-            available = ", ".join(sorted(env_names)) or "(none)"
-            raise ConfigError(f"env.{env}: unknown env; available: {available}")
-        selected_env = env
-    elif len(env_names) == 1:
-        selected_env = env_names[0]
-    else:
-        available = ", ".join(sorted(env_names)) or "(none)"
-        raise ConfigError(
-            "env: expected a single environment; "
-            f"pass env explicitly; available: {available}"
-        )
+    selected_env = _select_env_name(env_table, env)
     section = _as_table(env_table[selected_env], f"env.{selected_env}")
     merged = _deep_merge(dict(base_table), section)
-    merged["name"] = selected_env
-    if "containers" in merged:
-        containers_raw = _as_table(
-            merged["containers"], f"env.{selected_env}.containers"
-        )
-        normalized_containers: dict[str, object] = {}
-        for container_name, raw_container in containers_raw.items():
-            normalized_containers[container_name] = _normalize_container(
-                container_name,
-                raw_container,
-                f"env.{selected_env}.containers.{container_name}",
-            )
-        merged["containers"] = normalized_containers
-    if "ssh" in merged:
-        merged["ssh"] = _as_table(merged["ssh"], f"env.{selected_env}.ssh")
-    if "wheel_build" in merged:
-        env_wheel_build_table = _as_table(
-            merged.pop("wheel_build"), f"env.{selected_env}.wheel_build"
-        )
-    else:
-        env_wheel_build_table = {}
-    if "wheel_delivery" in merged:
-        env_wheel_delivery_table = _as_table(
-            merged.pop("wheel_delivery"), f"env.{selected_env}.wheel_delivery"
-        )
-    else:
-        env_wheel_delivery_table = {}
-    effective_build = _deep_merge(top_wheel_build, env_wheel_build_table)
-    effective_delivery = _deep_merge(top_wheel_delivery, env_wheel_delivery_table)
-    merged["wheel_build"] = _normalize_wheel_build(
-        effective_build, base_dir=base_dir, path=f"env.{selected_env}.wheel_build"
+    _normalize_env_section(
+        merged,
+        selected_env=selected_env,
+        base_dir=base_dir,
+        top_wheel_build=top_wheel_build,
+        top_wheel_delivery=top_wheel_delivery,
     )
-    merged["wheel_delivery"] = effective_delivery
     _validate_dataclass(config_cls, payload, "deploy", skip=frozenset({"env"}))
     _validate_dataclass(env_cls, merged, f"env.{selected_env}")
     payload["env"] = merged

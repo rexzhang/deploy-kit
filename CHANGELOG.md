@@ -55,6 +55,9 @@
     - docs(config): document project deploy tool package layout
         - Describe thin deploy.py entrypoints and tools/deploy modules for config, runtime, containers, remote commands, operations and CLI
         - Cover runtime attribute access, pure command builders, mypy scope, Docker ignore rules and test import targets
+- Refactor:
+    - refactor: extract validation, restore and command helpers
+        - Split config validation and loader logic, PostgreSQL restore preflight branches, ClickHouse archive and DDL helpers, Docker process cleanup, SSH batch waiting, registry error mapping, wheel uninstall policy and pipeline delivery behaviour
 - CI:
     - ci: temporarily disable PostgreSQL integration job
         - Skip the Docker-based integration job until a Docker-capable self-hosted runner is available

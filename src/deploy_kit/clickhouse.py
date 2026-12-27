@@ -249,6 +249,10 @@ def _manifest_base_from_object(
     )
 
 
+def _dump_manifest(payload: Mapping[str, object]) -> str:
+    return json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+
+
 def _parse_table(raw: object) -> ClickHouseBackupTable:
     if not isinstance(raw, dict):
         raise ClickHouseBackupError("备份清单表条目格式无效")
@@ -449,6 +453,52 @@ def _show_create(conn: ClickHouseSession, database: str, table_name: str) -> str
     return ddl
 
 
+def _write_table_data(
+    raw_client: RawClickHouseClient,
+    database: str,
+    table_name: str,
+    data_path: Path,
+) -> None:
+    qdb = _quote_identifier(database)
+    qtable = _quote_identifier(table_name)
+    stream = raw_client.raw_stream(f"SELECT * FROM {qdb}.{qtable}", fmt="Native")
+    try:
+        with gzip.open(data_path, "wb", compresslevel=6) as gz:
+            while chunk := stream.read(CHUNK_SIZE):
+                gz.write(chunk)
+    finally:
+        stream.close()
+    _fsync_file(data_path)
+
+
+def _write_archive(
+    staging: Path,
+    archive_path: Path,
+    manifest_path: Path,
+) -> tuple[str, int]:
+    archive_name = archive_path.name
+    temp_archive = archive_path.with_name(f".{archive_name}.tmp-{os.getpid()}")
+    try:
+        with tarfile.open(temp_archive, "w:gz", compresslevel=6) as archive:
+            for path in sorted(staging.rglob("*")):
+                if path.is_file():
+                    archive.add(
+                        path,
+                        arcname=path.relative_to(staging).as_posix(),
+                        recursive=False,
+                    )
+        _fsync_file(temp_archive)
+        archive_sha = _sha256_path(temp_archive)
+        archive_bytes = temp_archive.stat().st_size
+        if archive_path.exists() or manifest_path.exists():
+            raise ClickHouseBackupError(f"备份文件已存在: {archive_name}")
+        os.replace(temp_archive, archive_path)
+        return archive_sha, archive_bytes
+    except BaseException:
+        temp_archive.unlink(missing_ok=True)
+        raise
+
+
 def create_clickhouse_backup(
     conn: ClickHouseSession,
     *,
@@ -506,18 +556,7 @@ def create_clickhouse_backup(
                 rows = _table_rows(conn, database, table_name)
                 data_file = f"tables/{index:04d}.native.gz"
                 data_path = staging / data_file
-                qdb = _quote_identifier(database)
-                qtable = _quote_identifier(table_name)
-                stream = raw_client.raw_stream(
-                    f"SELECT * FROM {qdb}.{qtable}", fmt="Native"
-                )
-                try:
-                    with gzip.open(data_path, "wb", compresslevel=6) as gz:
-                        while chunk := stream.read(CHUNK_SIZE):
-                            gz.write(chunk)
-                finally:
-                    stream.close()
-                _fsync_file(data_path)
+                _write_table_data(raw_client, database, table_name, data_path)
                 data_sha = _sha256_path(data_path)
                 data_bytes = data_path.stat().st_size
             tables.append(
@@ -544,31 +583,11 @@ def create_clickhouse_backup(
             tables=table_tuple,
         )
         inner_manifest = staging / "manifest.json"
-        inner_manifest.write_text(
-            json.dumps(base_payload, ensure_ascii=False, indent=2, sort_keys=True)
-            + "\n",
-            encoding="utf-8",
-        )
+        inner_manifest.write_text(_dump_manifest(base_payload), encoding="utf-8")
         _fsync_file(inner_manifest)
-        temp_archive = output_dir / f".{archive_name}.tmp-{os.getpid()}"
-        try:
-            with tarfile.open(temp_archive, "w:gz", compresslevel=6) as archive:
-                for path in sorted(staging.rglob("*")):
-                    if path.is_file():
-                        archive.add(
-                            path,
-                            arcname=path.relative_to(staging).as_posix(),
-                            recursive=False,
-                        )
-            _fsync_file(temp_archive)
-            archive_sha = _sha256_path(temp_archive)
-            archive_bytes = temp_archive.stat().st_size
-            if archive_path.exists() or manifest_path.exists():
-                raise ClickHouseBackupError(f"备份文件已存在: {archive_name}")
-            os.replace(temp_archive, archive_path)
-        except BaseException:
-            temp_archive.unlink(missing_ok=True)
-            raise
+        archive_sha, archive_bytes = _write_archive(
+            staging, archive_path, manifest_path
+        )
         sidecar_payload = {
             **base_payload,
             "archive_name": archive_name,
@@ -577,16 +596,7 @@ def create_clickhouse_backup(
         }
         temp_manifest = output_dir / f".{archive_name}.manifest.tmp-{os.getpid()}"
         try:
-            temp_manifest.write_text(
-                json.dumps(
-                    sidecar_payload,
-                    ensure_ascii=False,
-                    indent=2,
-                    sort_keys=True,
-                )
-                + "\n",
-                encoding="utf-8",
-            )
+            temp_manifest.write_text(_dump_manifest(sidecar_payload), encoding="utf-8")
             _fsync_file(temp_manifest)
             os.replace(temp_manifest, manifest_path)
         except BaseException:
@@ -728,6 +738,22 @@ def _read_ddl(path: Path, source_database: str, target_database: str) -> str:
     return _retarget_ddl(ddl, source_database, target_database)
 
 
+def _apply_table_ddl(
+    conn: ClickHouseSession,
+    extracted: Path,
+    manifest: ClickHouseBackupManifest,
+    tables: Sequence[ClickHouseBackupTable],
+    target_database: str,
+) -> None:
+    for table in tables:
+        ddl = _read_ddl(
+            extracted / table.sql_file,
+            manifest.source_database,
+            target_database,
+        )
+        conn.command(ddl)
+
+
 def apply_clickhouse_restore(
     conn: ClickHouseSession,
     *,
@@ -760,13 +786,7 @@ def apply_clickhouse_restore(
             conn.command(f"DROP TABLE IF EXISTS {target_q}.{_quote_identifier(name)}")
         base_backup = [table for table in manifest.tables if table.kind == "table"]
         view_backup = [table for table in manifest.tables if table.kind == "view"]
-        for table in base_backup:
-            ddl = _read_ddl(
-                extracted / table.sql_file,
-                manifest.source_database,
-                plan.target_database,
-            )
-            conn.command(ddl)
+        _apply_table_ddl(conn, extracted, manifest, base_backup, plan.target_database)
         raw_client = conn.raw_client()
         for table in base_backup:
             if table.data_file is None:
@@ -788,13 +808,7 @@ def apply_clickhouse_restore(
                 raise ClickHouseBackupError(
                     f"写入表 {table.name} 失败: {type(exc).__name__}"
                 ) from exc
-        for table in view_backup:
-            ddl = _read_ddl(
-                extracted / table.sql_file,
-                manifest.source_database,
-                plan.target_database,
-            )
-            conn.command(ddl)
+        _apply_table_ddl(conn, extracted, manifest, view_backup, plan.target_database)
         restored_rows: list[tuple[str, int]] = []
         for table in base_backup:
             actual = _table_rows(conn, plan.target_database, table.name)
