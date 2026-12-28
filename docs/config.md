@@ -95,7 +95,7 @@ untagged_env = "prd"
 [env.dev]
 workpath = "/srv/example-app/dev"
 container_env_file = "container.env"
-container_network = "server"
+container_network = "example-network"
 backups_dir_name = "backups"
 
 [env.dev.ssh]
@@ -110,7 +110,7 @@ publish = "8080:8080"
 ip = "172.20.0.122"
 ```
 
-`workpath` and `backups_dir_name` feed path helpers and backup directory calculations. `containers.<name>` fills `name` from the table key when omitted. `containers.<name>.ip` optionally pins a static IPv4 address on the configured container network. `container_delivery.mode` selects normal registry delivery, direct image streaming, or local-only operations. `container_delivery.restart_command` is a project-owned command template; when set, pipeline execution uses it instead of automatic container recreation.
+`workpath` and `backups_dir_name` feed path helpers and backup directory calculations. `container_network` defaults to Docker's built-in `bridge` network; configure a custom network explicitly in `deploy.toml`. `containers.<name>` fills `name` from the table key when omitted. `containers.<name>.ip` optionally pins a static IPv4 address on the configured container network. `container_delivery.mode` selects normal registry delivery, direct image streaming, or local-only operations. `container_delivery.restart_command` is a project-owned command template; when set, pipeline execution uses it instead of automatic container recreation.
 
 SSH target construction is lazy. `env.to_ssh_target()` returns `None` when no host is set; when a host is set, `user` is required. Empty secret fields become `None`. `write`-only/read-only access and `load_ssh_config` affect connection behavior; see [ssh.md](ssh.md).
 

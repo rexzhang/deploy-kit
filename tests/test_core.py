@@ -96,6 +96,7 @@ SSH_HOST = "host.example.com"
 SSH_USER = "deploy"
 STATIC_IP = "172.20.0.122"
 WORKPATH = "~/app"
+NETWORK = "app-network"
 REMOTE_DIR = "/tmp/deploy"
 PIP_TIMEOUT = 35.0
 VERSION_ENV = "dev"
@@ -235,7 +236,7 @@ FOO = "bar"
 [env.base]
 workpath = "{WORKPATH}"
 container_env_file = "container.env"
-container_network = "server"
+container_network = "{NETWORK}"
 
 [env.base.wheel.build]
 dist_name = "{IMAGE_NAME}"

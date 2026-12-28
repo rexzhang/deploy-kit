@@ -24,7 +24,7 @@ All public exceptions live in `deploy_kit.errors` and inherit `DeployError`. Imp
 
 ## Shared defaults and constants
 
-Container defaults (`container.env`, `server`, `linux/amd64`, `unless-stopped`), healthcheck options, base/PostgreSQL images, Docker command prefixes, Watchtower labels, and systemd default paths are exported by `deploy_kit.config` or `deploy_kit.docker`. Consumer projects import these values; they must not copy them. Cross-project deployment settings belong in a deploy-kit `*ConfigAbc` base.
+Container defaults (`container.env`, `bridge`, `linux/amd64`, `unless-stopped`), healthcheck options, base/PostgreSQL images, Docker command prefixes, Watchtower labels, and systemd default paths are exported by `deploy_kit.config` or `deploy_kit.docker`. Container network names are project-specific; custom networks are configured in `deploy.toml` (`container_network`). Consumer projects import shared values; they must not copy them. Cross-project deployment settings belong in a deploy-kit `*ConfigAbc` base.
 
 ## ConfigAbc subclass inheritance
 

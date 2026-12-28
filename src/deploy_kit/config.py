@@ -76,7 +76,7 @@ DEFAULT_BASE_IMAGE = "python:3.15-alpine"
 DEFAULT_PG_IMAGE = "postgres:18-alpine"
 DEFAULT_HEALTHCHECK_OPTIONS = " --health-interval 60s --health-timeout 10s --health-retries 3 --health-start-period 60s"
 DEFAULT_CONTAINER_ENV_FILE = "container.env"
-DEFAULT_CONTAINER_NETWORK = "server"
+DEFAULT_CONTAINER_NETWORK = "bridge"
 DEFAULT_CONTAINER_PLATFORM = "linux/amd64"
 DEFAULT_CONTAINER_RESTART_POLICY = "unless-stopped"
 _TEnum = TypeVar("_TEnum", bound=StrEnum)

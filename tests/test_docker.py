@@ -70,7 +70,7 @@ BUILD_IMAGE_NAME = "img"
 VERSION_TAG = "v1"
 IMAGE = f"{REGISTRY_HOST}/{REGISTRY_NAMESPACE}/{IMAGE_NAME}:{ENV_NAME}"
 IMAGE_REF = ImageRef(REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME, ENV_NAME)
-NETWORK = "server"
+NETWORK = "app-network"
 WORKDIR = "/srv/app"
 PUBLISH = "0.0.0.0:20101:8000"
 HEALTHCHECK_CMD = "python -m scripts.healthcheck_web"
@@ -195,7 +195,7 @@ def test_render_long_and_one_shot_commands() -> None:
     command = render_run_command(spec)
     assert "--restart unless-stopped" in command
     assert "--platform=linux/amd64" in command
-    assert "--network server" in command
+    assert f"--network {NETWORK}" in command
     assert "--publish" not in command and "-p 0.0.0.0:20101:8000" in command
     assert f"--health-cmd '{HEALTHCHECK_CMD}'" in command
     assert "--health-interval 60s" in command
@@ -221,7 +221,7 @@ def test_one_shot_prelude_bind_mounts_and_execution() -> None:
     command = one_shot_command(spec, workdir=WORKDIR, prelude=SHOT_PRELUDE)
     assert command == (
         f"{SHOT_PRELUDE}cd {WORKDIR} && docker run --rm "
-        f"--network {NETWORK} --platform={DEFAULT_CONTAINER_PLATFORM} "
+        f"--network {DEFAULT_CONTAINER_NETWORK} --platform={DEFAULT_CONTAINER_PLATFORM} "
         f"--env-file .env {BIND_OPTION} {IMAGE} manage.py migrate"
     )
     session = RecordingSession()
@@ -800,6 +800,7 @@ def test_stream_image_reclaims_hanging_processes(
 
 
 def test_shared_container_defaults_and_docker_constants() -> None:
+    assert DEFAULT_CONTAINER_NETWORK == "bridge"
     assert DOCKER_PULL_CMD == f"docker pull --platform={DEFAULT_CONTAINER_PLATFORM}"
     assert DOCKER_BUILD_CMD == (
         f"docker buildx build --platform={DEFAULT_CONTAINER_PLATFORM}"
