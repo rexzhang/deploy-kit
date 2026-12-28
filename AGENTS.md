@@ -17,6 +17,10 @@ Do not add new runtime dependencies beyond `asyncssh~=2.24.2` and `dataclass-wiz
 
 Keep project-specific behavior out of the kit: CLIs, topology, migration state machines, application SQL, retry policies, prompts, service selection, and rollback instructions stay in consumer repositories. `tests/test_imports.py` enforces the module list, installed-package boundary, `py.typed`, version metadata, and forbidden imports.
 
+## Design principle
+
+Always optimize for the best design and make breaking updates by default. Do not preserve backward compatibility, compatibility aliases, legacy key mappings, or migration layers; update the code, docs, tests, and consumers to the new design directly.
+
 ## Documentation contract
 
 Write for AI coding agents first:

@@ -23,6 +23,7 @@ from deploy_kit.config import (
     BuildConfigAbc,
     ClickHouseConfigAbc,
     ContainerConfigAbc,
+    ContainerMount,
     DeliveryMode,
     DeployConfigAbc,
     DeployEnv,
@@ -95,6 +96,8 @@ PG_IMAGE = "postgres:18-alpine"
 SSH_HOST = "host.example.com"
 SSH_USER = "deploy"
 STATIC_IP = "172.20.0.122"
+MOUNT_SOURCE = "/srv/app/config.toml"
+MOUNT_TARGET = "/etc/app.toml"
 WORKPATH = "~/app"
 NETWORK = "app-network"
 REMOTE_DIR = "/tmp/deploy"
@@ -271,6 +274,11 @@ host = "dev.example.com"
 env_vars = {{ FOO = "1" }}
 ip = "{STATIC_IP}"
 
+[[env.dev.containers.web.mounts]]
+source = "{MOUNT_SOURCE}"
+target = "{MOUNT_TARGET}"
+read_only = true
+
 [env.dev.wheel.delivery]
 pip_timeout = {UPLOAD_TIMEOUT}
 """,
@@ -294,6 +302,9 @@ pip_timeout = {UPLOAD_TIMEOUT}
     assert isinstance(env.containers[CONTAINER_KEY], EnvContainerConfig)
     assert env.containers[CONTAINER_KEY].env_vars == (("FOO", "1"),)
     assert env.containers[CONTAINER_KEY].ip == STATIC_IP
+    assert env.containers[CONTAINER_KEY].mounts == (
+        ContainerMount(MOUNT_SOURCE, MOUNT_TARGET, True),
+    )
     assert project.container.build.pull_base is PullPolicy.CHECK
     assert env.wheel.build.dist_name == IMAGE_NAME
     assert env.wheel.delivery.remote_dir == REMOTE_DIR

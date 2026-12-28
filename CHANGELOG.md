@@ -5,6 +5,8 @@
 - Breaking change:
   - refactor(config)!: change default container network to bridge
     - Set DEFAULT_CONTAINER_NETWORK to Docker's built-in bridge network; configure custom container_network in deploy.toml
+  - refactor(config)!: replace bind_mounts with structured ContainerMount config
+    - Add ContainerMount(source, target, read_only=False) and mounts fields on EnvContainerConfigAbc and ContainerSpec, render :ro, and pass mounts through from_config; existing bind_mounts callers must use mounts=(ContainerMount(...),)
 - Features:
   - feat(docker): support static container IP in ContainerSpec and container config
     - Add ContainerSpec.ip and EnvContainerConfigAbc.ip validated as IPv4 on a configured network and rendered as --ip

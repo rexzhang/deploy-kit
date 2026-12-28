@@ -26,6 +26,7 @@ from deploy_kit.config import (
     DEFAULT_HEALTHCHECK_OPTIONS,
     BuildConfigAbc,
     Compressor,
+    ContainerMount,
     EnvContainerConfigAbc,
     ImageRef,
     PullPolicy,
@@ -149,12 +150,12 @@ class ContainerStop:
 class ContainerSpec:
     """Validated parameters for rendering and recreating a Docker container.
 
-    ``volumes`` are named volume arguments; ``bind_mounts`` are
-    ``(host_path, container_path)`` pairs. Bind mounts reject controls, edge
-    whitespace, ``..`` segments, and colons; host paths must be absolute or
-    ``~``/``~/...``, while targets must be normalized absolute paths. Images
-    and names reject whitespace, env keys must be non-empty without ``=``, and
-    a non-empty ``ip`` must be a valid IPv4 address on a non-empty network.
+    ``volumes`` are named volume arguments; ``mounts`` are structured
+    ``ContainerMount`` bind mounts. Mounts reject controls, edge whitespace,
+    ``..`` segments, and colons; host paths must be absolute or ``~``/``~/...``,
+    while targets must be normalized absolute paths. Images and names reject
+    whitespace, env keys must be non-empty without ``=``, and a non-empty
+    ``ip`` must be a valid IPv4 address on a non-empty network.
     """
 
     image: str
@@ -167,7 +168,7 @@ class ContainerSpec:
     env_vars: tuple[tuple[str, str], ...] = ()
     labels: tuple[str, ...] = ()
     volumes: tuple[str, ...] = ()
-    bind_mounts: tuple[tuple[str, str], ...] = ()
+    mounts: tuple[ContainerMount, ...] = ()
     healthcheck_cmd: str = ""
     healthcheck_options: str = DEFAULT_HEALTHCHECK_OPTIONS
     restart_policy: str = DEFAULT_CONTAINER_RESTART_POLICY
@@ -189,6 +190,7 @@ class ContainerSpec:
             env_vars=container.env_vars,
             labels=container.labels,
             volumes=container.volumes,
+            mounts=container.mounts,
             healthcheck_cmd=container.healthcheck_cmd,
             healthcheck_options=container.healthcheck_options,
             restart_policy=container.restart_policy,
@@ -210,16 +212,20 @@ class ContainerSpec:
                 ipaddress.IPv4Address(self.ip)
             except ValueError:
                 raise ValidationError("invalid container ip") from None
-        _bind_mount_options(self.bind_mounts)
+        _mount_options(self.mounts)
 
 
 def _has_control(value: str) -> bool:
     return any(ord(char) < 32 or ord(char) == 127 for char in value)
 
 
-def _bind_mount_options(mounts: Sequence[tuple[str, str]]) -> list[str]:
+def _mount_options(mounts: Sequence[ContainerMount]) -> list[str]:
     options: list[str] = []
-    for source, target in mounts:
+    for mount in mounts:
+        if not isinstance(mount, ContainerMount):
+            raise ValidationError("invalid container mount")
+        source = mount.source
+        target = mount.target
         if (
             not isinstance(source, str)
             or not isinstance(target, str)
@@ -229,25 +235,28 @@ def _bind_mount_options(mounts: Sequence[tuple[str, str]]) -> list[str]:
             or ":" in source
             or ".." in source.split("/")
         ):
-            raise ValidationError("invalid bind mount source")
+            raise ValidationError("invalid container mount source")
         if source == "~" or source.startswith("~/"):
             normalized_source = source
         else:
             try:
                 normalized_source = validate_absolute_path(source)
             except ValidationError:
-                raise ValidationError("invalid bind mount source") from None
+                raise ValidationError("invalid container mount source") from None
             if ":" in normalized_source:
-                raise ValidationError("invalid bind mount source")
+                raise ValidationError("invalid container mount source")
         try:
             normalized_target = validate_absolute_path(target)
         except ValidationError:
-            raise ValidationError("invalid bind mount target") from None
+            raise ValidationError("invalid container mount target") from None
         if ":" in normalized_target:
-            raise ValidationError("invalid bind mount target")
-        options.append(
-            f"-v {path_expr(normalized_source)}:{shlex.quote(normalized_target)}"
-        )
+            raise ValidationError("invalid container mount target")
+        if type(mount.read_only) is not bool:
+            raise ValidationError("invalid container mount read_only")
+        option = f"-v {path_expr(normalized_source)}:{shlex.quote(normalized_target)}"
+        if mount.read_only:
+            option = f"{option}:ro"
+        options.append(option)
     return options
 
 
@@ -291,7 +300,7 @@ def _render_command(spec: ContainerSpec, *, one_shot: bool) -> str:
         parts.append(f"--label {shlex.quote(label)}")
     for volume in spec.volumes:
         parts.append(f"-v {shlex.quote(volume)}")
-    parts.extend(_bind_mount_options(spec.bind_mounts))
+    parts.extend(_mount_options(spec.mounts))
     parts.append(shlex.quote(spec.image))
     parts.extend(shlex.quote(part) for part in spec.command)
     return " ".join(parts)

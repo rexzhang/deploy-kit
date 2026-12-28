@@ -48,6 +48,7 @@ __all__ = [
     "DEFAULT_HEALTHCHECK_OPTIONS",
     "DEFAULT_PG_IMAGE",
     "ContainerConfigAbc",
+    "ContainerMount",
     "DeploymentContext",
     "DeliveryMode",
     "DeployConfigAbc",
@@ -501,14 +502,29 @@ class WheelConfigAbc:
 
 
 @dataclass(frozen=True, slots=True)
+class ContainerMount:
+    """Structured bind mount for one container.
+
+    ``source`` is a POSIX absolute path or ``~``/``~/...``; ``target`` is a
+    normalized POSIX absolute path; ``read_only`` adds the ``:ro`` mount
+    option. Validation happens when a ``ContainerSpec`` is rendered.
+    """
+
+    source: str
+    target: str
+    read_only: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class EnvContainerConfigAbc:
     """One container definition under ``env.<env>.containers.<key>``.
 
     The container name defaults to the TOML table key if omitted. Command is an
     argv tuple; environment variables are ordered key/value pairs; labels and
-    volumes are Docker strings. Network, platform, healthcheck, and restart
-    defaults come from shared deploy-kit constants. ``ip`` optionally pins a
-    static IPv4 address on the configured network.
+    volumes are Docker strings; ``mounts`` are structured ``ContainerMount``
+    entries. Network, platform, healthcheck, and restart defaults come from
+    shared deploy-kit constants. ``ip`` optionally pins a static IPv4 address
+    on the configured network.
     """
 
     name: str = ""
@@ -518,6 +534,7 @@ class EnvContainerConfigAbc:
     env_vars: tuple[tuple[str, str], ...] = ()
     labels: tuple[str, ...] = ()
     volumes: tuple[str, ...] = ()
+    mounts: tuple[ContainerMount, ...] = ()
     network: str = DEFAULT_CONTAINER_NETWORK
     platform: str = DEFAULT_CONTAINER_PLATFORM
     healthcheck_cmd: str = ""

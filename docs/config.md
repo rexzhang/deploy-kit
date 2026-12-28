@@ -41,7 +41,7 @@ Validation failures use `ConfigError` containing a key path and a fixed reason. 
 - `RegistryConfigAbc`: `host`, `namespace`, `image`, `untagged_env` (default `"prd"`). `require_components()` reports missing components.
 - `BuildConfigAbc`: base image, platform, build args, pull/inspect/prune policy, and pre-build commands.
 - `EnvConfigAbc`: environment name, SSH settings, `workpath`, container defaults and delivery, backup paths, nested PostgreSQL/ClickHouse/systemd configuration, container mapping, wheel configuration, post-deploy commands, optional registry override.
-- `EnvContainerConfigAbc`: one container definition: name, command, publish, env file, env vars, labels, volumes, network, platform, healthcheck, restart policy.
+- `EnvContainerConfigAbc`: one container definition: name, command, publish, env file, env vars, labels, volumes, mounts, network, platform, healthcheck, restart policy, IP.
 - `EnvSshConfigAbc`: host, port, user, known hosts, jump host, client keys, passwords/passphrase fields, `use_sudo`, and `load_ssh_config`.
 - `EnvContainerDeliveryConfigAbc`: delivery mode, compressor, remote load command, remote pull platform, restart command.
 - `WheelConfigAbc`: build and delivery settings plus dependency wheel names, owned by the selected environment.
@@ -108,9 +108,14 @@ use_sudo = false
 command = ["/usr/local/bin/start-app"]
 publish = "8080:8080"
 ip = "172.20.0.122"
+
+[[env.dev.containers.app.mounts]]
+source = "/srv/app/config.toml"
+target = "/etc/app.toml"
+read_only = true
 ```
 
-`workpath` and `backups_dir_name` feed path helpers and backup directory calculations. `container_network` defaults to Docker's built-in `bridge` network; configure a custom network explicitly in `deploy.toml`. `containers.<name>` fills `name` from the table key when omitted. `containers.<name>.ip` optionally pins a static IPv4 address on the configured container network. `container_delivery.mode` selects normal registry delivery, direct image streaming, or local-only operations. `container_delivery.restart_command` is a project-owned command template; when set, pipeline execution uses it instead of automatic container recreation.
+`workpath` and `backups_dir_name` feed path helpers and backup directory calculations. `container_network` defaults to Docker's built-in `bridge` network; configure a custom network explicitly in `deploy.toml`. `containers.<name>` fills `name` from the table key when omitted. `containers.<name>.mounts` declares structured bind mounts with `source`, `target`, and `read_only`; `containers.<name>.ip` optionally pins a static IPv4 address on the configured container network. `container_delivery.mode` selects normal registry delivery, direct image streaming, or local-only operations. `container_delivery.restart_command` is a project-owned command template; when set, pipeline execution uses it instead of automatic container recreation.
 
 SSH target construction is lazy. `env.to_ssh_target()` returns `None` when no host is set; when a host is set, `user` is required. Empty secret fields become `None`. `write`-only/read-only access and `load_ssh_config` affect connection behavior; see [ssh.md](ssh.md).
 

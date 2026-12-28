@@ -61,7 +61,7 @@ Consumer projects use a package entry point rather than a root `deploy.py` wrapp
 ## Deployment primitive boundaries
 
 - Path validation, static backup directory shell guards, env file reads/writes, one-shot container construction/execution, Docker logs command construction, and ClickHouse restore preflight formatting are deploy-kit responsibilities. Project configuration field names, mount targets, migration state machines, DDL, field transforms, prompts, and rollback policy remain project-owned.
-- Container specs use `ContainerSpec` including `bind_mounts`; one-shot containers use `run_one_shot`; logs use `logs_command`. Do not assemble unvalidated shell fragments for paths, mounts, or arguments.
+- Container specs use `ContainerSpec` including `mounts` (`ContainerMount`); one-shot containers use `run_one_shot`; logs use `logs_command`. Do not assemble unvalidated shell fragments for paths, mounts, or arguments.
 - Transfer and backup helpers pass through `Executor`/`SshSession` seams and preserve timeouts, atomic temp-file replacement, and failure cleanup.
 - Rely on `VersionTagPolicy` for version tag format and parsing. The format encodes local wall-clock time plus offset: `Z` for UTC, `pHHMM` for positive offsets, and `mHHMM` for negative offsets, appended directly after the local `HHMM` time (for example `<env>-<commit>-20260101-1200p0800` for a local time of 12:00 at +08:00). Legacy tags without an offset are not recognized by selection or pruning; rebuild or clean them manually.
 - Restore operations require read-only preflight, explicit confirmation matched to the preflight fingerprint, and a fresh state check before writing. Do not auto-retry after `RestoreOutcomeUnknownError`.

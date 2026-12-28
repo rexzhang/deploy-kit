@@ -22,6 +22,7 @@ from deploy_kit.config import (
 from deploy_kit.config import (
     BuildConfigAbc,
     Compressor,
+    ContainerMount,
     EnvContainerConfigAbc,
     RegistryConfigAbc,
 )
@@ -215,7 +216,7 @@ def test_one_shot_prelude_bind_mounts_and_execution() -> None:
         image=IMAGE,
         command=("manage.py", "migrate"),
         env_file=".env",
-        bind_mounts=((BIND_SOURCE, BIND_TARGET),),
+        mounts=(ContainerMount(BIND_SOURCE, BIND_TARGET),),
     )
     assert BIND_OPTION in render_run_command(spec)
     command = one_shot_command(spec, workdir=WORKDIR, prelude=SHOT_PRELUDE)
@@ -243,12 +244,12 @@ def test_one_shot_prelude_bind_mounts_and_execution() -> None:
     with pytest.raises(CommandError, match="rc=1"):
         run_one_shot(session, spec, executor=failing, workdir=WORKDIR)
     for source, target in INVALID_BIND_MOUNTS:
-        with pytest.raises(ValidationError, match="bind mount"):
+        with pytest.raises(ValidationError, match="container mount"):
             one_shot_command(
                 ContainerSpec(
                     image=IMAGE,
                     command=("true",),
-                    bind_mounts=((source, target),),
+                    mounts=(ContainerMount(source, target),),
                 ),
                 workdir=WORKDIR,
             )
@@ -471,6 +472,7 @@ def test_container_spec_from_config_maps_all_runtime_fields() -> None:
         healthcheck_options=" --health-interval 5s",
         restart_policy="always",
         ip=STATIC_IP,
+        mounts=(ContainerMount(BIND_SOURCE, BIND_TARGET, True),),
     )
     spec = ContainerSpec.from_config(container, image=IMAGE)
     assert spec == ContainerSpec(
@@ -484,11 +486,43 @@ def test_container_spec_from_config_maps_all_runtime_fields() -> None:
         env_vars=REQUIRED_ENV,
         labels=(WATCHTOWER_DISABLE_LABEL,),
         volumes=("/data:/data",),
+        mounts=(ContainerMount(BIND_SOURCE, BIND_TARGET, True),),
         healthcheck_cmd=HEALTHCHECK_CMD,
         healthcheck_options=" --health-interval 5s",
         restart_policy="always",
         ip=STATIC_IP,
     )
+
+
+def test_container_mount_read_only_and_validation() -> None:
+    read_write = render_run_command(
+        ContainerSpec(
+            image=IMAGE,
+            mounts=(ContainerMount(BIND_SOURCE, BIND_TARGET),),
+        )
+    )
+    read_only = render_run_command(
+        ContainerSpec(
+            image=IMAGE,
+            mounts=(ContainerMount(BIND_SOURCE, BIND_TARGET, True),),
+        )
+    )
+    assert BIND_OPTION in read_write
+    assert f"{BIND_OPTION}:ro" in read_only
+    with pytest.raises(ValidationError, match="invalid container mount"):
+        render_run_command(
+            ContainerSpec(
+                image=IMAGE,
+                mounts=((BIND_SOURCE, BIND_TARGET),),  # type: ignore[arg-type]
+            )
+        )
+    with pytest.raises(ValidationError, match="read_only"):
+        render_run_command(
+            ContainerSpec(
+                image=IMAGE,
+                mounts=(ContainerMount(BIND_SOURCE, BIND_TARGET, 1),),  # type: ignore[arg-type]
+            )
+        )
 
 
 def test_container_spec_renders_and_validates_static_ip() -> None:
