@@ -24,6 +24,9 @@ ENV_KEY = "CACHES_AUTO_COMPLETE_LOCATION"
 DEFAULT_LOCATION_KEY = "CACHES_DEFAULT_LOCATION"
 READ_VALUE = f"redis://{REDIS_HOST}:{REDIS_PORT}/9"
 FAILED_RUN = RunResult(1, "", "")
+CUSTOM_ENV_FILE = "container.env"
+QUOTED_ENV_FILE = "deploy env/container env"
+INVALID_ENV_FILES = ("", "../app.env", "config/", "~", "~/../app.env")
 
 
 def test_validation_and_redis_location() -> None:
@@ -46,9 +49,22 @@ def test_validation_and_redis_location() -> None:
 def test_env_set_command_replaces_key_atomically() -> None:
     command = env_set_command(WORKPATH, ENV_KEY, READ_VALUE)
     assert "test -f .env" in command
-    assert f"grep -v '^{ENV_KEY}='" in command
+    assert f"grep -v '^{ENV_KEY}=' -- .env" in command
     assert READ_VALUE in command
-    assert 'mv "$tmp" .env' in command
+    assert 'mv -- "$tmp" .env' in command
+
+
+def test_env_set_command_supports_custom_and_quoted_files() -> None:
+    custom = env_set_command(WORKPATH, ENV_KEY, READ_VALUE, env_file=CUSTOM_ENV_FILE)
+    assert f"test -f {CUSTOM_ENV_FILE}" in custom
+    assert f"mktemp -- {CUSTOM_ENV_FILE}.XXXXXX" in custom
+    assert f'mv -- "$tmp" {CUSTOM_ENV_FILE}' in custom
+    quoted = env_set_command(WORKPATH, ENV_KEY, READ_VALUE, env_file=QUOTED_ENV_FILE)
+    assert f"test -f '{QUOTED_ENV_FILE}'" in quoted
+    assert f"mktemp -- '{QUOTED_ENV_FILE}'.XXXXXX" in quoted
+    for bad in INVALID_ENV_FILES:
+        with pytest.raises(ValidationError, match="env file"):
+            env_set_command(WORKPATH, ENV_KEY, READ_VALUE, env_file=bad)
 
 
 def test_read_remote_env_value() -> None:
@@ -62,12 +78,34 @@ def test_read_remote_env_value() -> None:
             sudo: bool = False,
         ) -> RunResult:
             del timeout, input, sudo
-            assert f"grep -m1 '^{DEFAULT_LOCATION_KEY}='" in command
+            assert f"grep -m1 '^{DEFAULT_LOCATION_KEY}=' -- .env" in command
             return RunResult(0, f"{READ_VALUE}\n", "")
 
     assert (
         read_remote_env_value(FakeSsh(), WORKPATH, DEFAULT_LOCATION_KEY) == READ_VALUE
     )
+
+
+def test_read_remote_env_value_supports_custom_file_and_timeout() -> None:
+    session = RecordingSession(responses=[RunResult(0, f"{READ_VALUE}\n", "")])
+    assert (
+        read_remote_env_value(
+            session,
+            WORKPATH,
+            DEFAULT_LOCATION_KEY,
+            env_file=CUSTOM_ENV_FILE,
+            timeout=7.0,
+        )
+        == READ_VALUE
+    )
+    command, timeout, _sudo = session.runs[0]
+    assert f"-- {CUSTOM_ENV_FILE}" in command
+    assert timeout == 7.0
+    with pytest.raises(ValidationError, match="env file"):
+        read_remote_env_value(
+            session, WORKPATH, DEFAULT_LOCATION_KEY, env_file=INVALID_ENV_FILES[0]
+        )
+    assert len(session.runs) == 1
 
 
 def test_read_remote_env_value_errors() -> None:

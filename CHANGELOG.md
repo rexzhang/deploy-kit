@@ -5,6 +5,8 @@
 - Breaking change:
   - refactor(config)!: move systemd temporary directory out of wheel delivery
     - Remove WheelDeliveryConfigAbc.tmp_dir and add SystemdConfigAbc nested under EnvConfigAbc.systemd with unit_dir and tmp_dir defaults
+  - refactor(registry)!: encode timezone in version tags
+    - Format version tags with local minute and p/m/Z offset suffix; add VersionTag and VersionTagPolicy.parse, sort by instant, and stop recognizing old tags without offsets
 - Features:
   - feat(config): support per-environment registry overrides
     - Resolve env.<env>.registry when set, falling back to container.registry, and merge env.base.registry into each env
@@ -20,6 +22,14 @@
     - Format env-prefixed commit/timestamp tags, select matching tags newest first, and prune expired version tags through prune_tags while protecting supplied tags
   - feat(docker): add local image tag helpers and concurrent container stop
     - Expose list_local_image_tags, remove_local_image_tags and stop_containers returning per-container stop results
+  - feat(paths): add path validators and static backup prelude
+    - Add validate_absolute_path, validate_path_segment and static_backup_prelude with symlink, root and workpath containment guards
+  - feat(envfile): support custom remote env filenames
+    - Accept env_file and timeout in read_remote_env_value and env_file in env_set_command with quoted paths, traversal checks and option terminators
+  - feat(docker): add one-shot runner, bind mounts and logs builder
+    - Add ContainerSpec.bind_mounts, run_one_shot, one_shot_command prelude support and logs_command with validated and quoted options
+  - feat(clickhouse): format restore preflight output
+    - Add format_restore_preflight returning the preflight report with table row totals excluding views
 - Fixes:
   - fix(execution): invoke macOS say without shell interpolation
     - Pass the redacted message as argv and ignore OSError when say is unavailable

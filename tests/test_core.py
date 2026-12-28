@@ -61,7 +61,12 @@ from deploy_kit.execution import (
     run_warn,
 )
 from deploy_kit.pipeline import deploy_env, recreate_env_containers
-from deploy_kit.registry import VersionTagPolicy, prune_tags, prune_version_tags
+from deploy_kit.registry import (
+    VersionTag,
+    VersionTagPolicy,
+    prune_tags,
+    prune_version_tags,
+)
 from deploy_kit.ssh import RunResult
 from deploy_kit.wheel import (
     UploadedWheel,
@@ -95,9 +100,22 @@ PIP_TIMEOUT = 35.0
 VERSION_ENV = "dev"
 VERSION_COMMIT = "abc1234"
 VERSION_TZ = timezone(timedelta(hours=8))
-VERSION_NEWEST = datetime(2026, 12, 27, 12, 30, tzinfo=VERSION_TZ)
+VERSION_POSITIVE_TZ = timezone(timedelta(hours=8))
+VERSION_NEGATIVE_TZ = timezone(timedelta(hours=-5))
+VERSION_NEWEST = datetime(2026, 12, 27, 12, 30, 15, 999999, tzinfo=VERSION_TZ)
 VERSION_MIDDLE = datetime(2026, 12, 27, 11, 15, tzinfo=VERSION_TZ)
 VERSION_OLDEST = datetime(2026, 12, 26, 9, 0, tzinfo=VERSION_TZ)
+VERSION_NEWEST_TEXT = "dev-abc1234-20261227-1230p0800"
+VERSION_MIDDLE_TEXT = "dev-abc1234-20261227-1115p0800"
+VERSION_OLDEST_TEXT = "dev-abc1234-20261226-0900p0800"
+VERSION_UTC_TEXT = "dev-abc1234-20261227-0430Z"
+VERSION_NEGATIVE_TEXT = "dev-abc1234-20261226-2330m0500"
+INVALID_VERSION_TAGS = (
+    "dev-abc1234-20261227-1230",
+    "dev-abc1234-20261399-1230Z",
+    "dev-abc1234-20261227-1230p0000",
+    "dev-abc1234-20261227-1230p2400",
+)
 COMMAND_TIMEOUT = 45.0
 DEFAULT_REMOTE_TIMEOUT = 30.0
 DEFAULT_OUTPUT_TIMEOUT = 60.0
@@ -1121,14 +1139,61 @@ def test_version_tag_policy_formats_and_selects_newest_first() -> None:
     newest = policy.format(VERSION_COMMIT, VERSION_NEWEST)
     middle = policy.format(VERSION_COMMIT, VERSION_MIDDLE)
     oldest = policy.format(VERSION_COMMIT, VERSION_OLDEST)
-    assert newest == "dev-abc1234-20261227-1230"
+    assert newest == VERSION_NEWEST_TEXT
+    assert middle == VERSION_MIDDLE_TEXT
+    assert oldest == VERSION_OLDEST_TEXT
+    assert (
+        policy.format(
+            VERSION_COMMIT, datetime(2026, 12, 27, 4, 30, tzinfo=timezone.utc)
+        )
+        == VERSION_UTC_TEXT
+    )
+    assert (
+        policy.format(
+            VERSION_COMMIT, datetime(2026, 12, 26, 23, 30, tzinfo=VERSION_NEGATIVE_TZ)
+        )
+        == VERSION_NEGATIVE_TEXT
+    )
     assert policy.select(
-        ["other-abc1234-20261227-1300", oldest, "dev-broken", middle, newest]
+        [
+            "other-abc1234-20261227-1300p0800",
+            oldest,
+            "dev-broken",
+            middle,
+            newest,
+            "dev-abc1234-20261227-1230",
+        ]
     ) == (newest, middle, oldest)
     assert policy.latest([oldest, newest]) == newest
     assert policy.latest(["dev-broken"]) is None
     assert policy.expired([oldest, newest, middle]) == (oldest,)
     assert _version_policy(0).expired([newest, oldest]) == (newest, oldest)
+
+
+def test_version_tag_parse_round_trips_offset_and_ignores_old_format() -> None:
+    policy = _version_policy()
+    parsed = policy.parse(VERSION_NEWEST_TEXT)
+    assert parsed == VersionTag(
+        env=VERSION_ENV,
+        commit=VERSION_COMMIT,
+        built_at=datetime(2026, 12, 27, 12, 30, tzinfo=VERSION_POSITIVE_TZ),
+    )
+    assert parsed is not None
+    assert parsed.built_at.utcoffset() == timedelta(hours=8)
+    utc = policy.parse(VERSION_UTC_TEXT)
+    assert utc is not None and utc.built_at.utcoffset() == timedelta(0)
+    negative = policy.parse(VERSION_NEGATIVE_TEXT)
+    assert negative is not None
+    assert negative.built_at.utcoffset() == timedelta(hours=-5)
+    for bad in INVALID_VERSION_TAGS:
+        assert policy.parse(bad) is None
+    across_offsets = policy.select(
+        ["dev-abc1234-20261227-1100Z", "dev-abc1234-20261227-1400p0800"]
+    )
+    assert across_offsets == (
+        "dev-abc1234-20261227-1100Z",
+        "dev-abc1234-20261227-1400p0800",
+    )
 
 
 def test_version_tag_policy_validates_inputs() -> None:
@@ -1138,6 +1203,11 @@ def test_version_tag_policy_validates_inputs() -> None:
         _version_policy().format("not-a-commit", VERSION_NEWEST)
     with pytest.raises(ValidationError, match="timezone-aware"):
         _version_policy().format(VERSION_COMMIT, datetime(2026, 12, 27, 12, 30))
+    with pytest.raises(ValidationError, match="offset"):
+        _version_policy().format(
+            VERSION_COMMIT,
+            datetime(2026, 12, 27, 12, 30, tzinfo=timezone(timedelta(seconds=30))),
+        )
     with pytest.raises(ValidationError, match="retain_count"):
         VersionTagPolicy(env=VERSION_ENV, retain_count=-1)
     with pytest.raises(ValidationError, match="retain_count"):

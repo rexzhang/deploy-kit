@@ -36,6 +36,7 @@ from deploy_kit.docker import (
     format_container_stats,
     format_container_statuses,
     list_local_image_tags,
+    logs_command,
     one_shot_command,
     parse_container_stats,
     parse_container_statuses,
@@ -43,6 +44,7 @@ from deploy_kit.docker import (
     recreate_container,
     remove_local_image_tags,
     render_run_command,
+    run_one_shot,
     stop_containers,
     stream_image,
 )
@@ -84,6 +86,22 @@ EXTRA_IMAGE_REF = ImageRef(REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME, VERSIO
 CUSTOM_PLATFORM = "linux/arm64"
 EMPTY_PLATFORM = ""
 PULL_TIMEOUT = 75.0
+BIND_SOURCE = "~/app/backups"
+BIND_TARGET = "/backups"
+BIND_OPTION = '-v "$HOME"/app/backups:/backups'
+SHOT_PRELUDE = "set -e\ncd /srv/app\n"
+LOGS_SINCE = "1h"
+LOGS_GREP = "error|warn"
+LOGS_TAIL = 20
+INVALID_BIND_MOUNTS = (
+    ("relative", BIND_TARGET),
+    ("/srv/app/../etc", BIND_TARGET),
+    ("/srv/app:ro", BIND_TARGET),
+    ("/srv/app", "relative"),
+    ("/srv/app", "/../etc"),
+    ("/srv/app", "/data:ro"),
+)
+INVALID_CONTAINER_NAMES = ("", "bad name", "-leading", "bad/name", "bad\nname")
 
 
 class RecordingExecutor:
@@ -188,6 +206,70 @@ def test_render_long_and_one_shot_commands() -> None:
     )
     assert one_shot.startswith(f"cd {WORKDIR} && docker run --rm")
     assert "--restart" not in one_shot
+
+
+def test_one_shot_prelude_bind_mounts_and_execution() -> None:
+    spec = ContainerSpec(
+        image=IMAGE,
+        command=("manage.py", "migrate"),
+        env_file=".env",
+        bind_mounts=((BIND_SOURCE, BIND_TARGET),),
+    )
+    assert BIND_OPTION in render_run_command(spec)
+    command = one_shot_command(spec, workdir=WORKDIR, prelude=SHOT_PRELUDE)
+    assert command == (
+        f"{SHOT_PRELUDE}cd {WORKDIR} && docker run --rm "
+        f"--network {NETWORK} --platform={DEFAULT_CONTAINER_PLATFORM} "
+        f"--env-file .env {BIND_OPTION} {IMAGE} manage.py migrate"
+    )
+    session = RecordingSession()
+    executor = RecordingExecutor(remote_results=[RunResult(0, "done", "")])
+    result = run_one_shot(
+        session,
+        spec,
+        executor=executor,
+        workdir=WORKDIR,
+        prelude=SHOT_PRELUDE,
+        timeout=PULL_TIMEOUT,
+        quiet=True,
+        sudo=True,
+    )
+    assert result.stdout == "done"
+    assert executor.calls == [("remote", command, True, True)]
+    assert executor.remote_timeouts == [PULL_TIMEOUT]
+    failing = RecordingExecutor(remote_results=[RunResult(1, "", "failed")])
+    with pytest.raises(CommandError, match="rc=1"):
+        run_one_shot(session, spec, executor=failing, workdir=WORKDIR)
+    for source, target in INVALID_BIND_MOUNTS:
+        with pytest.raises(ValidationError, match="bind mount"):
+            one_shot_command(
+                ContainerSpec(
+                    image=IMAGE,
+                    command=("true",),
+                    bind_mounts=((source, target),),
+                ),
+                workdir=WORKDIR,
+            )
+
+
+def test_logs_command_builds_quoted_pipeline() -> None:
+    assert logs_command(CONTAINER_NAME) == f"docker logs {CONTAINER_NAME} 2>&1"
+    assert logs_command(
+        CONTAINER_NAME, since=LOGS_SINCE, grep=LOGS_GREP, tail=LOGS_TAIL
+    ) == (
+        f"docker logs --since {LOGS_SINCE} {CONTAINER_NAME} 2>&1 "
+        f"| grep -iE '{LOGS_GREP}' | tail -n {LOGS_TAIL}"
+    )
+    for name in INVALID_CONTAINER_NAMES:
+        with pytest.raises(ValidationError, match="container name"):
+            logs_command(name)
+    for tail in (0, -1, True):
+        with pytest.raises(ValidationError, match="tail"):
+            logs_command(CONTAINER_NAME, tail=tail)
+    with pytest.raises(ValidationError, match="logs option"):
+        logs_command(CONTAINER_NAME, since="1h\n")
+    with pytest.raises(ValidationError, match="logs option"):
+        logs_command(CONTAINER_NAME, grep="bad\x00pattern")
 
 
 def test_image_ref_env_tags() -> None:

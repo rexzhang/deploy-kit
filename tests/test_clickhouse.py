@@ -17,6 +17,7 @@ from deploy_kit.clickhouse import (
     ClickHouseTableKind,
     apply_clickhouse_restore,
     create_clickhouse_backup,
+    format_restore_preflight,
     load_backup_manifest,
     plan_clickhouse_restore,
     validate_backup_filename,
@@ -437,6 +438,48 @@ def test_backup_validation_errors_fail_before_io(tmp_path: Path) -> None:
     assert source.queries == []
     assert source.commands == []
     assert list(tmp_path.iterdir()) == []
+
+
+def test_format_restore_preflight_reports_table_rows_and_mode(tmp_path: Path) -> None:
+    source = _source_connection()
+    manifest = create_clickhouse_backup(
+        source,
+        app="emo",
+        env="dev",
+        output_dir=tmp_path,
+        database=SOURCE_DB,
+    )
+    target = FakeConnection()
+    target.databases = {TARGET_DB}
+    target.db_tables = {
+        TARGET_DB: {
+            SOLAR_TABLE: "ReplacingMergeTree",
+            ALLIANCE_TABLE: "ReplacingMergeTree",
+            VIEW_NAME: "View",
+        }
+    }
+    target.row_counts = {
+        (TARGET_DB, SOLAR_TABLE): SOLAR_ROWS,
+        (TARGET_DB, ALLIANCE_TABLE): ALLIANCE_ROWS,
+    }
+    plan = plan_clickhouse_restore(
+        target,
+        tmp_path,
+        manifest.archive_name,
+        target_database=TARGET_DB,
+        mode=ClickHouseRestoreMode.IN_PLACE,
+    )
+    text = format_restore_preflight(plan)
+    assert text == (
+        f"ClickHouse restore preflight: {manifest.archive_name}\n"
+        f"source database: {SOURCE_DB}\n"
+        f"target database: {TARGET_DB}\n"
+        f"tables: {len(manifest.tables)} "
+        f"(data tables rows: {SOLAR_ROWS + ALLIANCE_ROWS})\n"
+        "target exists: True; existing tables: 3\n"
+        "mode: in-place\n"
+        f"fingerprint: {plan.fingerprint}\n"
+    )
 
 
 def test_plan_restore_rejects_target_database_before_io(tmp_path: Path) -> None:

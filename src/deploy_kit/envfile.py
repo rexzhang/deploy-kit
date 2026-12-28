@@ -5,7 +5,7 @@ import shlex
 from urllib.parse import urlsplit, urlunsplit
 
 from deploy_kit.errors import EnvFileError, ValidationError
-from deploy_kit.paths import path_expr
+from deploy_kit.paths import path_expr, validate_absolute_path
 from deploy_kit.ssh import SshSession
 
 __all__ = [
@@ -15,6 +15,8 @@ __all__ = [
     "validate_env_key",
     "validate_env_value",
 ]
+
+DEFAULT_ENV_FILE = ".env"
 
 
 def validate_env_key(key: str) -> str:
@@ -40,33 +42,68 @@ def redis_location_with_db(location: str, db: int) -> str:
     )
 
 
-def read_remote_env_value(conn: SshSession, workpath: str, key: str) -> str:
+def _validate_env_file(env_file: str) -> str:
+    if (
+        not isinstance(env_file, str)
+        or not env_file
+        or env_file != env_file.strip()
+        or any(ord(char) < 32 or ord(char) == 127 for char in env_file)
+    ):
+        raise ValidationError("env file must be a non-empty single-line path")
+    if env_file.endswith("/"):
+        raise ValidationError("env file must not be a directory path")
+    if ".." in env_file.split("/"):
+        raise ValidationError("env file cannot contain '..'")
+    if env_file.startswith("/"):
+        return validate_absolute_path(env_file)
+    if env_file == "~" or env_file.startswith("~") and not env_file.startswith("~/"):
+        raise ValidationError("env file must be absolute, relative or under ~/")
+    return env_file
+
+
+def read_remote_env_value(
+    conn: SshSession,
+    workpath: str,
+    key: str,
+    *,
+    env_file: str = DEFAULT_ENV_FILE,
+    timeout: float | None = 30.0,
+) -> str:
     safe_key = validate_env_key(key)
+    file_expr = path_expr(_validate_env_file(env_file))
     command = (
-        f"cd {path_expr(workpath)} && " f"grep -m1 '^{safe_key}=' .env | cut -d= -f2-"
+        f"cd {path_expr(workpath)} && "
+        f"grep -m1 '^{safe_key}=' -- {file_expr} | cut -d= -f2-"
     )
-    result = conn.run(command, timeout=30.0)
+    result = conn.run(command, timeout=timeout)
     if not result.ok:
-        raise EnvFileError(f"failed to read {safe_key} from remote .env")
+        raise EnvFileError(f"failed to read {safe_key} from remote env file")
     value = result.stdout.rstrip("\r\n")
     if not value:
-        raise EnvFileError(f"remote .env has no {safe_key}")
+        raise EnvFileError(f"remote env file has no {safe_key}")
     return value
 
 
-def env_set_command(workpath: str, key: str, value: str) -> str:
+def env_set_command(
+    workpath: str,
+    key: str,
+    value: str,
+    *,
+    env_file: str = DEFAULT_ENV_FILE,
+) -> str:
     safe_key = validate_env_key(key)
     safe_value = validate_env_value(value)
+    file_expr = path_expr(_validate_env_file(env_file))
     return (
         "set -eu\n"
         f"work=$(cd {path_expr(workpath)} && pwd -P)\n"
         'cd "$work"\n'
-        "test -f .env\n"
-        "tmp=$(mktemp .env.XXXXXX)\n"
-        "trap 'rm -f \"$tmp\"' EXIT\n"
-        'cp -p .env "$tmp"\n'
-        f"grep -v '^{safe_key}=' .env > \"$tmp\" || true\n"
+        f"test -f {file_expr}\n"
+        f"tmp=$(mktemp -- {file_expr}.XXXXXX)\n"
+        "trap 'rm -f -- \"$tmp\"' EXIT\n"
+        f'cp -p -- {file_expr} "$tmp"\n'
+        f"grep -v '^{safe_key}=' -- {file_expr} > \"$tmp\" || true\n"
         f"printf '%s=%s\\n' {shlex.quote(safe_key)} {shlex.quote(safe_value)} >> \"$tmp\"\n"
-        'mv "$tmp" .env\n'
+        f'mv -- "$tmp" {file_expr}\n'
         "trap - EXIT\n"
     )

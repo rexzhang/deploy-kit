@@ -31,6 +31,7 @@ __all__ = [
     "RawClickHouseClient",
     "apply_clickhouse_restore",
     "create_clickhouse_backup",
+    "format_restore_preflight",
     "load_backup_manifest",
     "plan_clickhouse_restore",
     "validate_backup_filename",
@@ -774,6 +775,29 @@ def _apply_table_ddl(
             target_database,
         )
         conn.command(ddl)
+
+
+def format_restore_preflight(plan: ClickHouseRestorePlan) -> str:
+    """Format a read-only ClickHouse restore preflight report."""
+    manifest = plan.manifest
+    total_rows = sum(
+        table.rows
+        for table in manifest.tables
+        if table.kind is ClickHouseTableKind.TABLE
+    )
+    lines = [
+        f"ClickHouse restore preflight: {manifest.archive_name}",
+        f"source database: {manifest.source_database}",
+        f"target database: {plan.target_database}",
+        f"tables: {len(manifest.tables)} (data tables rows: {total_rows})",
+        (
+            f"target exists: {plan.target_exists}; "
+            f"existing tables: {len(plan.existing_tables)}"
+        ),
+        f"mode: {plan.mode.value}",
+        f"fingerprint: {plan.fingerprint}",
+    ]
+    return "\n".join(lines) + "\n"
 
 
 def apply_clickhouse_restore(

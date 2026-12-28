@@ -37,3 +37,9 @@ deploy-kit 只提供共享部署原语与配置模型；消费项目的部署脚
 - 重复的 `docker run ... ./manage.py ...` 命令、角色健康检查/环境变量计算和 SQL 构造应抽取为纯函数或统一命令构造器，CLI handler 只做参数校验、调用与输出。
 - 项目包纳入 mypy 检查范围；若 Docker 镜像复制整个仓库，将 `tools/` 加入 `.dockerignore`，避免部署工具实现进入应用镜像。
 - 测试从实际归属模块导入并 patch 符号，不依赖根入口脚本重新导出内部符号。
+
+## 通用部署原语边界
+
+- 路径校验、静态备份目录 shell 守卫、自定义 env 文件读写、一次性容器执行与 logs 构造、ClickHouse 恢复预检格式化使用 deploy-kit 对应模块；项目的配置字段名、挂载目标、迁移状态机、DDL、字段变换、失败提示和回滚策略留在项目侧。
+- 版本 tag 统一由 `VersionTagPolicy` 生成和解析：新格式编码本地时间及偏移，零偏移使用 `Z`，正/负偏移使用 `p`/`m` 后接 `HHMM`；旧无时区格式不再识别。
+- 一次性容器通过 `ContainerSpec`（含 `bind_mounts`）和 `run_one_shot` 执行，挂载路径和命令参数必须由 kit 引用，项目不拼接未校验 shell 片段。

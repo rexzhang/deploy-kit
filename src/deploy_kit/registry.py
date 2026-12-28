@@ -9,7 +9,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from deploy_kit.config import ImageRef
@@ -18,6 +18,7 @@ from deploy_kit.errors import RegistryError, ValidationError
 __all__ = [
     "ImageRef",
     "RegistryV2Client",
+    "VersionTag",
     "VersionTagPolicy",
     "prune_tags",
     "prune_version_tags",
@@ -193,6 +194,28 @@ _VERSION_TIME_FORMAT = "%Y%m%d-%H%M"
 
 
 @dataclass(frozen=True, slots=True)
+class VersionTag:
+    """Parsed env-prefixed timestamped image tag."""
+
+    env: str
+    commit: str
+    built_at: datetime
+
+
+def _format_offset(offset: timedelta) -> str:
+    total_seconds = int(offset.total_seconds())
+    if offset.microseconds or total_seconds % 60:
+        raise ValidationError("built_at offset must be whole minutes")
+    if abs(total_seconds) >= 24 * 60 * 60:
+        raise ValidationError("built_at offset is out of range")
+    if total_seconds == 0:
+        return "Z"
+    minutes = abs(total_seconds) // 60
+    sign = "p" if total_seconds > 0 else "m"
+    return f"{sign}{minutes // 60:02d}{minutes % 60:02d}"
+
+
+@dataclass(frozen=True, slots=True)
 class VersionTagPolicy:
     """Naming and retention policy for env-prefixed timestamped image tags."""
 
@@ -210,22 +233,60 @@ class VersionTagPolicy:
             raise ValidationError("retain_count must be a non-negative integer")
 
     def format(self, commit: str, built_at: datetime) -> str:
-        """Format ``<env>-<commit>-<YYYYmmdd-HHMM>`` from build identity."""
+        """Format an env-prefixed tag with local minute and encoded offset."""
         if not isinstance(commit, str) or not _COMMIT_RE.fullmatch(commit):
             raise ValidationError("invalid version tag commit")
-        if built_at.tzinfo is None or built_at.utcoffset() is None:
+        offset = built_at.utcoffset()
+        if built_at.tzinfo is None or offset is None:
             raise ValidationError("built_at must be timezone-aware")
-        return f"{self.env}-{commit}-{built_at.strftime(_VERSION_TIME_FORMAT)}"
+        return (
+            f"{self.env}-{commit}-"
+            f"{built_at.strftime(_VERSION_TIME_FORMAT)}{_format_offset(offset)}"
+        )
+
+    def parse(self, tag: str) -> VersionTag | None:
+        """Parse a matching version tag, or return None for unrelated input."""
+        if not isinstance(tag, str):
+            return None
+        pattern = re.compile(
+            rf"^{re.escape(self.env)}-([0-9a-f]+)-" r"(\d{8})-(\d{4})(Z|[pm]\d{4})$"
+        )
+        match = pattern.fullmatch(tag)
+        if match is None:
+            return None
+        date_text, time_text, suffix = match.groups()[1:]
+        try:
+            naive = datetime.strptime(f"{date_text}{time_text}", "%Y%m%d%H%M")
+        except ValueError:
+            return None
+        if suffix == "Z":
+            offset = timedelta(0)
+        else:
+            hours = int(suffix[1:3])
+            minutes = int(suffix[3:5])
+            if hours > 23 or minutes > 59:
+                return None
+            total_minutes = hours * 60 + minutes
+            if total_minutes == 0:
+                return None
+            if suffix[0] == "p":
+                offset = timedelta(minutes=total_minutes)
+            else:
+                offset = -timedelta(minutes=total_minutes)
+        try:
+            built_at = naive.replace(tzinfo=timezone(offset))
+        except ValueError:
+            return None
+        return VersionTag(env=self.env, commit=match.group(1), built_at=built_at)
 
     def select(self, tags: Iterable[str]) -> tuple[str, ...]:
-        """Select matching version tags, newest timestamp first."""
-        pattern = re.compile(rf"^{re.escape(self.env)}-([0-9a-f]+)-(\d{{8}}-\d{{4}})$")
-        matched = [
-            (tag, match.group(2))
-            for tag in tags
-            if (match := pattern.fullmatch(tag)) is not None
-        ]
-        matched.sort(key=lambda item: item[1], reverse=True)
+        """Select matching version tags, newest instant first."""
+        matched: list[tuple[str, VersionTag]] = []
+        for tag in tags:
+            parsed = self.parse(tag)
+            if parsed is not None:
+                matched.append((tag, parsed))
+        matched.sort(key=lambda item: (item[1].built_at, item[0]), reverse=True)
         return tuple(tag for tag, _ in matched)
 
     def latest(self, tags: Iterable[str]) -> str | None:

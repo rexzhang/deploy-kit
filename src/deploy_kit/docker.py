@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shlex
 import signal
 import subprocess
@@ -33,7 +34,7 @@ from deploy_kit.errors import (
     ValidationError,
 )
 from deploy_kit.execution import Executor, run_checked
-from deploy_kit.paths import path_expr
+from deploy_kit.paths import path_expr, validate_absolute_path
 from deploy_kit.ssh import RunResult, SshSession
 
 __all__ = [
@@ -53,6 +54,7 @@ __all__ = [
     "format_container_stats",
     "format_container_statuses",
     "list_local_image_tags",
+    "logs_command",
     "one_shot_command",
     "parse_container_stats",
     "parse_container_statuses",
@@ -61,6 +63,7 @@ __all__ = [
     "recreate_container",
     "remove_local_image_tags",
     "render_run_command",
+    "run_one_shot",
     "stop_containers",
     "stream_image",
 ]
@@ -137,6 +140,7 @@ class ContainerSpec:
     env_vars: tuple[tuple[str, str], ...] = ()
     labels: tuple[str, ...] = ()
     volumes: tuple[str, ...] = ()
+    bind_mounts: tuple[tuple[str, str], ...] = ()
     healthcheck_cmd: str = ""
     healthcheck_options: str = DEFAULT_HEALTHCHECK_OPTIONS
     restart_policy: str = DEFAULT_CONTAINER_RESTART_POLICY
@@ -169,6 +173,45 @@ class ContainerSpec:
         for key, _ in self.env_vars:
             if not key or "=" in key:
                 raise ValidationError("invalid environment key")
+        _bind_mount_options(self.bind_mounts)
+
+
+def _has_control(value: str) -> bool:
+    return any(ord(char) < 32 or ord(char) == 127 for char in value)
+
+
+def _bind_mount_options(mounts: Sequence[tuple[str, str]]) -> list[str]:
+    options: list[str] = []
+    for source, target in mounts:
+        if (
+            not isinstance(source, str)
+            or not isinstance(target, str)
+            or not source
+            or source != source.strip()
+            or _has_control(source)
+            or ":" in source
+            or ".." in source.split("/")
+        ):
+            raise ValidationError("invalid bind mount source")
+        if source == "~" or source.startswith("~/"):
+            normalized_source = source
+        else:
+            try:
+                normalized_source = validate_absolute_path(source)
+            except ValidationError:
+                raise ValidationError("invalid bind mount source") from None
+            if ":" in normalized_source:
+                raise ValidationError("invalid bind mount source")
+        try:
+            normalized_target = validate_absolute_path(target)
+        except ValidationError:
+            raise ValidationError("invalid bind mount target") from None
+        if ":" in normalized_target:
+            raise ValidationError("invalid bind mount target")
+        options.append(
+            f"-v {path_expr(normalized_source)}:{shlex.quote(normalized_target)}"
+        )
+    return options
 
 
 def _render_command(spec: ContainerSpec, *, one_shot: bool) -> str:
@@ -206,6 +249,7 @@ def _render_command(spec: ContainerSpec, *, one_shot: bool) -> str:
         parts.append(f"--label {shlex.quote(label)}")
     for volume in spec.volumes:
         parts.append(f"-v {shlex.quote(volume)}")
+    parts.extend(_bind_mount_options(spec.bind_mounts))
     parts.append(shlex.quote(spec.image))
     parts.extend(shlex.quote(part) for part in spec.command)
     return " ".join(parts)
@@ -218,9 +262,63 @@ def render_run_command(spec: ContainerSpec, *, workdir: str | None = None) -> st
     return command
 
 
-def one_shot_command(spec: ContainerSpec, *, workdir: str) -> str:
+def one_shot_command(spec: ContainerSpec, *, workdir: str, prelude: str = "") -> str:
     command = _render_command(spec, one_shot=True)
-    return f"cd {path_expr(workdir)} && {command}"
+    return f"{prelude}cd {path_expr(workdir)} && {command}"
+
+
+def run_one_shot(
+    conn: SshSession,
+    spec: ContainerSpec,
+    *,
+    executor: Executor,
+    workdir: str,
+    prelude: str = "",
+    timeout: float | None = None,
+    quiet: bool = False,
+    sudo: bool = False,
+) -> RunResult:
+    """Render and execute one remote disposable container."""
+    command = one_shot_command(spec, workdir=workdir, prelude=prelude)
+    return run_checked(
+        conn,
+        command,
+        executor=executor,
+        timeout=timeout,
+        quiet=quiet,
+        sudo=sudo,
+    )
+
+
+_CONTAINER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+
+
+def logs_command(
+    container: str,
+    *,
+    since: str = "",
+    grep: str = "",
+    tail: int | None = None,
+) -> str:
+    """Build a quoted remote docker logs pipeline."""
+    if not isinstance(container, str) or not _CONTAINER_NAME_RE.fullmatch(container):
+        raise ValidationError("invalid container name")
+    for value in (since, grep):
+        if not isinstance(value, str) or _has_control(value):
+            raise ValidationError("invalid logs option")
+    if tail is not None and (
+        isinstance(tail, bool) or not isinstance(tail, int) or tail < 1
+    ):
+        raise ValidationError("tail must be a positive integer")
+    parts = ["docker logs"]
+    if since:
+        parts.extend(("--since", shlex.quote(since)))
+    parts.extend((shlex.quote(container), "2>&1"))
+    if grep:
+        parts.extend(("|", "grep", "-iE", shlex.quote(grep)))
+    if tail is not None:
+        parts.extend(("|", "tail", "-n", str(tail)))
+    return " ".join(parts)
 
 
 def recreate_container(
