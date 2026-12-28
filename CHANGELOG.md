@@ -43,6 +43,9 @@
     - Document public APIs in module docstrings with repository guide links and sync packaged conventions
   - docs: update repository URLs to GitHub
     - Point package metadata, documentation, conventions, and module docstring guide links at github.com/rexzhang/deploy-kit
+- CI:
+  - ci: fix GitHub Actions containers and checkout
+    - Use public Python Alpine images, remove LAN pip and Alpine mirrors, replace the Gitea-style clone with actions/checkout, and glob wheel artifacts
 
 ## 0.3.0 - 20261227
 

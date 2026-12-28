@@ -15,30 +15,15 @@ jobs:
       matrix:
         python: ["3.11", "3.12", "3.13", "3.14", "3.15"]
     container:
-      image: crp.rexzhang.com/library/python:${{ matrix.python }}-alpine
-    env:
-      PIP_INDEX_URL: https://proxpi.h.rexzhang.com/index
+      image: python:${{ matrix.python }}-alpine
     steps:
       - name: Install git and build tools
         run: |
-          sed -i 's|dl-cdn.alpinelinux.org|mirror.h.rexzhang.com|g' /etc/apk/repositories
           apk add --no-cache git build-base
-      - name: Clone exact commit (LAN Gitea)
-        env:
-          TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TARGET_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          git init .
-          git remote add origin "https://oauth2:${TOKEN}@${GITHUB_SERVER_URL#https://}/${GITHUB_REPOSITORY}"
-          if git fetch --depth 1 origin "$TARGET_SHA"; then
-            git checkout --detach FETCH_HEAD
-          else
-            test -n "$PR_NUMBER"
-            git fetch --depth 1 origin "refs/pull/${PR_NUMBER}/head"
-            git checkout --detach FETCH_HEAD
-          fi
-          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+      - uses: actions/checkout@v6
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/cache@v6
         with:
           path: /root/.cache/pip
@@ -49,10 +34,10 @@ jobs:
       - name: Build and install wheel in isolated environment
         run: |
           python -m build --wheel --outdir /tmp/dist
-          ls /tmp/dist/deploy_kit-0.3.0-*.whl
+          ls /tmp/dist/deploy_kit-*.whl
           python -m venv /tmp/wheel-env
           /tmp/wheel-env/bin/python -m pip install -r requirements.d/mypy.txt
-          /tmp/wheel-env/bin/python -m pip install /tmp/dist/deploy_kit-0.3.0-*.whl
+          /tmp/wheel-env/bin/python -m pip install /tmp/dist/deploy_kit-*.whl
       - name: Pytest installed wheel
         run: /tmp/wheel-env/bin/python -m pytest -q
       - name: Strict mypy
@@ -60,30 +45,15 @@ jobs:
   pre-commit:
     runs-on: ubuntu-latest
     container:
-      image: crp.rexzhang.com/library/python:3.11-alpine
-    env:
-      PIP_INDEX_URL: https://proxpi.h.rexzhang.com/index
+      image: python:3.11-alpine
     steps:
       - name: Install git
         run: |
-          sed -i 's|dl-cdn.alpinelinux.org|mirror.h.rexzhang.com|g' /etc/apk/repositories
           apk add --no-cache git
-      - name: Clone exact commit (LAN Gitea)
-        env:
-          TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TARGET_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          git init .
-          git remote add origin "https://oauth2:${TOKEN}@${GITHUB_SERVER_URL#https://}/${GITHUB_REPOSITORY}"
-          if git fetch --depth 1 origin "$TARGET_SHA"; then
-            git checkout --detach FETCH_HEAD
-          else
-            test -n "$PR_NUMBER"
-            git fetch --depth 1 origin "refs/pull/${PR_NUMBER}/head"
-            git checkout --detach FETCH_HEAD
-          fi
-          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+      - uses: actions/checkout@v6
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Run pre-commit
         run: |
           python -m pip install "pre-commit~=4.7.0"
