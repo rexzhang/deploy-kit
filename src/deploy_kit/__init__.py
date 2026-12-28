@@ -7,7 +7,7 @@ from importlib import resources
 
 __all__ = ["__version__", "read_conventions"]
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 
 def read_conventions() -> str:

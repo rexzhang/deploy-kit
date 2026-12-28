@@ -38,7 +38,7 @@ Source uses `src` layout. The import-boundary test requires an installed package
 ```shell
 python -m build --wheel --outdir /tmp/deploy-kit-dist
 .venv/bin/python -m pip install -r requirements.d/mypy.txt
-.venv/bin/python -m pip install /tmp/deploy-kit-dist/deploy_kit-0.3.0-*.whl
+.venv/bin/python -m pip install /tmp/deploy-kit-dist/deploy_kit-0.4.0-*.whl
 .venv/bin/python -m pytest -q
 .venv/bin/python -m mypy
 ```

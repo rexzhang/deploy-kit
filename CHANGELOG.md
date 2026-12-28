@@ -2,6 +2,8 @@
 
 ## Next
 
+## 0.4.0 - 20261228
+
 - Breaking change:
   - refactor(config)!: move systemd temporary directory out of wheel delivery
     - Remove WheelDeliveryConfigAbc.tmp_dir and add SystemdConfigAbc nested under EnvConfigAbc.systemd with unit_dir and tmp_dir defaults
