@@ -44,10 +44,9 @@
   - docs: update repository URLs to GitHub
     - Point package metadata, documentation, conventions, and module docstring guide links at github.com/rexzhang/deploy-kit
 - CI:
-  - ci: fix GitHub Actions containers and checkout
+  - ci: fix GitHub Actions workflow for public runners
     - Use public Python Alpine images, remove LAN pip and Alpine mirrors, replace the Gitea-style clone with actions/checkout, and glob wheel artifacts
-  - ci: mark workspace safe for Git in container jobs
-    - Add the workspace to Git safe.directory after checkout so pre-commit can access the root-owned repository
+    - Register the mounted workspace in Git safe.directory for the pre-commit job so Git commands in the root container accept the runner-owned worktree
 
 ## 0.3.0 - 20261227
 

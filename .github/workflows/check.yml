@@ -24,8 +24,6 @@ jobs:
         with:
           repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - name: Mark workspace as safe Git directory
-        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - uses: actions/cache@v6
         with:
           path: /root/.cache/pip
