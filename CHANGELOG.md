@@ -14,6 +14,8 @@
     - Pull primary and extra image refs on the deploy host with platform, timeout and quiet options, and reuse it in the registry pipeline
   - feat(ssh): map sudo authentication failures to SshAuthError
     - Detect sudo authentication diagnostics on non-zero sudo commands and omit raw stderr from the raised error
+  - feat(config): add use_sudo to environment SSH config
+    - Add EnvSshConfigAbc.use_sudo boolean defaulting to False with strict bool validation for project-side sudo policy
   - feat(systemd): add unit validation, batch install and service pause helpers
     - Validate units before remote side effects, stage units in random private directories with cleanup, and expose pause_services, resume_services and services_paused with state verification and warning-only restoration failures
   - feat(wheel): add dependency wheels and local deployment planning
@@ -31,6 +33,8 @@
   - feat(clickhouse): format restore preflight output
     - Add format_restore_preflight returning the preflight report with table row totals excluding views
 - Fixes:
+  - fix(wheel): apply sudo to version queries and service verification
+    - Pass sudo through remote_version and require_active in deploy_remote_wheel, including the uninstall_failure warn fallback; remote_version accepts an optional sudo flag
   - fix(execution): invoke macOS say without shell interpolation
     - Pass the redacted message as argv and ignore OSError when say is unavailable
 

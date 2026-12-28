@@ -297,6 +297,7 @@ class EnvSshConfigAbc:
     ssh_password: str = field(default="", repr=False, compare=False)
     key_passphrase: str = field(default="", repr=False, compare=False)
     sudo_password: str = field(default="", repr=False, compare=False)
+    use_sudo: bool = False
     load_ssh_config: bool = True
 
 

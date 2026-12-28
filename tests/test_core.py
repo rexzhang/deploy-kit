@@ -753,6 +753,35 @@ name = "dev-web"
     assert (target.host, target.port, target.user) == (SSH_HOST, 2222, SSH_USER)
 
 
+def test_config_ssh_use_sudo_defaults_and_base_merge(tmp_path: Path) -> None:
+    assert EnvSshConfigAbc().use_sudo is False
+    path = _write_config(
+        tmp_path,
+        f"""
+[env.base.ssh]
+host = "{SSH_HOST}"
+user = "{SSH_USER}"
+use_sudo = true
+
+[env.dev.ssh]
+port = 2222
+""",
+    )
+    env = DeployConfig.from_toml(path, env=DEV_ENV).env
+    assert env.ssh.use_sudo is True
+    assert env.ssh.host == SSH_HOST
+    assert env.ssh.port == 2222
+
+
+def test_config_ssh_use_sudo_rejects_non_boolean(tmp_path: Path) -> None:
+    path = _write_config(
+        tmp_path,
+        f'[env.{DEV_ENV}.ssh]\nuse_sudo = "true"\n',
+    )
+    with pytest.raises(ConfigError, match=r"env\.dev\.ssh\.use_sudo"):
+        DeployConfig.from_toml(path, env=DEV_ENV)
+
+
 def test_config_empty_client_keys_uses_default_ssh_config(tmp_path: Path) -> None:
     path = _write_config(
         tmp_path,
@@ -1325,6 +1354,123 @@ def test_wheel_upload_uses_independent_staging_and_pip_policy(
     assert ssh.runs[5][0] == f"systemctl is-active {IMAGE_NAME}"
     assert ssh.runs[5][1] == COMMAND_TIMEOUT
     assert ssh.runs[6][0] == f"python3 -m pip show {IMAGE_NAME}"
+
+
+def test_remote_version_passes_sudo_to_executor(tmp_path: Path) -> None:
+    config = _wheel_config()
+    executor = CommandExecutor(tmp_path)
+    for sudo, response, expected in (
+        (True, _installed_show(WHEEL_VERSION), WHEEL_VERSION),
+        (False, _installed_show(WHEEL_VERSION), WHEEL_VERSION),
+        (True, _missing_show(), ""),
+    ):
+        ssh = FakeSsh()
+        ssh.responses = [response]
+        assert remote_version(ssh, config, executor=executor, sudo=sudo) == expected
+        assert ssh.runs == [(f"python3 -m pip show {IMAGE_NAME}", PIP_TIMEOUT, sudo)]
+
+
+def test_deploy_remote_wheel_applies_sudo_to_all_remote_commands(
+    tmp_path: Path,
+) -> None:
+    executor = CommandExecutor(tmp_path)
+    config = WheelConfigAbc(
+        build=WheelBuildConfigAbc(dist_name=IMAGE_NAME),
+        delivery=WheelDeliveryConfigAbc(
+            remote_dir=REMOTE_DIR,
+            reinstall="same_version",
+            pip_command=("python3", "-m", "pip"),
+            pip_timeout=PIP_TIMEOUT,
+            command_timeout=COMMAND_TIMEOUT,
+            pre_install_commands=("prepare-hook",),
+            post_install_commands=("post-hook",),
+            restart_services=(IMAGE_NAME,),
+            verify_services=(IMAGE_NAME,),
+        ),
+    )
+    for sudo in (True, False):
+        ssh = FakeSsh()
+        ssh.responses = [
+            RunResult(0, "", ""),
+            _installed_show(WHEEL_VERSION),
+            RunResult(0, "", ""),
+            RunResult(0, "", ""),
+            RunResult(0, "", ""),
+            RunResult(0, "", ""),
+            RunResult(0, "active\n", ""),
+            _installed_show(WHEEL_VERSION),
+        ]
+        assert (
+            deploy_remote_wheel(
+                ssh,
+                _uploaded(),
+                config,
+                executor=executor,
+                sudo=sudo,
+            )
+            == WHEEL_VERSION
+        )
+        assert len(ssh.runs) == 8
+        assert all(call_sudo is sudo for _, _, call_sudo in ssh.runs)
+        commands = [command for command, _, _ in ssh.runs]
+        assert commands[0] == "prepare-hook"
+        assert "show" in commands[1]
+        assert "uninstall" in commands[2]
+        assert "install -U" in commands[3]
+        assert commands[4] == "post-hook"
+        assert commands[5] == f"systemctl restart {IMAGE_NAME}"
+        assert commands[6] == f"systemctl is-active {IMAGE_NAME}"
+        assert "show" in commands[7]
+
+
+def test_wheel_uninstall_warn_fallback_uses_sudo(tmp_path: Path) -> None:
+    ssh = FakeSsh()
+    ssh.responses = [
+        _installed_show(WHEEL_VERSION),
+        RunResult(1, "", "uninstall failed"),
+        _missing_show(),
+        RunResult(0, "", ""),
+        _installed_show(WHEEL_VERSION),
+    ]
+    config = _wheel_config(reinstall="same_version", uninstall_failure="warn")
+    assert (
+        deploy_remote_wheel(
+            ssh,
+            _uploaded(),
+            config,
+            executor=CommandExecutor(tmp_path),
+            sudo=True,
+        )
+        == WHEEL_VERSION
+    )
+    assert len(ssh.runs) == 5
+    assert all(call_sudo is True for _, _, call_sudo in ssh.runs)
+    assert "show" in ssh.runs[2][0]
+
+
+def test_deploy_wheel_forwards_sudo_and_uploads(tmp_path: Path) -> None:
+    wheel = tmp_path / WHEEL_NAME
+    wheel.write_bytes(b"wheel")
+    config = _wheel_config()
+    ssh = FakeSsh()
+    ssh.responses = [
+        _missing_show(),
+        RunResult(0, "", ""),
+        _installed_show(WHEEL_VERSION),
+    ]
+    assert (
+        deploy_wheel(
+            ssh,
+            wheel,
+            config,
+            executor=CommandExecutor(tmp_path),
+            sudo=True,
+        )
+        == WHEEL_VERSION
+    )
+    assert len(ssh.puts) == 1
+    assert len(ssh.runs) == 3
+    assert all(call_sudo is True for _, _, call_sudo in ssh.runs)
 
 
 def test_wheel_reinstall_modes_control_uninstall(tmp_path: Path) -> None:

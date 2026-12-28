@@ -222,6 +222,7 @@ def remote_version(
     config: WheelConfigAbc,
     *,
     executor: Executor,
+    sudo: bool = False,
 ) -> str:
     dist_name, pip = _require_install_config(config)
     argv = [*pip, "show", dist_name]
@@ -232,6 +233,7 @@ def remote_version(
         timeout=config.delivery.pip_timeout,
         check=False,
         quiet=True,
+        sudo=sudo,
     )
     if result.return_code == 0:
         for line in result.stdout.splitlines():
@@ -316,7 +318,7 @@ def _uninstall_package(
         raise CommandError(
             "pip uninstall", result.return_code, detail="uninstall failed"
         )
-    remaining = remote_version(conn, config, executor=executor)
+    remaining = remote_version(conn, config, executor=executor, sudo=sudo)
     if remaining:
         raise CommandError(
             "pip uninstall",
@@ -336,7 +338,7 @@ def deploy_remote_wheel(
     _, pip = _require_install_config(config)
     for command in config.delivery.pre_install_commands:
         _run_remote_command(conn, executor, command, config, sudo=sudo, pip=False)
-    installed = remote_version(conn, config, executor=executor)
+    installed = remote_version(conn, config, executor=executor, sudo=sudo)
     if _should_uninstall(config.delivery.reinstall, installed, uploaded.version):
         _uninstall_package(conn, uploaded, config, pip, executor=executor, sudo=sudo)
     install = shlex.join(
@@ -358,9 +360,10 @@ def deploy_remote_wheel(
         conn,
         config.delivery.verify_services,
         executor=executor,
+        sudo=sudo,
         timeout=config.delivery.command_timeout,
     )
-    final_version = remote_version(conn, config, executor=executor)
+    final_version = remote_version(conn, config, executor=executor, sudo=sudo)
     if final_version != uploaded.version:
         raise CommandError(
             "pip version verify",

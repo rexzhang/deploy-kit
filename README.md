@@ -17,12 +17,12 @@ deploy-kit @ git+https://git.example/org/deploy-kit.git@<commit-sha>
 ## 模块
 
 - `errors`：公共异常层级；所有公开异常继承 `DeployError` 且仅由本模块导出
-- `ssh`：同步 SSH/SFTP 门面、并发命令、文件下载上传与流式传输；sudo 认证失败映射为 `SshAuthError`
+- `ssh`：同步 SSH/SFTP 门面、并发命令、文件下载上传与流式传输；sudo 认证失败映射为 `SshAuthError`；`EnvSshConfigAbc.use_sudo`（`config`）声明环境级 sudo 策略供项目读取
 - `execution`：脱敏执行器、原始结果边界、统一项目运行器助手（`run_local`、`run_local_warn`、`run_checked`、`run_warn`、`remote_output`）与 `say_it` 里程碑输出
 - `config`：`deploy.toml` 嵌套配置模型（`*ConfigAbc` 基类 + 项目 `DeployConfig`）、`DeployConfigAbc.from_toml` 加载、`ImageRef`、严格校验与命令模板；registry 默认来自顶层 `[container.registry]`，可按环境用 `[env.<env>.registry]` 完整覆盖（支持 `[env.base.registry]` 合并基底）；提供 `DeployEnv`、`PullPolicy`、`ReinstallMode`、`UninstallFailurePolicy` 等策略枚举，`EnvConfigAbc` 内嵌 `SystemdConfigAbc`、`WheelConfigAbc` 与 `PostgresConfigAbc`/`ClickHouseConfigAbc` 配置基类，以及承载项目/环境/容器与备份上下文的运行时 `DeploymentContext`
 - `registry`：镜像引用、Registry v2 读写与安全清理 tag；`VersionTagPolicy` 以 `<env>-<commit>-YYYYmmdd-HHMM[Z|p±HHMM|m±HHMM]` 格式化带本地时区偏移的版本 tag，`VersionTag`/`parse` 提供结构化解析，`prune_version_tags` 清理过期版本 tag 并保护滚动 tag，旧无时区格式不再识别
 - `docker`：容器规格、镜像构建/交付、状态观测与共享 Docker 命令/标签常量；`ContainerSpec.bind_mounts` 提供安全绑定路径，`one_shot_command`/`run_one_shot` 构造和执行一次性远端容器，`logs_command` 构造带引用参数的 Docker logs 管道；`pull_image` 在远端拉取主镜像与附加 tag，`list_local_image_tags`/`remove_local_image_tags` 封装本机镜像 tag 查询与删除，`stop_containers` 并发停止容器并返回逐容器结果
-- `wheel`：wheel 构建、上传、安装与版本校验；`WheelConfigAbc.dependencies` 声明先于主包安装的同批 wheel，`plan_wheels` 在连接前校验配置并按依赖顺序选择本地最新 wheel；上传超时由 `WheelDeliveryConfigAbc.upload_timeout` 配置
+- `wheel`：wheel 构建、上传、安装与版本校验；`WheelConfigAbc.dependencies` 声明先于主包安装的同批 wheel，`plan_wheels` 在连接前校验配置并按依赖顺序选择本地最新 wheel；上传超时由 `WheelDeliveryConfigAbc.upload_timeout` 配置；`deploy_wheel(sudo=True)` 对版本查询、安装流程与服务校验的全部远程命令统一提权（SFTP 上传除外），`remote_version` 接受可选 `sudo` 参数
 - `systemd`：单元校验与整批安装（`validate_units`、`install_units`）、重载、服务动作与运行中服务的暂停恢复原语（`pause_services`、`resume_services`、`services_paused`）；服务选择、标签和提示由调用方提供
 - `pipeline`：可组合的构建/交付/部署阶段
 - `clickhouse`：ClickHouse 整库备份、归档/清单校验、恢复预检与显式恢复；使用 `env`、`ClickHouseTableKind` 与 `ClickHouseRestoreMode` 表达配置与恢复模式，通过 `ClickHouseSession`、`ClickHouseQueryResult`、`RawClickHouseClient` 协议注入驱动，`format_restore_preflight` 格式化预检报告
