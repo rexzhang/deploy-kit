@@ -1,0 +1,159 @@
+# Configuration
+
+`deploy_kit.config` provides `*ConfigAbc` dataclass bases, strict TOML loading through `DeployConfigAbc.from_toml()`, shared deployment defaults, strategy enums, and the runtime `DeploymentContext`. The source docstrings on each class and property are authoritative for exact field defaults and validation; this guide covers the intended usage and extension workflow.
+
+## Loading model
+
+A project defines concrete dataclasses derived from the kit bases:
+
+```python
+from dataclasses import dataclass, field
+from deploy_kit.config import (
+    DeployConfigAbc,
+    EnvConfigAbc,
+    EnvContainerConfigAbc,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class AppEnvConfig(EnvConfigAbc[EnvContainerConfigAbc]):
+    containers: dict[str, EnvContainerConfigAbc] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class AppConfig(DeployConfigAbc[AppEnvConfig]):
+    env: AppEnvConfig = field(default_factory=AppEnvConfig)
+    name: str = "example-app"
+```
+
+The `name` line demonstrates a changed project default. It can instead be inherited and supplied by a top-level `name = "example-app"` TOML key; either form is valid, but do not confuse changing a default with concretizing a generic field.
+
+`from_toml(path, env=...)` reads a TOML file, applies strict key/type validation, selects one environment, and maps it with `dataclass-wizard`. `env` is keyword-only. If omitted and exactly one non-`base` environment exists, that environment is selected; otherwise the error lists available environments. Only the selected environment is validated and normalized.
+
+`[env.base]` is merged recursively into the selected environment table before validation. Nested tables such as SSH, containers, postgres, and wheel are deep-merged, with the selected environment winning on conflicting keys. Top-level registry settings are not merged field-by-field with a per-environment registry override.
+
+Validation failures use `ConfigError` containing a key path and a fixed reason. Error messages do not echo raw values, secrets, the TOML document, or a chained exception. Unknown keys, wrong types, missing required fields, invalid enum values, and invalid list items are rejected; no compatibility aliases or deprecated key mappings exist.
+
+## Configuration hierarchy
+
+- `DeployConfigAbc`: top-level `env`, `name`, and `container`. Provides derived properties `wheel`, `registry`, `image_ref`, `image_full_name`, and `ssh_target`, plus `container_name(role)` and `deployment_context_for(application_containers=())`.
+- `ContainerConfigAbc`: top-level `registry` and `build`.
+- `RegistryConfigAbc`: `host`, `namespace`, `image`, `untagged_env` (default `"prd"`). `require_components()` reports missing components.
+- `BuildConfigAbc`: base image, platform, build args, pull/inspect/prune policy, and pre-build commands.
+- `EnvConfigAbc`: environment name, SSH settings, `workpath`, container defaults and delivery, backup paths, nested PostgreSQL/ClickHouse/systemd configuration, container mapping, wheel configuration, post-deploy commands, optional registry override.
+- `EnvContainerConfigAbc`: one container definition: name, command, publish, env file, env vars, labels, volumes, network, platform, healthcheck, restart policy.
+- `EnvSshConfigAbc`: host, port, user, known hosts, jump host, client keys, passwords/passphrase fields, `use_sudo`, and `load_ssh_config`.
+- `EnvContainerDeliveryConfigAbc`: delivery mode, compressor, remote load command, remote pull platform, restart command.
+- `WheelConfigAbc`: build and delivery settings plus dependency wheel names, owned by the selected environment.
+- `PostgresConfigAbc`, `ClickHouseConfigAbc`, `SystemdConfigAbc`: database and systemd defaults used by their respective workflows.
+
+Strategy enums are string enums:
+
+| Enum | Values |
+| --- | --- |
+| `DeliveryMode` | `registry`, `stream`, `local` |
+| `Compressor` | `zstd`, `gzip` |
+| `DeployEnv` | `local`, `dev`, `test`, `uat`, `prd` |
+| `PullPolicy` | `skip`, `warn`, `check` |
+| `ReinstallMode` | `same_version`, `always`, `never` |
+| `UninstallFailurePolicy` | `abort`, `warn` |
+
+TOML values are strings; direct dataclass construction coerces matching strings as well. Invalid values raise `ConfigError` with the field path.
+
+## Inheritance rules
+
+`*ConfigAbc` subclasses should declare only new fields or fields whose type, default, or metadata actually change. The loader inspects runtime `get_type_hints()` and `dataclasses.fields()`, so unchanged inherited fields are validated normally. The full mandatory rules are packaged in [CONVENTIONS.md](../src/deploy_kit/CONVENTIONS.md).
+
+Re-declare a field when:
+
+- A generic field must be concretized, such as `EnvConfig.containers` or `DeployConfig.env`.
+- A default changes, such as a project name, base image, or pruning policy.
+- A nested field narrows to a project subclass, such as `ContainerConfig.build` or `EnvConfig.wheel`.
+- The project adds a field.
+
+When re-declaring a field that carries metadata (`port`, `positive`, `non_negative`, `choices`), repeat the metadata in `field(...)`. Otherwise validation is lost. For a container mapping, repeat `field(default_factory=dict)`. For `DeployConfig.env`, use a single concrete environment type and a default factory.
+
+Fields not re-declared keep the base annotation and base instance type. If a nested object is typed as a base class, the loader produces that base class and cannot map project-only fields into it.
+
+## Registry, images, and environment selection
+
+Image references use `config.ImageRef`, re-exported as the same class by `deploy_kit.registry` and `deploy_kit.docker`. It contains `host`, `namespace`, `image`, and optional `tag`; components reject empty or unsafe shell-sensitive values.
+
+Top-level `[container.registry]` is the default. If the selected environment provides `[env.<env>.registry]`, that table is used as a complete replacement, not a field-level overlay. `[env.base.registry]` may supply shared values to all environments before selection. `ImageRef.for_env()` uses the environment name as the tag unless `untagged_env` matches, in which case the reference has no tag. Invalid registry components surface as `ConfigError`.
+
+```toml
+[container.registry]
+host = "registry.example.test"
+namespace = "example-team"
+image = "example-app"
+untagged_env = "prd"
+```
+
+## Environment and delivery settings
+
+```toml
+[env.dev]
+workpath = "/srv/example-app/dev"
+container_env_file = "container.env"
+container_network = "server"
+backups_dir_name = "backups"
+
+[env.dev.ssh]
+host = "deploy-dev.example.test"
+user = "deploy"
+known_hosts = "~/.ssh/known_hosts"
+use_sudo = false
+
+[env.dev.containers.app]
+command = ["/usr/local/bin/start-app"]
+publish = "8080:8080"
+```
+
+`workpath` and `backups_dir_name` feed path helpers and backup directory calculations. `containers.<name>` fills `name` from the table key when omitted. `container_delivery.mode` selects normal registry delivery, direct image streaming, or local-only operations. `container_delivery.restart_command` is a project-owned command template; when set, pipeline execution uses it instead of automatic container recreation.
+
+SSH target construction is lazy. `env.to_ssh_target()` returns `None` when no host is set; when a host is set, `user` is required. Empty secret fields become `None`. `write`-only/read-only access and `load_ssh_config` affect connection behavior; see [ssh.md](ssh.md).
+
+PostgreSQL, ClickHouse, and systemd tables live under the selected environment:
+
+```toml
+[env.dev.postgres]
+image = "postgres:18-alpine"
+admin_database_uri = "postgres://admin:change-me@db.example.test:5432/example"
+restore_target_db = "example_restore"
+keep_days = 10
+migration_table = "django_migrations"
+
+[env.dev.clickhouse]
+backup_container_dir = "/backups"
+schema_timeout = 600.0
+backup_timeout = 7200.0
+restore_timeout = 7200.0
+
+[env.dev.systemd]
+unit_dir = "/etc/systemd/system"
+tmp_dir = "/tmp"
+```
+
+Do not commit real URIs or credentials. `admin_database_uri` is excluded from `repr`; the same applies to SSH secret fields. Use a temporary or injected configuration in tests.
+
+Wheel settings belong only to the selected environment: `[env.<env>.wheel].dependencies`, `[env.<env>.wheel.build]`, and `[env.<env>.wheel.delivery]`. `DeployConfigAbc.wheel` is a read-only property pointing to the selected environment's wheel configuration. See [wheel.md](wheel.md).
+
+## Derived properties and deployment context
+
+- `wheel` returns the selected environment's wheel configuration.
+- `registry` validates and returns the selected environment's registry override, or the top-level registry.
+- `image_ref` constructs the image reference for the selected environment.
+- `image_full_name` returns `image_ref.full_name()`.
+- `ssh_target` returns `env.to_ssh_target()`, raising `ConfigError` when no SSH host is configured.
+- `container_name(role)` returns the deterministic name `{name}-{env.name}-{role}`.
+- `deployment_context_for(application_containers=())` builds `DeploymentContext`, which separates runtime identity from database configuration: application name, environment name, workpath, network, env file, application containers, and backup path settings.
+
+Derived properties validate lazily when accessed. Use properties for zero-argument derived values and methods for parameterized behavior. Keep fields non-Optional when they have a clear default; reserve `None` for genuine runtime absence.
+
+## Command templates
+
+`render_command_template()` safely expands project command templates. Supported placeholders are `{project}`, `{env}`, `{workpath}`, `{image}`, and `{container:<name>}`. Values are shell-quoted by the kit; `${environment_variable}` and other shell parameter expansions are left intact. Unknown placeholders or unknown container names raise `ConfigError`. Prefer templates for restart and post-deploy commands instead of manually concatenating shell fragments.
+
+## Shared constants
+
+`config` exports `DEFAULT_BASE_IMAGE`, `DEFAULT_PG_IMAGE`, `DEFAULT_CONTAINER_ENV_FILE`, `DEFAULT_CONTAINER_NETWORK`, `DEFAULT_CONTAINER_PLATFORM`, `DEFAULT_CONTAINER_RESTART_POLICY`, and `DEFAULT_HEALTHCHECK_OPTIONS`. `docker` exports `DOCKER_PULL_CMD`, `DOCKER_BUILD_CMD`, `WATCHTOWER_DISABLE_LABEL`, `DOCKER_PS_JSON`, `DOCKER_STATS_JSON`, and `HOST_STATS_CMD`. Consumer projects import these values rather than restating them.

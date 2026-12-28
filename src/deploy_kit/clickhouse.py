@@ -1,4 +1,7 @@
-"""ClickHouse whole-database backup, archive verification and restore."""
+"""ClickHouse whole-database backup, archive verification and restore.
+
+Repository guide: https://gitea.h.rexzhang.com:55555/rex/deploy-kit/src/branch/main/docs/clickhouse.md
+"""
 
 import gzip
 import hashlib
@@ -39,7 +42,9 @@ __all__ = [
     "verify_backup_archive",
 ]
 
+# Current backup archive and manifest format version; other versions are rejected.
 BACKUP_FORMAT = 1
+# Buffer size used when hashing, streaming, and copying archive data.
 CHUNK_SIZE = 1024 * 1024
 
 _ARCHIVE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.tar\.gz$")
@@ -54,11 +59,24 @@ _SCHEMA_ONLY_ENGINES = frozenset(
 
 
 class ClickHouseTableKind(StrEnum):
+    """Classification of a backup table entry.
+
+    ``TABLE`` entries carry row data (a Native data file and row count);
+    ``VIEW`` entries are schema-only and have no data fields.
+    """
+
     TABLE = "table"
     VIEW = "view"
 
 
 class ClickHouseRestoreMode(StrEnum):
+    """Restore behavior for a target database.
+
+    ``EMPTY_TARGET`` requires the target to have no tables.
+    ``IN_PLACE`` requires the existing table-name set to equal the backup
+    table set and permits replacing those tables.
+    """
+
     EMPTY_TARGET = "empty-target"
     IN_PLACE = "in-place"
 
@@ -67,13 +85,17 @@ class ClickHouseQueryResult(Protocol):
     """Minimal result surface returned by ClickHouseSession.query."""
 
     @property
-    def rows(self) -> Sequence[Sequence[Any]]: ...
+    def rows(self) -> Sequence[Sequence[Any]]:
+        """Rows returned by the query; callers read scalar values from row indexes."""
+        ...
 
 
 class RawClickHouseClient(Protocol):
     """Raw streaming interface used for Native format transfer."""
 
-    def raw_stream(self, query: str, *, fmt: str | None = None) -> BinaryIO: ...
+    def raw_stream(self, query: str, *, fmt: str | None = None) -> BinaryIO:
+        """Open a binary stream for a query, using ``fmt`` when the driver supports it."""
+        ...
 
     def raw_insert(
         self,
@@ -81,7 +103,9 @@ class RawClickHouseClient(Protocol):
         *,
         insert_block: BinaryIO | None = None,
         fmt: str | None = None,
-    ) -> object: ...
+    ) -> object:
+        """Insert a binary block into ``table``, typically with ``fmt="Native"``."""
+        ...
 
 
 class ClickHouseSession(Protocol):
@@ -91,19 +115,34 @@ class ClickHouseSession(Protocol):
         self,
         sql: str,
         parameters: Mapping[str, Any] | None = None,
-    ) -> ClickHouseQueryResult: ...
+    ) -> ClickHouseQueryResult:
+        """Execute a read query and return rows for inspection."""
+        ...
 
     def command(
         self,
         sql: str,
         parameters: Mapping[str, Any] | None = None,
-    ) -> object: ...
+    ) -> object:
+        """Execute a non-query statement such as DDL."""
+        ...
 
-    def raw_client(self) -> RawClickHouseClient: ...
+    def raw_client(self) -> RawClickHouseClient:
+        """Return the raw client used for Native export and insertion."""
+        ...
 
 
 @dataclass(frozen=True, slots=True)
 class ClickHouseBackupTable:
+    """One table or view entry in a backup manifest.
+
+    ``rows`` is the source row count at backup time (zero for views).
+    ``sql_file`` and ``sql_sha256`` identify the stored DDL member; data-file
+    fields are ``None`` for views and populated for data tables. Checksums
+    are lowercase SHA-256 hex strings, and ``data_bytes`` is the compressed
+    data member size.
+    """
+
     name: str
     engine: str
     kind: ClickHouseTableKind
@@ -117,6 +156,13 @@ class ClickHouseBackupTable:
 
 @dataclass(frozen=True, slots=True)
 class ClickHouseBackupManifest:
+    """Validated backup manifest and archive metadata.
+
+    ``env`` maps to the JSON ``stage`` field. ``tables`` lists every table and
+    view in deterministic order. Archive fields identify and checksum the
+    published ``.tar.gz`` archive described by this manifest.
+    """
+
     format_version: int
     app: str
     env: str
@@ -131,6 +177,14 @@ class ClickHouseBackupManifest:
 
 @dataclass(frozen=True, slots=True)
 class ClickHouseRestorePlan:
+    """Read-only preflight result for restoring a backup into a target database.
+
+    ``existing_tables`` contains ordered ``(table, engine)`` pairs observed on
+    the target. ``fingerprint`` covers the archive identity, target database,
+    mode, and observed target state; it must be echoed as the confirmation
+    value when applying the restore.
+    """
+
     manifest: ClickHouseBackupManifest
     target_database: str
     mode: ClickHouseRestoreMode
@@ -141,6 +195,12 @@ class ClickHouseRestorePlan:
 
 @dataclass(frozen=True, slots=True)
 class ClickHouseRestoreResult:
+    """Result of an applied restore.
+
+    ``row_counts`` contains sorted ``(table, actual_rows)`` pairs for restored
+    data tables only; views are excluded.
+    """
+
     target_database: str
     row_counts: tuple[tuple[str, int], ...]
 
@@ -152,12 +212,23 @@ def _quote_identifier(name: str) -> str:
 
 
 def validate_target_database(name: str) -> str:
+    """Validate a ClickHouse target database identifier.
+
+    The name must match ``^[A-Za-z_][A-Za-z0-9_]*$``. Returns the name
+    unchanged and raises ``ValidationError`` otherwise.
+    """
     if not _TARGET_DATABASE_RE.fullmatch(name):
         raise ValidationError(f"目标数据库名非法: {name!r}")
     return name
 
 
 def validate_backup_filename(name: str) -> str:
+    """Validate a backup archive filename.
+
+    The name must start with an alphanumeric character, contain only
+    alphanumerics, dots, underscores, and hyphens, and end in ``.tar.gz``.
+    Returns the name unchanged and raises ``ValidationError`` otherwise.
+    """
     if not _ARCHIVE_NAME_RE.fullmatch(name):
         raise ValidationError(f"备份归档文件名非法: {name!r}")
     return name
@@ -313,6 +384,17 @@ def _parse_table(raw: object) -> ClickHouseBackupTable:
 def load_backup_manifest(
     backup_dir: Path, archive_name: str
 ) -> ClickHouseBackupManifest:
+    """Load and validate the sidecar manifest for a backup archive.
+
+    Reads ``<backup_dir>/<archive_name>.manifest`` as JSON and validates the
+    format version, required fields, app/stage names, non-empty table list,
+    unique table names and file paths, table-kind-specific data fields,
+    lowercase SHA-256 values, and agreement with ``archive_name``.
+
+    Raises ``ValidationError`` for an invalid archive filename and
+    ``ClickHouseBackupError`` for missing, unreadable, malformed, unsupported,
+    or inconsistent manifest content.
+    """
     archive_name = validate_backup_filename(archive_name)
     manifest_path = backup_dir / f"{archive_name}.manifest"
     try:
@@ -442,6 +524,14 @@ def _process_archive(
 
 
 def verify_backup_archive(backup_dir: Path, manifest: ClickHouseBackupManifest) -> None:
+    """Verify a backup archive against its manifest without extracting it.
+
+    Checks archive existence, exact byte size, archive SHA-256, tar member
+    safety (regular files only, declared and unique names), completeness,
+    per-member SHA-256 values, and equality between the embedded
+    ``manifest.json`` and the manifest payload without archive metadata.
+    Raises ``ClickHouseBackupError`` on any mismatch or archive read failure.
+    """
     _process_archive(backup_dir, manifest)
 
 
@@ -522,6 +612,22 @@ def create_clickhouse_backup(
     output_dir: Path,
     database: str,
 ) -> ClickHouseBackupManifest:
+    """Create a whole-database ClickHouse backup archive and manifest.
+
+    Validates app, environment, and database inputs before I/O. Tables are
+    enumerated by name; engines in the schema-only set are marked ``VIEW`` and
+    receive DDL only, while data tables also receive a row count and a
+    gzip-compressed Native data stream. Files are staged under ``output_dir``,
+    then the archive and sidecar manifest are published without overwriting
+    existing files. The archive name is
+    ``<app>-<env>-clickhouse-<UTC YYYYmmdd-HHMMSS>.tar.gz``.
+
+    Returns the manifest describing the published backup. Raises
+    ``ValidationError`` for invalid app/env/database input and
+    ``ClickHouseBackupError`` for missing schema, invalid output state,
+    existing backup files, or archive publication failures. Temporary staging
+    is removed on failure; driver/query exceptions may propagate from ``conn``.
+    """
     if not _NAME_RE.fullmatch(app) or not _NAME_RE.fullmatch(env):
         raise ValidationError("app/stage 名称非法")
     if not database:
@@ -705,6 +811,19 @@ def plan_clickhouse_restore(
     target_database: str,
     mode: ClickHouseRestoreMode,
 ) -> ClickHouseRestorePlan:
+    """Build a read-only preflight plan for restoring a ClickHouse backup.
+
+    Validates mode and target database, loads and verifies the archive from
+    its manifest, then observes target database existence, tables, and active
+    parts. ``empty-target`` rejects any existing tables; ``in-place`` requires
+    the existing table-name set to equal the backup table-name set. The
+    returned fingerprint covers archive identity, target name, mode, target
+    existence, ``(table, engine)`` pairs, and active part row/byte/count data.
+
+    Raises ``ValidationError`` for an invalid mode or target name and
+    ``ClickHouseBackupError`` for archive validation or incompatible target
+    state. Performs no writes.
+    """
     try:
         selected_mode = ClickHouseRestoreMode(mode)
     except ValueError:
@@ -778,7 +897,14 @@ def _apply_table_ddl(
 
 
 def format_restore_preflight(plan: ClickHouseRestorePlan) -> str:
-    """Format a read-only ClickHouse restore preflight report."""
+    """Format a read-only ClickHouse restore preflight report.
+
+    Returns a newline-terminated report containing the archive filename,
+    source and target databases, total manifest table count with data-row
+    total for ``TABLE`` entries only (views excluded), target existence and
+    existing table count, restore mode, and confirmation fingerprint. The
+    function does not print or access a ClickHouse connection.
+    """
     manifest = plan.manifest
     total_rows = sum(
         table.rows
@@ -807,6 +933,25 @@ def apply_clickhouse_restore(
     plan: ClickHouseRestorePlan,
     confirm: str,
 ) -> ClickHouseRestoreResult:
+    """Apply a confirmed ClickHouse restore plan.
+
+    ``confirm`` must be non-empty and equal ``plan.fingerprint``; otherwise
+    ``ValidationError`` is raised before any I/O. The current target state is
+    re-read and its fingerprint recomputed; a changed state raises
+    ``ClickHouseBackupError`` without writing. The archive is verified and
+    extracted to a temporary directory, the target database is created when
+    absent, existing views/schema-only objects are dropped before base tables,
+    base DDL is retargeted and applied in manifest order, non-empty data
+    tables are streamed from gzip Native files via ``raw_insert``, and view
+    DDL is applied after data. Post-restore checks reject row counts greater
+    than the backup and require the final table-name set to equal the
+    manifest.
+
+    Returns actual row counts for data tables only. Failures during insertion
+    are wrapped as ``ClickHouseBackupError``. The restore is not transactional
+    across objects, so a failure can leave partial database state; temporary
+    extraction files are cleaned up automatically.
+    """
     if not confirm:
         raise ValidationError("restore --apply 需要 --confirm <指纹>")
     if confirm != plan.fingerprint:

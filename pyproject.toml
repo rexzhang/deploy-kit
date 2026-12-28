@@ -10,6 +10,10 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = ["asyncssh~=2.24.2", "dataclass-wizard~=1.0.0"]
 
+[project.urls]
+Documentation = "https://gitea.h.rexzhang.com:55555/rex/deploy-kit/src/branch/main/docs/index.md"
+Repository = "https://gitea.h.rexzhang.com:55555/rex/deploy-kit"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

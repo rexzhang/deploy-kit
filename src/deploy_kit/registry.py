@@ -1,4 +1,10 @@
-"""Container registry reference helpers and safe tag pruning."""
+"""Container registry reference helpers and safe tag pruning.
+
+``ImageRef`` is re-exported from ``deploy_kit.config`` for convenience and is
+the same class used by the registry and Docker modules.
+
+Repository guide: https://gitea.h.rexzhang.com:55555/rex/deploy-kit/src/branch/main/docs/containers.md
+"""
 
 from __future__ import annotations
 
@@ -47,7 +53,15 @@ def _next_page_path(next_url: str, base: str) -> str:
 
 
 class RegistryV2Client:
-    """Small synchronous Docker Registry v2 HTTP client."""
+    """Small synchronous Docker Registry v2 HTTP client.
+
+    Requests target ``https://<host>/v2/<repo>``. If Docker credentials exist
+    for ``host`` in ``~/.docker/config.json`` (or ``credentials_path``), their
+    Basic auth value is loaded once and sent with requests. Missing or
+    non-string credential entries mean unauthenticated requests; unreadable
+    files, malformed JSON, invalid base64, or auth values without a colon
+    raise ``RegistryError``.
+    """
 
     def __init__(
         self,
@@ -57,6 +71,12 @@ class RegistryV2Client:
         credentials_path: Path | None = None,
         timeout: float = 30.0,
     ) -> None:
+        """Create a client for ``host`` and repository ``repo``.
+
+        ``credentials_path`` defaults to ``~/.docker/config.json`` and
+        ``timeout`` is applied to each HTTP request. Raises ``RegistryError``
+        for empty host/repository or malformed registry credentials.
+        """
         if not host or not repo:
             raise RegistryError("registry host and repository are required")
         self._base = f"https://{host}/v2/{repo}"
@@ -116,6 +136,13 @@ class RegistryV2Client:
             raise RegistryError("registry transport failed") from None
 
     def list_tags(self) -> list[str]:
+        """Return all repository tag names by paginating the tags endpoint.
+
+        Requests use ``n=1000`` pages and follow ``Link: rel="next"`` headers.
+        The response must be a JSON object whose ``tags`` value is a list of
+        strings; otherwise ``RegistryError`` is raised. Transport and HTTP
+        failures propagate as ``RegistryError`` without automatic retries.
+        """
         tags: list[str] = []
         page: str | None = "/tags/list?n=1000"
         while page:
@@ -139,6 +166,12 @@ class RegistryV2Client:
         return tags
 
     def get_digest(self, tag: str) -> str:
+        """Return the manifest digest for a tag using a ``HEAD`` request.
+
+        Rejects an empty tag or a tag containing ``/``. Requires the
+        ``docker-content-digest`` response header and raises ``RegistryError``
+        when it is missing or the request fails.
+        """
         if not tag or "/" in tag:
             raise RegistryError("invalid registry tag")
         _, headers = self._request("HEAD", f"{self._base}/manifests/{tag}")
@@ -148,6 +181,12 @@ class RegistryV2Client:
         return digest
 
     def delete_manifest(self, digest: str) -> None:
+        """Delete the manifest identified by a ``sha256:`` digest.
+
+        Raises ``RegistryError`` for an invalid digest, authentication or
+        unsupported-method HTTP failures, other HTTP errors, and transport
+        failures. It never retries automatically.
+        """
         if not digest.startswith("sha256:"):
             raise RegistryError("invalid manifest digest")
         self._request("DELETE", f"{self._base}/manifests/{digest}")
@@ -159,7 +198,19 @@ def prune_tags(
     delete: Sequence[str],
     protect: Sequence[str] = (),
 ) -> tuple[str, ...]:
-    """Delete manifests only when no retained/protected tag shares their digest."""
+    """Delete tag manifests only when no retained or protected tag shares a digest.
+
+    With an empty ``delete`` sequence this returns ``()`` without making
+    registry calls. Otherwise it lists all tags and requires every requested
+    delete/protect tag to exist before any deletion. It resolves digests for
+    every existing tag before the first ``DELETE``; any digest still used by a
+    non-delete tag or a ``protect`` tag is skipped. ``delete`` and ``protect``
+    inputs are deduplicated while preserving order.
+
+    Returns sorted unique names of tags whose manifest was actually deleted.
+    Raises ``RegistryError`` for missing requested tags or registry client
+    failures.
+    """
     delete_list = list(dict.fromkeys(delete))
     protect_list = list(dict.fromkeys(protect))
     if not delete_list:
@@ -195,7 +246,12 @@ _VERSION_TIME_FORMAT = "%Y%m%d-%H%M"
 
 @dataclass(frozen=True, slots=True)
 class VersionTag:
-    """Parsed env-prefixed timestamped image tag."""
+    """Parsed env-prefixed timestamped image tag.
+
+    ``env`` is the policy environment name, ``commit`` is a lowercase
+    hexadecimal commit prefix, and ``built_at`` is timezone-aware with the
+    encoded fixed UTC offset.
+    """
 
     env: str
     commit: str
@@ -217,7 +273,12 @@ def _format_offset(offset: timedelta) -> str:
 
 @dataclass(frozen=True, slots=True)
 class VersionTagPolicy:
-    """Naming and retention policy for env-prefixed timestamped image tags."""
+    """Naming and retention policy for env-prefixed timestamped image tags.
+
+    ``env`` must match ``^[A-Za-z0-9][A-Za-z0-9_.-]*$`` and ``retain_count``
+    must be a non-negative integer (booleans are rejected). Tags encode local
+    wall-clock minute time plus a UTC offset suffix.
+    """
 
     env: str
     retain_count: int = 10
@@ -233,7 +294,15 @@ class VersionTagPolicy:
             raise ValidationError("retain_count must be a non-negative integer")
 
     def format(self, commit: str, built_at: datetime) -> str:
-        """Format an env-prefixed tag with local minute and encoded offset."""
+        """Format an env-prefixed tag with local minute and encoded offset.
+
+        ``commit`` must be lowercase hexadecimal. ``built_at`` must be
+        timezone-aware with a whole-minute offset whose magnitude is less than
+        24 hours. The local wall-clock ``YYYYmmdd-HHMM`` is preserved at
+        minute precision, followed by ``Z`` for UTC, ``pHHMM`` for positive
+        offsets, or ``mHHMM`` for negative offsets. Seconds and microseconds
+        are dropped. Raises ``ValidationError`` for invalid inputs.
+        """
         if not isinstance(commit, str) or not _COMMIT_RE.fullmatch(commit):
             raise ValidationError("invalid version tag commit")
         offset = built_at.utcoffset()
@@ -245,7 +314,14 @@ class VersionTagPolicy:
         )
 
     def parse(self, tag: str) -> VersionTag | None:
-        """Parse a matching version tag, or return None for unrelated input."""
+        """Parse a matching version tag, or return ``None`` for unrelated input.
+
+        Only the current format ``<env>-<commit>-YYYYmmdd-HHMM<offset>`` with
+        this policy's environment is recognized. Legacy offsetless tags,
+        malformed calendar dates/times, and non-canonical zero offsets are
+        ignored by returning ``None``; the method does not raise for malformed
+        input. The returned datetime has a fixed-offset timezone.
+        """
         if not isinstance(tag, str):
             return None
         pattern = re.compile(
@@ -280,7 +356,12 @@ class VersionTagPolicy:
         return VersionTag(env=self.env, commit=match.group(1), built_at=built_at)
 
     def select(self, tags: Iterable[str]) -> tuple[str, ...]:
-        """Select matching version tags, newest instant first."""
+        """Select matching version tags ordered by newest absolute instant first.
+
+        Tags that do not parse under this policy are excluded. Equal instants
+        are ordered deterministically by reverse raw tag string. Returns an
+        immutable tuple of original tag strings.
+        """
         matched: list[tuple[str, VersionTag]] = []
         for tag in tags:
             parsed = self.parse(tag)
@@ -290,12 +371,16 @@ class VersionTagPolicy:
         return tuple(tag for tag, _ in matched)
 
     def latest(self, tags: Iterable[str]) -> str | None:
-        """Return the newest matching version tag, if any."""
+        """Return the newest matching version tag, or ``None`` when none match."""
         selected = self.select(tags)
         return selected[0] if selected else None
 
     def expired(self, tags: Iterable[str]) -> tuple[str, ...]:
-        """Return matching version tags outside the retained newest set."""
+        """Return matching version tags outside the retained newest set.
+
+        Uses the ``select`` ordering and slices from ``retain_count`` onward;
+        a retain count of zero expires all matching tags.
+        """
         return self.select(tags)[self.retain_count :]
 
 
@@ -305,6 +390,13 @@ def prune_version_tags(
     *,
     protect: Sequence[str] = (),
 ) -> tuple[str, ...]:
-    """Delete expired version tags while protecting rolling/other tags."""
+    """Delete expired version tags while protecting rolling and other tags.
+
+    Lists tags, computes expansion via ``VersionTagPolicy.expired``, and
+    delegates to ``prune_tags``. Every tag in ``protect`` must exist, and all
+    tags outside the expired set are also protected from digest deletion.
+    Legacy or non-matching tags are never selected for deletion. Returns the
+    sorted deleted tag names.
+    """
     expired = policy.expired(client.list_tags())
     return prune_tags(client, delete=expired, protect=protect)

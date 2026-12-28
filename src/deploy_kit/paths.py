@@ -1,4 +1,7 @@
-"""Remote shell path helpers."""
+"""Remote shell path helpers.
+
+Repository guide: https://gitea.h.rexzhang.com:55555/rex/deploy-kit/src/branch/main/docs/ssh.md
+"""
 
 import shlex
 from pathlib import PurePosixPath
@@ -27,7 +30,13 @@ def _validate_path_text(raw: str, *, name: str) -> str:
 
 
 def validate_absolute_path(raw: str) -> str:
-    """Validate and normalize a POSIX absolute path."""
+    """Validate and normalize a POSIX absolute path.
+
+    Rejects non-strings, empty/whitespace-padded values, control characters
+    (including DEL), relative paths, `//` empty segments, and `..` segments.
+    Returns the normalized path; `/` is allowed and trailing slashes are
+    removed. Raises `ValidationError` on invalid input.
+    """
     value = _validate_path_text(raw, name="path")
     if not value.startswith("/"):
         raise ValidationError("path must be an absolute path")
@@ -39,7 +48,12 @@ def validate_absolute_path(raw: str) -> str:
 
 
 def validate_path_segment(raw: str) -> str:
-    """Validate one safe path segment without separators or traversal."""
+    """Validate one safe path segment without separators or traversal.
+
+    Applies the single-line/text rules of `_validate_path_text`, then rejects
+    `.`, `..`, `/`, and `\\`. Returns the unchanged segment or raises
+    `ValidationError`.
+    """
     value = _validate_path_text(raw, name="path segment")
     if value in (".", "..") or "/" in value or "\\" in value:
         raise ValidationError("invalid path segment")
@@ -47,7 +61,13 @@ def validate_path_segment(raw: str) -> str:
 
 
 def path_expr(raw: str) -> str:
-    """Convert a configured path (supporting a leading ~) to a shell expression."""
+    """Convert a configured path (supporting a leading `~`) to a shell expression.
+
+    `~` becomes `"$HOME"`, `~/suffix` becomes `"$HOME"/` plus a shell-quoted
+    suffix, and every other value is shell-quoted literally. This function
+    performs no path validation; validate input paths before calling it when
+    inputs are untrusted.
+    """
     if raw == "~":
         return '"$HOME"'
     if raw.startswith("~/"):
@@ -56,12 +76,23 @@ def path_expr(raw: str) -> str:
 
 
 def work_prelude(workpath: str) -> str:
-    """Emit shell commands that resolve and enter the remote work directory."""
+    """Emit shell commands that resolve and enter the remote work directory.
+
+    Runs under `set -e`, resolves the physical path with `cd ... && pwd -P`
+    into shell variable `work`, and changes into it. The path is not validated
+    here; callers must validate it before interpolation.
+    """
     return f"set -e\nwork=$(cd {path_expr(workpath)} && pwd -P)\n" 'cd "$work"\n'
 
 
 def validate_static_backup_host_dir(raw: str) -> str:
-    """Validate and normalize a host-side static backup directory path."""
+    """Validate and normalize a host-side static backup directory path.
+
+    Requires a non-empty, trimmed, single-line absolute path without control
+    characters or `..` segments. Rejects root and normalized double-slash
+    paths because the directory must be a controlled non-root location.
+    Returns the normalized path or raises `ValidationError`.
+    """
     if (
         not raw
         or raw != raw.strip()
@@ -83,7 +114,17 @@ def validate_static_backup_host_dir(raw: str) -> str:
 
 
 def static_backup_prelude(workpath: str, host_dir: str) -> str:
-    """Validate a static backup directory inside workpath before use."""
+    """Validate that a static backup directory is inside `workpath` before use.
+
+    `workpath` must be a single-line absolute or `~`/`~/...` path that is not
+    root; `host_dir` must pass `validate_static_backup_host_dir`. The returned
+    shell guard resolves `work`, requires it not to be `/`, requires `host` to
+    be an existing non-symlink directory whose `realpath -e` equals the
+    configured literal path and is not `/`, ensures `backup_dir` is strictly
+    beneath `$work/`, and finally changes into `$work`. It creates no
+    directories and exits non-zero when a guard fails. Raises
+    `ValidationError` while constructing invalid inputs.
+    """
     work = _validate_path_text(workpath, name="workpath")
     if not (work.startswith("/") or work == "~" or work.startswith("~/")):
         raise ValidationError("workpath must be an absolute or home-relative path")

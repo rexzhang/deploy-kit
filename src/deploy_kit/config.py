@@ -1,4 +1,7 @@
-"""Normalized deploy.toml configuration models and loaders."""
+"""Normalized deploy.toml configuration models and loaders.
+
+Repository guide: https://gitea.h.rexzhang.com:55555/rex/deploy-kit/src/branch/main/docs/config.md
+"""
 
 import math
 import re
@@ -68,6 +71,7 @@ __all__ = [
 
 _T = TypeVar("_T")
 _TConfig = TypeVar("_TConfig")
+# Shared cross-project defaults; consumers import these values instead of copying them.
 DEFAULT_BASE_IMAGE = "python:3.15-alpine"
 DEFAULT_PG_IMAGE = "postgres:18-alpine"
 DEFAULT_HEALTHCHECK_OPTIONS = " --health-interval 60s --health-timeout 10s --health-retries 3 --health-start-period 60s"
@@ -131,17 +135,27 @@ def _validate_wheel_dependencies(
 
 
 class DeliveryMode(StrEnum):
+    """How built images are delivered to the target environment.
+
+    ``registry`` pushes and pulls through a registry, ``stream`` pipes the image
+    directly over SSH, and ``local`` keeps delivery on the local host.
+    """
+
     REGISTRY = "registry"
     STREAM = "stream"
     LOCAL = "local"
 
 
 class Compressor(StrEnum):
+    """Compression codec used when streaming an image directly to a host."""
+
     ZSTD = "zstd"
     GZIP = "gzip"
 
 
 class DeployEnv(StrEnum):
+    """Conventional environment names for project CLI choices and TOML layouts."""
+
     LOCAL = "local"
     DEV = "dev"
     TEST = "test"
@@ -150,30 +164,44 @@ class DeployEnv(StrEnum):
 
 
 class PullPolicy(StrEnum):
+    """Whether and how the shared base image is pulled before a Docker build."""
+
     SKIP = "skip"
     WARN = "warn"
     CHECK = "check"
 
 
 class ReinstallMode(StrEnum):
+    """When to uninstall an existing wheel before installing the new one."""
+
     SAME_VERSION = "same_version"
     ALWAYS = "always"
     NEVER = "never"
 
 
 class UninstallFailurePolicy(StrEnum):
+    """Whether an uninstall failure aborts or only warns during wheel deployment."""
+
     ABORT = "abort"
     WARN = "warn"
 
 
 @dataclass(frozen=True, slots=True)
 class RegistryConfigAbc:
+    """Registry coordinates and tag selection for project images.
+
+    ``host``, ``namespace``, and ``image`` are required when resolving an image
+    reference. ``untagged_env`` names the environment whose image omits a tag
+    (``prd`` by default).
+    """
+
     host: str = ""
     namespace: str = ""
     image: str = ""
     untagged_env: str = "prd"
 
     def require_components(self, path: str = "container.registry") -> None:
+        """Require host, namespace, and image, raising ConfigError at ``path``."""
         if not self.host:
             raise ConfigError(f"{path}.host: required")
         if not self.namespace:
@@ -184,7 +212,12 @@ class RegistryConfigAbc:
 
 @dataclass(frozen=True, slots=True)
 class ImageRef:
-    """Fully qualified image reference; an empty tag omits the colon."""
+    """Fully qualified image reference; an empty tag omits the colon.
+
+    Host, namespace, image, and any tag must be non-empty and must not contain
+    whitespace or the shell-sensitive characters NUL, quotes, semicolon, or
+    dollar sign. Construction failures raise ``ValidationError``.
+    """
 
     host: str
     namespace: str
@@ -208,6 +241,12 @@ class ImageRef:
         *,
         tag: str | None = None,
     ) -> "ImageRef":
+        """Build an image reference for ``env`` from validated registry settings.
+
+        An explicit ``tag`` wins; otherwise ``env`` equals ``untagged_env``
+        selects no tag and all other environments use the environment name.
+        Invalid references are reported as ``ConfigError``.
+        """
         registry.require_components()
         if tag is not None:
             selected_tag: str | None = tag
@@ -221,12 +260,21 @@ class ImageRef:
             raise ConfigError("container.registry: invalid image reference") from None
 
     def full_name(self) -> str:
+        """Return ``host/namespace/image[:tag]``, omitting the colon when untagged."""
         base = f"{self.host}/{self.namespace}/{self.image}"
         return base if self.tag is None else f"{base}:{self.tag}"
 
 
 @dataclass(frozen=True, slots=True)
 class BuildConfigAbc:
+    """Settings for building an environment image from a shared base image.
+
+    ``build_args`` contains ordered ``(key, value)`` pairs. ``pull_base`` and
+    ``prune`` accept policy values or their matching TOML strings and are coerced
+    during construction; invalid values raise ``ConfigError`` with their field
+    paths. ``base_image`` is required when the build pulls or inspects a base.
+    """
+
     base_image: str = ""
     platform: str = DEFAULT_CONTAINER_PLATFORM
     build_args: tuple[tuple[str, str], ...] = ()
@@ -252,6 +300,13 @@ class BuildConfigAbc:
 
 @dataclass(frozen=True, slots=True)
 class PostgresConfigAbc:
+    """PostgreSQL deployment settings nested at ``env.<env>.postgres``.
+
+    ``admin_database_uri`` is excluded from repr and required by admin backup
+    and restore operations. ``restore_target_db`` selects the staging database;
+    ``migration_table`` defaults to the Django migration ledger name.
+    """
+
     image: str = DEFAULT_PG_IMAGE
     admin_database_uri: str = field(default="", repr=False)
     restore_target_db: str = ""
@@ -261,6 +316,12 @@ class PostgresConfigAbc:
 
 @dataclass(frozen=True, slots=True)
 class ClickHouseConfigAbc:
+    """ClickHouse backup and restore settings nested at ``env.<env>.clickhouse``.
+
+    ``backup_container_dir`` is the backup path visible inside the one-shot
+    container. Timeout fields must be positive finite numbers.
+    """
+
     backup_container_dir: str = "/backups"
     schema_timeout: float = field(default=600.0, metadata={"positive": True})
     backup_timeout: float = field(default=7200.0, metadata={"positive": True})
@@ -273,6 +334,13 @@ def _deployment_container_name(app_name: str, env: str, role: str) -> str:
 
 @dataclass(frozen=True, slots=True)
 class DeploymentContext:
+    """Runtime identity and backup context independent of database config fields.
+
+    ``app_name``, ``env_name``, and ``workpath`` identify the deployment;
+    ``application_containers`` names containers that must be stopped for restore
+    checks; backup path fields resolve the shared backup directory.
+    """
+
     app_name: str
     env_name: str
     workpath: str
@@ -283,11 +351,18 @@ class DeploymentContext:
     backups_dir_name: str = "backups"
 
     def container_name(self, role: str) -> str:
+        """Return the deterministic container name ``{app_name}-{env_name}-{role}``."""
         return _deployment_container_name(self.app_name, self.env_name, role)
 
 
 @dataclass(frozen=True, slots=True)
 class EnvSshConfigAbc:
+    """SSH connection settings for one environment at ``env.<env>.ssh``.
+
+    Port must be in 1..65535. Credential fields are excluded from repr and
+    equality; empty strings become ``None`` when building an ``SshTarget``.
+    """
+
     host: str = ""
     port: int = field(default=22, metadata={"port": True})
     user: str = ""
@@ -303,6 +378,14 @@ class EnvSshConfigAbc:
 
 @dataclass(frozen=True, slots=True)
 class EnvContainerDeliveryConfigAbc:
+    """Container delivery settings at ``env.<env>.container_delivery``.
+
+    ``mode`` and ``compressor`` accept enum values or matching TOML strings and
+    are coerced during construction; invalid values raise ``ConfigError``.
+    ``restart_command`` is an optional command template that replaces automatic
+    container recreation.
+    """
+
     mode: DeliveryMode = DeliveryMode.REGISTRY
     compressor: Compressor = Compressor.ZSTD
     remote_load_command: str = ""
@@ -325,12 +408,26 @@ class EnvContainerDeliveryConfigAbc:
 
 @dataclass(frozen=True, slots=True)
 class SystemdConfigAbc:
+    """systemd unit destinations nested at ``env.<env>.systemd``.
+
+    ``unit_dir`` is the final unit directory and ``tmp_dir`` is the remote
+    staging parent; both require normalized absolute paths when used.
+    """
+
     unit_dir: str = "/etc/systemd/system"
     tmp_dir: str = "/tmp"
 
 
 @dataclass(frozen=True, slots=True)
 class WheelDeliveryConfigAbc:
+    """Wheel upload and installation settings at ``env.<env>.wheel.delivery``.
+
+    ``reinstall`` and ``uninstall_failure`` accept enum values or matching TOML
+    strings. Timeout fields must be positive finite numbers when set. Command
+    lists run around installation; restart/verify lists name systemd services.
+    ``pip_command`` overrides the interpreter-derived pip invocation.
+    """
+
     remote_dir: str = ""
     remote_python: str = "python3"
     venv_path: str = ""
@@ -369,6 +466,13 @@ class WheelDeliveryConfigAbc:
 
 @dataclass(frozen=True, slots=True)
 class WheelBuildConfigAbc:
+    """Wheel build settings at ``env.<env>.wheel.build``.
+
+    ``repo_dir`` may be omitted or empty; relative TOML paths are resolved
+    against the configuration file directory. ``build_command`` overrides the
+    default ``python -m build --wheel`` invocation.
+    """
+
     dist_name: str = ""
     repo_dir: Path | None = None
     build_command: tuple[str, ...] | None = None
@@ -376,6 +480,13 @@ class WheelBuildConfigAbc:
 
 @dataclass(frozen=True, slots=True)
 class WheelConfigAbc:
+    """Wheel configuration owned by the selected environment.
+
+    ``dependencies`` lists distribution names installed before the primary
+    wheel. Names must be valid distribution names, must not repeat after
+    normalization, and require a non-empty ``build.dist_name``.
+    """
+
     build: WheelBuildConfigAbc = field(default_factory=WheelBuildConfigAbc)
     delivery: WheelDeliveryConfigAbc = field(default_factory=WheelDeliveryConfigAbc)
     dependencies: tuple[str, ...] = ()
@@ -391,6 +502,14 @@ class WheelConfigAbc:
 
 @dataclass(frozen=True, slots=True)
 class EnvContainerConfigAbc:
+    """One container definition under ``env.<env>.containers.<key>``.
+
+    The container name defaults to the TOML table key if omitted. Command is an
+    argv tuple; environment variables are ordered key/value pairs; labels and
+    volumes are Docker strings. Network, platform, healthcheck, and restart
+    defaults come from shared deploy-kit constants.
+    """
+
     name: str = ""
     command: tuple[str, ...] = ()
     publish: str = ""
@@ -410,6 +529,15 @@ _TContainer = TypeVar("_TContainer", bound=EnvContainerConfigAbc)
 
 @dataclass(frozen=True, slots=True)
 class EnvConfigAbc(Generic[_TContainer]):
+    """Settings for one selected environment at ``env.<env>``.
+
+    Includes SSH settings, work path and container defaults, delivery settings,
+    backup paths, nested PostgreSQL/ClickHouse/systemd configuration, configured
+    containers, wheel settings, post-deploy commands, and an optional complete
+    registry override. Concrete projects should redeclare ``containers`` with a
+    concrete container type when the loader must map project-only fields.
+    """
+
     name: str = ""
     ssh: EnvSshConfigAbc = field(default_factory=EnvSshConfigAbc)
     workpath: str = ""
@@ -431,6 +559,12 @@ class EnvConfigAbc(Generic[_TContainer]):
     registry: RegistryConfigAbc | None = None
 
     def to_ssh_target(self) -> SshTarget | None:
+        """Build an ``SshTarget``, or return ``None`` when no SSH host is set.
+
+        Requires ``ssh.user`` when a host is present; expands ``~`` in client
+        keys, parses the optional jump expression, and converts empty secret
+        strings to ``None``. Invalid jump values raise ``ConfigError``.
+        """
         ssh = self.ssh
         if not ssh.host:
             return None
@@ -462,6 +596,11 @@ class EnvConfigAbc(Generic[_TContainer]):
 
 @dataclass(frozen=True, slots=True)
 class ContainerConfigAbc:
+    """Top-level container settings at ``container``.
+
+    Nests the default registry configuration and image build settings.
+    """
+
     registry: RegistryConfigAbc = field(default_factory=RegistryConfigAbc)
     build: BuildConfigAbc = field(default_factory=BuildConfigAbc)
 
@@ -471,6 +610,14 @@ _TEnv = TypeVar("_TEnv", bound=EnvConfigAbc[Any])
 
 @dataclass(frozen=True, slots=True)
 class DeployConfigAbc(Generic[_TEnv]):
+    """Base configuration for one selected deployment environment.
+
+    ``env`` is the concrete environment configuration; ``name`` identifies the
+    project for container naming. Derived properties validate lazily and cache
+    nothing. Concrete classes must declare ``env`` with a concrete
+    ``EnvConfigAbc`` subclass so runtime type hints can instantiate it.
+    """
+
     env: _TEnv
     name: str = ""
     container: ContainerConfigAbc = field(default_factory=ContainerConfigAbc)
@@ -482,15 +629,28 @@ class DeployConfigAbc(Generic[_TEnv]):
         *,
         env: str | None = None,
     ) -> Self:
-        """Load deploy.toml into this concrete configuration class."""
+        """Load ``deploy.toml`` into this concrete configuration class.
+
+        Selects ``env`` explicitly when provided; otherwise requires exactly one
+        non-``base`` environment. ``[env.base]`` is deep-merged into the selected
+        environment. Unknown keys, wrong types, and invalid values raise
+        secret-safe ``ConfigError`` messages. ``env`` is keyword-only; ``name``
+        cannot override the environment selection.
+        """
         return _load_config(cls, path, env=env)
 
     @property
     def wheel(self) -> WheelConfigAbc:
+        """Return the selected environment's wheel configuration."""
         return self.env.wheel
 
     @property
     def registry(self) -> RegistryConfigAbc:
+        """Return the validated registry for the selected environment.
+
+        An environment registry is a complete replacement; otherwise the
+        top-level ``container.registry`` is used.
+        """
         env_registry = self.env.registry
         if env_registry is not None:
             env_registry.require_components(f"env.{self.env.name}.registry")
@@ -501,25 +661,35 @@ class DeployConfigAbc(Generic[_TEnv]):
 
     @property
     def image_ref(self) -> ImageRef:
+        """Return the image reference derived from registry and environment."""
         return ImageRef.for_env(self.registry, self.env.name)
 
     @property
     def image_full_name(self) -> str:
+        """Return the full image name, including tag when present."""
         return self.image_ref.full_name()
 
     @property
     def ssh_target(self) -> SshTarget:
+        """Return the required SSH target, raising ConfigError when unset."""
         target = self.env.to_ssh_target()
         if target is None:
             raise ConfigError(f"env.{self.env.name}.ssh.host: required")
         return target
 
     def container_name(self, role: str) -> str:
+        """Return ``{name}-{env.name}-{role}`` for deployment containers."""
         return _deployment_container_name(self.name, self.env.name, role)
 
     def deployment_context_for(
         self, application_containers: Sequence[str] = ()
     ) -> DeploymentContext:
+        """Build a ``DeploymentContext`` from this config and container names.
+
+        Copies the environment work path, network, env file, and backup path
+        settings; the supplied application containers name the containers that
+        restore safety checks must stop.
+        """
         env = self.env
         return DeploymentContext(
             app_name=self.name,
@@ -856,7 +1026,14 @@ def render_command_template(
     image: str,
     containers: Mapping[str, EnvContainerConfigAbc],
 ) -> str:
-    """Render documented bare placeholders; leave shell/awk braces untouched."""
+    """Expand safe placeholders in a project command template.
+
+    Supports ``{project}``, ``{env}``, ``{image}``, ``{workpath}``, and
+    ``{container:<name>}``. Values are shell-quoted or path-expanded by
+    deploy-kit; shell parameter expansions such as ``${HOME}`` are preserved
+    verbatim. Unknown placeholders and unknown container references raise
+    ``ConfigError``.
+    """
     result: list[str] = []
     index = 0
     while index < len(template):

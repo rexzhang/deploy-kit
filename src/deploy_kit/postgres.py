@@ -1,4 +1,7 @@
-"""PostgreSQL whole-database backup, manifest and verified restore helpers."""
+"""PostgreSQL whole-database backup, manifest and verified restore helpers.
+
+Repository guide: https://gitea.h.rexzhang.com:55555/rex/deploy-kit/src/branch/main/docs/postgres.md
+"""
 
 import hashlib
 import json
@@ -127,6 +130,12 @@ _IDENTITY_SQL = (
 
 @dataclass(frozen=True, slots=True)
 class DatabaseCredentials:
+    """Connection settings parsed from a PostgreSQL database URI.
+
+    Password and libpq parameters are excluded from repr. A query-string password
+    override takes precedence over the URI user-info password.
+    """
+
     host: str
     port: int
     user: str
@@ -136,6 +145,13 @@ class DatabaseCredentials:
 
 
 class RestoreMode(StrEnum):
+    """Supported PostgreSQL restore target strategies.
+
+    STAGED restores into a clean configured target database; IN_PLACE rewrites the
+    current environment database; FRESH_TARGET requires a new or empty target
+    database and may use a distinct cluster identity.
+    """
+
     STAGED = "staged"
     IN_PLACE = "in-place"
     FRESH_TARGET = "fresh-target"
@@ -143,6 +159,12 @@ class RestoreMode(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class DatabaseIdentity:
+    """Identity of a live PostgreSQL database target.
+
+    Combines cluster identifier, database OID and name, schema, and server address
+    and port. `as_tuple()` returns those six fields in declaration order.
+    """
+
     cluster_id: str
     database_oid: str
     database: str
@@ -151,6 +173,7 @@ class DatabaseIdentity:
     server_port: str
 
     def as_tuple(self) -> tuple[str, str, str, str, str, str]:
+        """Return identity fields in fixed order for manifest and target comparisons."""
         return (
             self.cluster_id,
             self.database_oid,
@@ -163,6 +186,8 @@ class DatabaseIdentity:
 
 @dataclass(frozen=True, slots=True)
 class BackupArchive:
+    """Metadata and integrity values for a backup archive file."""
+
     filename: str
     sha256: str
     size_bytes: int
@@ -170,6 +195,14 @@ class BackupArchive:
 
 @dataclass(frozen=True, slots=True)
 class BackupManifest:
+    """Parsed PostgreSQL backup manifest.
+
+    `env` is the manifest STAGE value; `target` identifies the source database;
+    `archive` records filename, checksum, and size; `tables` maps table names to
+    row counts; `migrations` holds (app, name) pairs; `schema_sha256` is present for
+    v2 manifests and absent for legacy v1 manifests.
+    """
+
     env: str
     target: DatabaseIdentity
     archive: BackupArchive
@@ -180,6 +213,13 @@ class BackupManifest:
 
 @dataclass(frozen=True, slots=True)
 class BackupToc:
+    """Objects parsed from `pg_restore --list` output.
+
+    `objects` entries are (kind, schema, name) for sequence, view, foreign-table,
+    and materialized-view objects. `functions` entries are (schema, name) without
+    argument lists.
+    """
+
     tables: frozenset[str]
     schemas: frozenset[str]
     objects: frozenset[tuple[str, str, str]]
@@ -188,6 +228,12 @@ class BackupToc:
 
 @dataclass(frozen=True, slots=True)
 class LoadedBackup:
+    """A verified backup loaded for restore.
+
+    Bundles the parsed manifest, the SHA-256 of the raw manifest text, the manifest
+    text itself, and the archive TOC verified against the manifest.
+    """
+
     manifest: BackupManifest
     manifest_sha256: str
     manifest_text: str
@@ -196,6 +242,13 @@ class LoadedBackup:
 
 @dataclass(frozen=True, slots=True)
 class RestorePreflight:
+    """Read-only restore checks and confirmation fingerprint.
+
+    The fingerprint binds mode, backup and manifest digests, and target state.
+    Apply operations must pass this fingerprint as confirmation and fail if the
+    target state changes before writing.
+    """
+
     mode: RestoreMode
     filename: str
     manifest: BackupManifest
@@ -210,7 +263,14 @@ class RestorePreflight:
 
 
 def parse_database_uri(uri: str) -> DatabaseCredentials:
-    """Split a DATABASE_URI into connection credentials and preserved libpq options."""
+    """Parse a PostgreSQL DATABASE_URI into connection credentials.
+
+    The default port is 5432; host and database name are required. Django-only
+    query parameters (conn_max_age, conn_health_checks, pool) are ignored; a
+    query-string password override takes precedence; only known libpq parameters
+    are retained and unknown query keys are rejected. Raises ValidationError for
+    malformed URIs or unsupported query parameters.
+    """
     try:
         data = urlparse(uri)
         port = data.port or 5432
@@ -266,7 +326,13 @@ def _backup_dir_expr(deployment: DeploymentContext) -> str:
 
 
 def backup_dir_prelude(deployment: DeploymentContext) -> str:
-    """Shell prelude defining work and backup_dir for backup operations."""
+    """Return shell setup defining `work` and `backup_dir`.
+
+    `work` is the physical working directory under the deployment workpath and
+    `backup_dir` is the configured absolute, `~`, or workpath-relative backup
+    directory. The returned script starts with `set -e` and can be followed by
+    remote commands that rely on these variables.
+    """
     return (
         "set -e\n"
         f"work=$(cd {path_expr(deployment.workpath)} && pwd -P)\n"
@@ -275,6 +341,7 @@ def backup_dir_prelude(deployment: DeploymentContext) -> str:
 
 
 def require_admin_database_uri(config: PostgresConfigAbc) -> DatabaseCredentials:
+    """Parse `config.admin_database_uri`, raising ConfigError when unset."""
     if not config.admin_database_uri:
         raise ConfigError("postgres.admin_database_uri: required")
     return parse_database_uri(config.admin_database_uri)
@@ -320,6 +387,13 @@ def psql_query_command(
     credentials: DatabaseCredentials,
     sql: str,
 ) -> str:
+    """Build a checked one-off Docker `psql` command for `sql`.
+
+    The command uses the deployment network, a deterministic psql container name,
+    connection details including libpq parameters, and the supplied password via
+    PGPASSWORD. SQL is passed to `psql -c` with ON_ERROR_STOP enabled; this helper
+    only constructs the shell command and does not execute it.
+    """
     return shlex.join(
         [
             "docker",
@@ -556,6 +630,14 @@ def schema_fingerprint(
     *,
     executor: Executor,
 ) -> str:
+    """Return a SHA-256 fingerprint of the current PostgreSQL schema.
+
+    Runs a catalog query through a one-off psql container, parses its JSON output,
+    and hashes the canonical JSON representation. The query covers columns,
+    constraints, indexes, triggers, views, materialized views, sequences,
+    functions, types, domains, enums, and composite types for the current schema.
+    Raises PostgresBackupError when command output is not valid catalog JSON.
+    """
     output = executor.remote_output(
         conn,
         psql_query_command(config, deployment, credentials, _SCHEMA_SQL),
@@ -570,6 +652,12 @@ def schema_fingerprint(
 
 
 def validate_backup_filename(filename: str) -> str:
+    """Validate and return a plain backup filename.
+
+    Accepts names beginning with an ASCII letter or digit and containing only ASCII
+    letters, digits, `.`, `_`, and `-`; rejects empty names and names containing
+    `..`. Raises ValidationError for invalid names.
+    """
     if (
         not filename
         or ".." in filename
@@ -582,7 +670,12 @@ def validate_backup_filename(filename: str) -> str:
 
 
 def backup_prune_cmd(config: PostgresConfigAbc, deployment: DeploymentContext) -> str:
-    """Remove dump/manifest pairs older than keep_days."""
+    """Return a shell command that prunes expired backups.
+
+    Removes old `<app>-<env>-*.dump` archives together with matching `.manifest`
+    files and removes orphaned manifests whose archive no longer exists. Age is
+    determined by `find -mtime +<keep_days>`; the helper only constructs the command.
+    """
     pattern = f"{deployment.app_name}-{deployment.env_name}-*.dump"
     manifest_pattern = f"{pattern}.manifest"
     return (
@@ -598,6 +691,13 @@ def backup_prune_cmd(config: PostgresConfigAbc, deployment: DeploymentContext) -
 
 
 def parse_manifest(text: str, *, migration_table: str) -> BackupManifest:
+    """Parse a v2 (or legacy v1) tab-separated backup manifest.
+
+    Validates the header, required STAGE/TARGET/ARCHIVE(/SCHEMA) records, table and
+    migration uniqueness, row counts, and presence of `migration_table`. v2
+    manifests carry a schema SHA-256; v1 manifests omit it. Raises ValidationError
+    for malformed or inconsistent manifests.
+    """
     lines = text.splitlines()
     if not lines or lines[0] not in (MANIFEST_HEADER, _LEGACY_MANIFEST_HEADER):
         raise ValidationError("backup manifest header/version is invalid")
@@ -695,7 +795,17 @@ def run_backup_container(
     executor: Executor,
     prune: bool = True,
 ) -> str:
-    """Dump the env database and publish a manifest from the same snapshot."""
+    """Create, verify, and publish a consistent PostgreSQL backup.
+
+    Requires `postgres.admin_database_uri`, reads the application's DATABASE_URI
+    from the remote env file, verifies that both credentials identify the same
+    cluster/database/schema, and fingerprints the schema. Inside one transaction it
+    exports a snapshot, runs `pg_dump -Fc`, queries migration rows and table counts
+    from the same snapshot, cross-checks the dump TOC, and atomically publishes the
+    archive and v2 manifest. Rechecks the schema fingerprint afterward and fails with
+    PostgresBackupError on identity, integrity, or schema drift. Returns the backup
+    filename; optionally prunes expired backups.
+    """
     admin_creds = require_admin_database_uri(config)
     app_creds = _fetch_database_credentials(conn, deployment, executor=executor)
     _verify_application_database_identity(
@@ -809,6 +919,15 @@ def load_remote_backup(
     *,
     executor: Executor,
 ) -> LoadedBackup:
+    """Load and verify a remote backup by filename.
+
+    Checks that the archive and manifest are regular non-symlink files, parses the
+    manifest, validates filename/environment agreement, verifies remote archive
+    SHA-256 and byte size, reads the dump TOC through `pg_restore --list`, and
+    requires TOC schemas/tables and the migration table to match the manifest.
+    Returns LoadedBackup; raises PostgresBackupError on validation or integrity
+    failure.
+    """
     validate_backup_filename(filename)
     if not filename.startswith(f"{deployment.app_name}-{deployment.env_name}-"):
         raise PostgresBackupError(
@@ -883,6 +1002,12 @@ def load_remote_backup(
 
 
 def parse_toc(text: str) -> BackupToc:
+    """Parse `pg_restore --list` output into a BackupToc.
+
+    Collects table names and schemas, and records sequence, view, foreign-table, and
+    materialized-view objects as (kind, schema, name) plus functions as
+    (schema, name). Malformed or unrecognized lines are skipped.
+    """
     tables: set[str] = set()
     schemas: set[str] = set()
     objects: set[tuple[str, str, str]] = set()
@@ -1344,6 +1469,17 @@ def preflight_restore(
     mode: RestoreMode,
     executor: Executor,
 ) -> RestorePreflight:
+    """Run read-only restore checks and compute a confirmation fingerprint.
+
+    Parses and validates `mode`, loads and verifies the remote backup, requires
+    application containers to be stopped, and checks target identity, database
+    configuration, schema and row-count agreement, migration ledger equality,
+    privileges, and absence of competing sessions as required by each mode. STAGED
+    targets `restore_target_db`; IN_PLACE validates the live database; FRESH_TARGET
+    requires an empty target database. Returns RestorePreflight; performs no writes.
+    Raises ValidationError for an invalid mode, ConfigError or PostgresBackupError
+    for configuration, verification, or target-state failures.
+    """
     try:
         mode = RestoreMode(mode)
     except ValueError:
@@ -1428,6 +1564,12 @@ def preflight_restore(
 
 
 def print_restore_preflight(preflight: RestorePreflight) -> None:
+    """Print a human-readable restore preflight report.
+
+    Reports the mode, backup filename/checksum/size, target database, table count and
+    expected row total, live-versus-backup counts in IN_PLACE mode, and the
+    confirmation fingerprint required for apply.
+    """
     print(f"restore preflight: ok ({preflight.mode})")
     print(
         f"backup: {preflight.filename} sha256={preflight.manifest.archive.sha256} bytes={preflight.manifest.archive.size_bytes}"
@@ -1487,6 +1629,15 @@ def perform_restore(
     *,
     executor: Executor,
 ) -> None:
+    """Apply a previously confirmed PostgreSQL restore.
+
+    Re-runs preflight for the same mode and refuses to write if the fingerprint
+    changed. Copies the archive to a temporary directory, verifies its SHA-256, and
+    runs `pg_restore --single-transaction --exit-on-error` in a one-off container;
+    IN_PLACE adds `--clean --if-exists`. Preparation failures before database write
+    raise PostgresBackupError. Failures during/after write or post-verification raise
+    RestoreOutcomeUnknownError; do not retry automatically.
+    """
     current = preflight_restore(
         conn,
         config,
@@ -1571,7 +1722,11 @@ def run_restore_container(
 ) -> bool:
     """Preflight (default) or apply a verified whole-database restore.
 
-    Returns True when restore was applied, False for a preflight-only run.
+    Always prints the preflight report. Without `apply`, returns False and performs
+    no write. Apply requires a non-empty `confirm` matching the printed fingerprint,
+    rechecks that target state is unchanged, creates a protection backup with
+    pruning disabled for IN_PLACE mode, invokes `on_backup` after that backup and
+    `on_applied` after restore, and returns True.
     """
     preflight = preflight_restore(
         conn, config, deployment, filename, mode=mode, executor=executor
@@ -1689,6 +1844,15 @@ def download_remote_backup(
     overwrite: bool = False,
     executor: Executor,
 ) -> tuple[Path, ...]:
+    """Download a remote backup archive and optional manifest locally.
+
+    Validates the filename, requires the remote archive to be a regular non-symlink
+    file, and downloads its `.manifest` sidecar when present and not already named.
+    Refuses existing local targets unless `overwrite` is True. Writes to a temporary
+    file in `dest_dir`, verifies size, fsyncs, and atomically replaces the target.
+    Returns paths in archive-then-manifest order; raises PostgresBackupError on
+    validation, size, or filesystem failures.
+    """
     validated = validate_backup_filename(filename)
     archive_size = _remote_regular_file_size(
         conn, deployment, validated, executor=executor
@@ -1740,6 +1904,15 @@ def upload_remote_backup(
     overwrite: bool = False,
     executor: Executor,
 ) -> tuple[str, ...]:
+    """Upload a local backup archive and manifest to the remote backup dir.
+
+    Validates the local file and filename, requires a sibling `.manifest` for
+    archives, and refuses existing remote files unless `overwrite` is True. Uploads
+    to temporary remote names, verifies byte size, and moves into place; cleans
+    temporary files on failure. Returns uploaded names in archive-then-manifest
+    order; raises PostgresBackupError for missing files, conflicts, or transfer
+    errors.
+    """
     path = Path(local_path).expanduser()
     if not path.is_file():
         raise PostgresBackupError(f"local backup file does not exist: {path}")

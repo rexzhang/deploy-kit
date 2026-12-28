@@ -1,4 +1,7 @@
-"""Systemd unit installation, service action and pause primitives."""
+"""Systemd unit installation, service action and pause primitives.
+
+Repository guide: https://gitea.h.rexzhang.com:55555/rex/deploy-kit/src/branch/main/docs/systemd.md
+"""
 
 from __future__ import annotations
 
@@ -49,6 +52,8 @@ _STOPPED_STATES = frozenset({"inactive", "failed"})
 
 
 class SystemdAction(StrEnum):
+    """Supported ``systemctl`` actions for unit services."""
+
     START = "start"
     STOP = "stop"
     RESTART = "restart"
@@ -59,6 +64,13 @@ class SystemdAction(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class SystemdUnit:
+    """One unit file to install on a remote host.
+
+    ``name`` is the unit name, ``local_path`` is an existing local file,
+    ``unit_dir`` is the absolute destination directory, and ``tmp_dir`` is
+    the absolute staging parent directory.
+    """
+
     name: str
     local_path: Path
     unit_dir: str
@@ -85,7 +97,14 @@ def _remote_dir(value: str, field: str) -> str:
 
 
 def validate_units(units: Sequence[SystemdUnit]) -> tuple[SystemdUnit, ...]:
-    """Validate every unit locally and reject duplicate normalized targets."""
+    """Validate every unit locally and reject duplicate normalized targets.
+
+    Checks unit names, existing local source files, and absolute normalized
+    ``unit_dir``/``tmp_dir`` paths. Returns a tuple of normalized
+    ``SystemdUnit`` values without performing remote operations. Raises
+    ``ConfigError`` on the first invalid or duplicate entry; an empty
+    sequence is valid.
+    """
     validated: list[SystemdUnit] = []
     targets: set[str] = set()
     for unit in units:
@@ -142,6 +161,13 @@ def install_unit(
     executor: Executor,
     sudo: bool = False,
 ) -> None:
+    """Install one validated systemd unit on the remote host.
+
+    Creates a random mode-``0700`` staging directory via a checked command,
+    uploads the unit over SFTP without sudo, copies it to ``unit_dir`` with
+    ``sudo`` forwarding, and always attempts best-effort staging cleanup.
+    Cleanup failures print a warning and do not replace the original failure.
+    """
     validated = validate_units((unit,))[0]
     name = validated.name
     source = Path(validated.local_path)
@@ -186,6 +212,12 @@ def install_units(
     executor: Executor,
     sudo: bool = False,
 ) -> None:
+    """Validate and install a batch of units, then reload systemd once.
+
+    Validation covers the whole batch before any remote call. Units are
+    installed sequentially with the same ``sudo`` policy; the first failure
+    aborts remaining installs and the reload. An empty batch is a no-op.
+    """
     validated = validate_units(units)
     if not validated:
         return
@@ -201,6 +233,11 @@ def reload_units(
     sudo: bool = False,
     timeout: float | None = None,
 ) -> None:
+    """Run ``systemctl daemon-reload`` on the remote host.
+
+    Forwards ``sudo`` and ``timeout`` to ``executor.remote`` and raises on a
+    checked command failure.
+    """
     executor.remote(conn, "systemctl daemon-reload", timeout=timeout, sudo=sudo)
 
 
@@ -213,6 +250,13 @@ def service_action(
     sudo: bool = False,
     timeout: float | None = None,
 ) -> None:
+    """Apply one systemd action to services in sequence.
+
+    ``action`` is coerced to ``SystemdAction`` before any command runs; an
+    unsupported value raises ``ConfigError``. Service names are validated as
+    each command is prepared, so a later invalid name may fail after earlier
+    services were acted on. ``sudo`` and ``timeout`` apply to every command.
+    """
     try:
         selected = SystemdAction(action)
     except ValueError:
@@ -235,6 +279,13 @@ def require_active(
     sudo: bool = False,
     timeout: float | None = None,
 ) -> None:
+    """Require every listed service to report ``active``.
+
+    All service names are validated before any remote command. Each service
+    is queried with ``systemctl is-active`` using ``sudo`` and ``timeout``.
+    If any service is inactive or the query fails, raises one ``CommandError``
+    listing every failing service; otherwise returns ``None``.
+    """
     names = tuple(_unit_name(service) for service in services)
     failures: list[tuple[str, str, int]] = []
     for name in names:
@@ -480,7 +531,15 @@ def pause_services(
     echo: Callable[[str], None] | None = None,
     label: Callable[[str], str] | None = None,
 ) -> list[str]:
-    """Pause running services matching pattern and return the paused names."""
+    """Pause running services matching ``pattern`` and return their names.
+
+    Discovers matching services, validates every state before stopping any,
+    skips inactive/failed services, and stops active services in discovery
+    order. Returns the successfully paused service names. On a stop failure
+    or an uncertain state, attempts to restore services already paused and
+    raises the original failure. See the repository guide for exact state and
+    echo/label behavior.
+    """
     del executor
     timeout = _validate_timeout(timeout)
     _validate_pattern(pattern)
@@ -592,7 +651,13 @@ def resume_services(
     echo: Callable[[str], None] | None = None,
     label: Callable[[str], str] | None = None,
 ) -> None:
-    """Restore paused services; failures warn but never raise."""
+    """Restore paused services; failures warn but never raise.
+
+    Service names are validated and deduplicated before starting. Every
+    service is attempted even after an earlier failure, and resulting state
+    is checked. Start, state-query, and echo failures are reported through
+    ``echo`` rather than raised, so this is safe to call from cleanup paths.
+    """
     del executor
     timeout = _validate_timeout(timeout)
     names = _validate_service_list(services)
@@ -618,7 +683,13 @@ def services_paused(
     echo: Callable[[str], None] | None = None,
     label: Callable[[str], str] | None = None,
 ) -> Iterator[None]:
-    """Pause matching services for the context window and restore on exit."""
+    """Pause matching services for the context window and restore on exit.
+
+    Pause failures raised on entry propagate. On normal or exceptional exit,
+    all successfully paused services are restored using the non-raising
+    resume behavior; restoration failures are reported without masking the
+    primary exception.
+    """
     timeout = _validate_timeout(timeout)
     paused = pause_services(
         conn,

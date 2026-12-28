@@ -1,4 +1,7 @@
-"""Remote .env manipulation helpers."""
+"""Remote .env manipulation helpers.
+
+Repository guide: https://gitea.h.rexzhang.com:55555/rex/deploy-kit/src/branch/main/docs/ssh.md
+"""
 
 import re
 import shlex
@@ -20,18 +23,36 @@ DEFAULT_ENV_FILE = ".env"
 
 
 def validate_env_key(key: str) -> str:
+    """Validate and return a shell-compatible environment variable key.
+
+    Keys must match `[A-Za-z_][A-Za-z0-9_]*`; anything else raises
+    `ValidationError`.
+    """
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
         raise ValidationError(f"invalid env key: {key!r}")
     return key
 
 
 def validate_env_value(value: str) -> str:
+    """Validate and return one environment value.
+
+    Rejects CR, LF, and NUL characters. Empty strings and shell
+    metacharacters are permitted because callers quote values when building
+    shell commands. Raises `ValidationError` for forbidden characters.
+    """
     if any(char in value for char in ("\n", "\r", "\x00")):
         raise ValidationError("env value must be a single line without NUL")
     return value
 
 
 def redis_location_with_db(location: str, db: int) -> str:
+    """Return a Redis URL with its database path set to `db`.
+
+    Requires a non-negative integer database and a `redis` or `rediss` URL
+    with a non-empty network location. Preserves the netloc, query, and
+    fragment while replacing the path with `/<db>`. Raises `ValidationError`
+    for an invalid database or URL.
+    """
     if db < 0:
         raise ValidationError(f"invalid Redis db: {db}")
     parsed = urlsplit(location)
@@ -69,6 +90,18 @@ def read_remote_env_value(
     env_file: str = DEFAULT_ENV_FILE,
     timeout: float | None = 30.0,
 ) -> str:
+    """Read the first matching `key` value from a remote env file.
+
+    Validates `key` and `env_file` locally before running a quoted `grep -m1`
+    command in the resolved `workpath`. `env_file` may be relative to
+    `workpath`, absolute, or `~`/`~/...`; paths with controls, surrounding
+    whitespace, `..`, trailing slashes, or malformed `~` prefixes raise
+    `ValidationError` before SSH is called. `--` terminates file options.
+
+    Only the text after the first `=` is returned, with trailing CR/LF
+    stripped. A failed command or missing/empty value raises `EnvFileError`.
+    `timeout` is passed to the session run.
+    """
     safe_key = validate_env_key(key)
     file_expr = path_expr(_validate_env_file(env_file))
     command = (
@@ -91,6 +124,18 @@ def env_set_command(
     *,
     env_file: str = DEFAULT_ENV_FILE,
 ) -> str:
+    """Build a shell command that atomically sets one key in a remote env file.
+
+    Validates key, value, and `env_file` immediately (same path rules as
+    `read_remote_env_value`) and returns a command without executing it. The
+    command requires the target file to exist, resolves `workpath`, creates a
+    same-directory temporary file preserving its mode, removes all exact-key
+    lines, appends `KEY=VALUE`, and atomically replaces the target with `mv`.
+    A trap removes the temporary file on failure. Missing target files cause
+    the shell script to fail; the command does not create them. Shell entry
+    handling prevents values or file names starting with `-` from being
+    interpreted as options.
+    """
     safe_key = validate_env_key(key)
     safe_value = validate_env_value(value)
     file_expr = path_expr(_validate_env_file(env_file))

@@ -1,4 +1,7 @@
-"""Wheel building, upload and remote installation primitives."""
+"""Wheel building, upload and remote installation primitives.
+
+Repository guide: https://gitea.h.rexzhang.com:55555/rex/deploy-kit/src/branch/main/docs/wheel.md
+"""
 
 from __future__ import annotations
 
@@ -38,6 +41,13 @@ __all__ = [
 
 @dataclass(frozen=True, slots=True)
 class UploadedWheel:
+    """Metadata for a wheel uploaded to its remote staging path.
+
+    ``remote_path`` is the uploaded wheel file, ``dist_name`` is the
+    validated distribution name, and ``version`` is parsed from the local
+    wheel filename.
+    """
+
     remote_path: str
     dist_name: str
     version: str
@@ -45,6 +55,8 @@ class UploadedWheel:
 
 @dataclass(frozen=True, slots=True)
 class WheelPlanItem:
+    """One entry in an expanded wheel installation plan."""
+
     config: WheelConfigAbc
     wheel: Path
 
@@ -92,6 +104,14 @@ def _wheel_identity(wheel: Path) -> tuple[str, str]:
 
 
 def find_wheel(dist_dir: Path, pattern: str, *, dist_name: str | None = None) -> Path:
+    """Return the newest wheel matching ``pattern`` in ``dist_dir``.
+
+    Only regular ``.whl`` files with parseable distribution/version names are
+    considered. If ``dist_name`` is supplied, comparison uses the normalized
+    distribution name. Ties in modification time are broken by filename.
+    Raises ``ConfigError`` when no matching wheel exists or the directory
+    cannot be scanned.
+    """
     try:
         paths = list(dist_dir.glob(pattern))
     except OSError:
@@ -140,6 +160,14 @@ def plan_wheels(
     repo_root: Path,
     pattern: str = "*.whl",
 ) -> tuple[WheelPlanItem, ...]:
+    """Plan dependency wheels first, followed by the primary wheel.
+
+    Every entry is validated for upload and install settings before its wheel
+    is selected. Dependency entries clear ``dependencies`` after expansion so
+    they can be deployed individually. Raises ``ConfigError`` with the
+    offending package label when validation or selection fails; duplicate
+    entries are not removed.
+    """
     dist_dir = (config.build.repo_dir or Path(repo_root)) / "dist"
     items: list[WheelPlanItem] = []
     for entry in _resolve_wheel_configs(config):
@@ -161,6 +189,15 @@ def build_wheel(
     *,
     command: Sequence[str] | None = None,
 ) -> Path:
+    """Build a wheel in ``repo_dir`` and return the single matching artifact.
+
+    The build and ``dist`` directories are cleared first. With ``command``
+    unset, ``python -m build --wheel`` is used; a custom command is executed
+    directly without a shell. Requires ``pyproject.toml``, exactly one built
+    wheel, and a normalized distribution name matching ``dist_name``.
+    Raises ``ConfigError`` for configuration/artifact mismatches and
+    ``CommandError`` when the build command cannot start or exits non-zero.
+    """
     if not dist_name:
         raise ConfigError("wheel.build.dist_name: required")
     repo = repo_dir.expanduser().resolve()
@@ -224,6 +261,14 @@ def remote_version(
     executor: Executor,
     sudo: bool = False,
 ) -> str:
+    """Query the installed version of the configured wheel distribution.
+
+    Runs ``pip show`` through ``executor.remote`` with the configured pip
+    timeout and ``sudo``. Returns the stripped ``Version:`` value, or ``""``
+    only when pip reports the exact single-package not-found shape. Raises
+    ``ConfigError`` when wheel configuration is incomplete or unexpanded,
+    and ``CommandError`` for missing version lines or unexpected failures.
+    """
     dist_name, pip = _require_install_config(config)
     argv = [*pip, "show", dist_name]
     command = shlex.join(argv)
@@ -257,6 +302,14 @@ def upload_wheel(
     executor: Executor,
     staging_id: str | None = None,
 ) -> UploadedWheel:
+    """Upload a local wheel to a validated remote staging directory.
+
+    Validates expanded configuration, ``remote_dir``, the local file, and the
+    normalized distribution name before using SFTP. ``staging_id`` defaults
+    to a random value and may not contain whitespace or path separators.
+    Uploads never use sudo. Raises ``ConfigError`` for invalid input or
+    staging identifiers; transport failures propagate from ``conn.put``.
+    """
     dist_name = _require_upload_config(config)
     source = Path(wheel)
     if not source.is_file():
@@ -335,6 +388,17 @@ def deploy_remote_wheel(
     executor: Executor,
     sudo: bool = False,
 ) -> str:
+    """Install an uploaded wheel and verify the resulting version.
+
+    Runs pre-install commands, queries and conditionally uninstalls the
+    package according to ``ReinstallMode`` and ``UninstallFailurePolicy``,
+    installs with ``pip install -U``, runs post-install commands, restarts
+    configured services, requires verification services to be active, and
+    compares the final version with ``uploaded.version``. Every remote command
+    receives ``sudo``; SFTP upload is not part of this operation. Returns the
+    verified version or raises ``ConfigError``, ``CommandError``, or SSH
+    failures.
+    """
     _, pip = _require_install_config(config)
     for command in config.delivery.pre_install_commands:
         _run_remote_command(conn, executor, command, config, sudo=sudo, pip=False)
@@ -381,6 +445,12 @@ def deploy_wheel(
     executor: Executor,
     sudo: bool = False,
 ) -> str:
+    """Validate configuration, upload ``wheel``, and deploy it remotely.
+
+    Both upload and install configuration are checked before the first upload.
+    The wheel is uploaded with a fresh staging identifier and then passed to
+    ``deploy_remote_wheel``. Returns the verified installed version.
+    """
     _require_upload_config(config)
     _require_install_config(config)
     uploaded = upload_wheel(

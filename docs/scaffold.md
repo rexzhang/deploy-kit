@@ -1,0 +1,500 @@
+# Scaffolding a deployment tool
+
+This guide describes the minimum project-side structure for a deployment CLI built on `deploy-kit`. It is framework-independent. Framework-specific wiring lives in separate documents, such as [frameworks/django.md](frameworks/django.md).
+
+The goal is a small, explicit adapter:
+
+- `tools/deploy/__main__.py` makes `python -m tools.deploy` the CLI entry point.
+- `tools/deploy/runtime.py` owns the `Executor` instance and exposes runner helpers.
+- `tools/deploy/config.py` declares the project's concrete configuration classes.
+- `tools/deploy/containers.py` and `tools/deploy/remote.py` adapt deploy-kit primitives to the project.
+- `tools/deploy/operations.py` composes project operations.
+- `tools/deploy/cli_args.py` and `tools/deploy/cli.py` define CLI arguments and handlers.
+
+Deploy-kit owns reusable primitives and configuration rules. The consumer project owns credentials, service names, container topology, migration strategy, prompts, rollback policy, and project-specific SQL.
+
+## Repository layout
+
+```text
+tools/
+  __init__.py
+  deploy/
+    __init__.py
+    __main__.py
+    runtime.py
+    config.py
+    containers.py
+    remote.py
+    operations.py
+    cli_args.py
+    cli.py
+requirements.d/
+  deploy.txt
+tests/
+  deploy/
+    test_deploy.py
+deploy.toml.example
+.dockerignore
+```
+
+Keep `deploy.toml` and real `.env` files untracked. Commit `deploy.toml.example` with placeholder hosts, paths, and registry names only. Add `tools/` and `tests/` to `.dockerignore` when the application image copies the repository.
+
+Run the CLI from the repository root with the project interpreter, either an activated virtualenv or its interpreter path:
+
+```shell
+python -m tools.deploy --help
+.venv/bin/python -m tools.deploy deploy
+```
+
+Do not add a root `deploy.py` wrapper. `python -m tools.deploy` invokes `tools.deploy.__main__` directly; use the interpreter that has the project dependencies installed.
+
+Dependency direction is one-way:
+
+```text
+tools.deploy.__main__ -> cli -> operations -> containers / remote -> config / runtime
+```
+
+Modules must call runner helpers through the `runtime` module (`runtime.run_checked(...)`) instead of importing bound helpers such as `from tools.deploy.runtime import run_checked`. This keeps monkeypatching and test replacement effective. Do not bind `runtime.EXECUTOR` methods at import time either.
+
+## Minimal configuration
+
+Declare concrete configuration classes only where the runtime type system must see them. `DeployConfigAbc.env` must be a concrete environment class, and a concrete environment class that uses containers must redeclare `containers` with the concrete container type.
+
+```python
+# tools/deploy/config.py
+from dataclasses import dataclass, field
+
+from deploy_kit.config import (
+    DeployConfigAbc,
+    EnvConfigAbc,
+    EnvContainerConfigAbc,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class AppEnvConfig(EnvConfigAbc[EnvContainerConfigAbc]):
+    containers: dict[str, EnvContainerConfigAbc] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class AppConfig(DeployConfigAbc[AppEnvConfig]):
+    env: AppEnvConfig = field(default_factory=AppEnvConfig)
+```
+
+The example supplies the project name through top-level TOML (`name = "example-app"`); a subclass may instead override the default with `name: str = "example-app"`.
+
+If the project needs extra fields, declare them on a concrete subclass as described in [config.md](config.md). Do not redefine unchanged base fields. For `deploy.toml.example`:
+
+```toml
+name = "example-app"
+
+[container.registry]
+host = "registry.example.test"
+namespace = "example-team"
+image = "example-app"
+untagged_env = "prd"
+
+[container.build]
+base_image = "python:3.13-slim"
+
+[env.dev]
+workpath = "/srv/example-app/dev"
+
+[env.dev.ssh]
+host = "deploy-dev.example.test"
+user = "deploy"
+known_hosts = "~/.ssh/known_hosts"
+
+[env.dev.containers.app]
+command = ["/usr/local/bin/start-app"]
+
+[env.prd]
+workpath = "/srv/example-app/prd"
+
+[env.prd.ssh]
+host = "deploy.example.test"
+user = "deploy"
+known_hosts = "~/.ssh/known_hosts"
+
+[env.prd.containers.app]
+command = ["/usr/local/bin/start-app"]
+```
+
+Environment names, hosts, paths, and image references above are placeholders. `deploy-kit` validates configuration keys and types but does not store real credentials for the project.
+
+## Module entry point and runtime
+
+```python
+# tools/deploy/__main__.py
+from tools.deploy.cli import main
+
+if __name__ == "__main__":
+    main()
+```
+
+The module entry point is deliberately small and does not re-exec another interpreter. Run `.venv/bin/python -m tools.deploy` when the shell is not running inside the project virtualenv.
+
+```python
+# tools/deploy/runtime.py
+from functools import partial
+from pathlib import Path
+
+from deploy_kit.execution import (
+    CommandExecutor,
+    redact_secrets,
+    remote_output as _remote_output,
+    run_checked as _run_checked,
+    run_local as _run_local,
+    run_local_warn as _run_local_warn,
+    run_warn as _run_warn,
+    say_it,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+EXECUTOR = CommandExecutor(REPO_ROOT)
+
+run_local = partial(_run_local, executor=EXECUTOR)
+run_local_warn = partial(_run_local_warn, executor=EXECUTOR)
+run_checked = partial(_run_checked, executor=EXECUTOR)
+run_warn = partial(_run_warn, executor=EXECUTOR)
+remote_output = partial(_remote_output, executor=EXECUTOR)
+
+__all__ = [
+    "EXECUTOR",
+    "REPO_ROOT",
+    "redact_secrets",
+    "remote_output",
+    "run_checked",
+    "run_local",
+    "run_local_warn",
+    "run_warn",
+    "say_it",
+]
+```
+
+If local commands can contain secrets, pass them through `CommandExecutor(..., secrets=(...))` so logs and raised errors redact them. Never print raw secrets or raw command output outside the executor's redaction boundary.
+
+## Container and remote adapters
+
+```python
+# tools/deploy/containers.py
+from deploy_kit.config import ImageRef
+from deploy_kit.pipeline import build_env, deploy_env
+
+from tools.deploy import runtime
+from tools.deploy.config import AppConfig
+
+
+def build_image(cfg: AppConfig) -> ImageRef:
+    return build_env(cfg, executor=runtime.EXECUTOR)
+
+
+def deploy_image(cfg: AppConfig, image: ImageRef) -> None:
+    deploy_env(cfg, image, executor=runtime.EXECUTOR)
+```
+
+`build_env` builds the configured image and returns its `ImageRef`. `deploy_env` validates the full deployment plan before pushing or connecting, then delivers and replaces containers according to the environment's delivery settings. Add project-specific options only where deploy-kit has no generic primitive; do not copy kit constants or shell quoting.
+
+```python
+# tools/deploy/remote.py
+from deploy_kit.docker import ContainerSpec, logs_command, run_one_shot
+from deploy_kit.envfile import env_set_command
+from deploy_kit.execution import Executor
+from deploy_kit.ssh import RunResult, SshSession
+
+from tools.deploy.config import AppConfig
+
+
+def one_shot_spec(cfg: AppConfig, argv: tuple[str, ...]) -> ContainerSpec:
+    return ContainerSpec(
+        image=cfg.image_ref.full_name(),
+        command=argv,
+        network=cfg.env.container_network,
+        platform=cfg.env.container_platform,
+        env_file=cfg.env.container_env_file,
+    )
+
+
+def run_once(
+    cfg: AppConfig,
+    conn: SshSession,
+    argv: tuple[str, ...],
+    *,
+    executor: Executor,
+) -> RunResult:
+    return run_one_shot(
+        conn,
+        one_shot_spec(cfg, argv),
+        executor=executor,
+        workdir=cfg.env.workpath,
+    )
+
+
+def logs_command_for(
+    cfg: AppConfig,
+    role: str,
+    *,
+    since: str = "",
+    grep: str = "",
+    tail: int | None = None,
+) -> str:
+    container = cfg.env.containers[role].name
+    return logs_command(container, since=since, grep=grep, tail=tail)
+
+
+def stream_logs(
+    conn: SshSession,
+    cfg: AppConfig,
+    role: str,
+    *,
+    since: str = "",
+    grep: str = "",
+    tail: int | None = None,
+    executor: Executor,
+) -> RunResult:
+    command = logs_command_for(cfg, role, since=since, grep=grep, tail=tail)
+    return executor.remote(conn, command, timeout=None, check=False)
+
+
+def set_env_value(
+    conn: SshSession,
+    cfg: AppConfig,
+    key: str,
+    value: str,
+    *,
+    executor: Executor,
+) -> RunResult:
+    command = env_set_command(
+        cfg.env.workpath,
+        key,
+        value,
+        env_file=cfg.env.container_env_file,
+    )
+    return executor.remote(conn, command)
+```
+
+Container paths, env file names, and command arguments are validated and quoted by deploy-kit. Keep free-form project parsing at the adapter edge; reject or quote values before they become command strings.
+
+## Operations and CLI
+
+```python
+# tools/deploy/operations.py
+from deploy_kit.ssh import SshConnection
+
+from tools.deploy import containers, remote, runtime
+from tools.deploy.config import AppConfig
+
+
+def build(cfg: AppConfig) -> None:
+    containers.build_image(cfg)
+
+
+def deploy(cfg: AppConfig) -> None:
+    image = containers.build_image(cfg)
+    containers.deploy_image(cfg, image)
+
+
+def logs(
+    cfg: AppConfig,
+    *,
+    role: str,
+    since: str,
+    grep: str,
+    tail: int | None,
+) -> None:
+    with SshConnection(cfg.ssh_target) as conn:
+        remote.stream_logs(
+            conn,
+            cfg,
+            role,
+            since=since,
+            grep=grep,
+            tail=tail,
+            executor=runtime.EXECUTOR,
+        )
+
+
+def env_set(cfg: AppConfig, key: str, value: str) -> None:
+    with SshConnection(cfg.ssh_target) as conn:
+        remote.set_env_value(
+            conn,
+            cfg,
+            key,
+            value,
+            executor=runtime.EXECUTOR,
+        )
+```
+
+```python
+# tools/deploy/cli_args.py
+from dataclasses import dataclass
+from typing import Annotated
+
+from dataclass_click import argument, option
+
+
+@dataclass
+class GlobalArgs:
+    env: Annotated[
+        str,
+        option(default="dev", show_default=True, help="Environment in deploy.toml."),
+    ] = "dev"
+
+
+@dataclass
+class LogsArgs:
+    role: Annotated[str, argument()]
+    since: Annotated[str, option(default="", help="Docker --since value.")] = ""
+    grep: Annotated[str, option(default="", help="Case-insensitive extended regex.")] = ""
+    tail: Annotated[int, option(default=200, show_default=True, help="Trailing lines.")] = 200
+
+
+@dataclass
+class EnvSetArgs:
+    key: Annotated[str, argument()]
+    value: Annotated[str, argument()]
+```
+
+```python
+# tools/deploy/cli.py
+import click
+from dataclass_click import dataclass_click
+from deploy_kit.errors import DeployError
+
+from tools.deploy import operations, runtime
+from tools.deploy.cli_args import EnvSetArgs, GlobalArgs, LogsArgs
+from tools.deploy.config import AppConfig
+
+
+@click.group()
+@dataclass_click(GlobalArgs, kw_name="args")
+@click.pass_context
+def cli(ctx: click.Context, args: GlobalArgs) -> None:
+    ctx.obj = AppConfig.from_toml(runtime.REPO_ROOT / "deploy.toml", env=args.env)
+
+
+@cli.command("build")
+@click.pass_obj
+def build(cfg: AppConfig) -> None:
+    operations.build(cfg)
+
+
+@cli.command("deploy")
+@click.pass_obj
+def deploy(cfg: AppConfig) -> None:
+    operations.deploy(cfg)
+
+
+@cli.command("logs")
+@click.pass_obj
+@dataclass_click(LogsArgs, kw_name="args")
+def logs(cfg: AppConfig, args: LogsArgs) -> None:
+    operations.logs(cfg, role=args.role, since=args.since, grep=args.grep, tail=args.tail)
+
+
+@cli.command("env-set")
+@click.pass_obj
+@dataclass_click(EnvSetArgs, kw_name="args")
+def env_set(cfg: AppConfig, args: EnvSetArgs) -> None:
+    operations.env_set(cfg, args.key, args.value)
+
+
+def main() -> None:
+    try:
+        cli()
+    except DeployError as exc:
+        raise click.ClickException(str(exc)) from exc
+```
+
+All deploy-kit failures derive from `DeployError`, so the CLI has one error boundary. Convert them at the edge; do not catch and retry restore operations whose outcome can be unknown.
+
+## Minimal tests
+
+Test pure builders directly and patch project-layer functions at the owning module. Use `deploy-kit` protocol fakes or injected executors for code that talks to a remote host; never connect to a real host in unit tests.
+
+```python
+# tests/deploy/test_deploy.py
+import shlex
+from pathlib import Path
+
+import pytest
+from deploy_kit.config import ImageRef
+from deploy_kit.docker import one_shot_command
+
+from tools.deploy import containers, operations, remote
+from tools.deploy.config import AppConfig
+
+TEST_TOML = """\
+name = "example-app"
+
+[container.registry]
+host = "registry.example.test"
+namespace = "example-team"
+image = "example-app"
+
+[container.build]
+base_image = "python:3.13-slim"
+
+[env.dev]
+workpath = "/srv/example-app/dev"
+
+[env.dev.containers.app]
+command = ["sleep", "infinity"]
+"""
+
+
+@pytest.fixture
+def cfg(tmp_path: Path) -> AppConfig:
+    path = tmp_path / "deploy.toml"
+    path.write_text(TEST_TOML, encoding="utf-8")
+    return AppConfig.from_toml(path, env="dev")
+
+
+def test_deploy_builds_then_deploys(monkeypatch: pytest.MonkeyPatch, cfg: AppConfig) -> None:
+    events: list[str] = []
+    image = ImageRef("registry.example.test", "example-team", "example-app", "dev")
+
+    monkeypatch.setattr(
+        containers,
+        "build_image",
+        lambda config: events.append("build") or image,
+    )
+    monkeypatch.setattr(
+        containers,
+        "deploy_image",
+        lambda config, ref: events.append("deploy"),
+    )
+
+    operations.deploy(cfg)
+    assert events == ["build", "deploy"]
+
+
+def test_one_shot_command_quotes_arguments(cfg: AppConfig) -> None:
+    spec = remote.one_shot_spec(cfg, ("python", "-c", "print('hello')"))
+    command = one_shot_command(spec, workdir=cfg.env.workpath)
+    assert shlex.quote("print('hello')") in command
+```
+
+## Extending the scaffold
+
+Add capabilities through the existing project modules and kit seams:
+
+- Configuration: add project fields to `config.py` and document the corresponding TOML keys. Use [config.md](config.md) for `*ConfigAbc` inheritance and validation rules.
+- Registry and image lifecycle: use [containers.md](containers.md) for version tags, pruning, one-shot containers, and delivery modes.
+- Remote host primitives: use [ssh.md](ssh.md) for `Executor`, `SshSession`, path guards, and env files.
+- systemd services: use [systemd.md](systemd.md) for unit installation and service pause/resume.
+- Python package wheel deployment: use [wheel.md](wheel.md) for planning, building, uploading, and installing wheels.
+- Database workflows: use [postgres.md](postgres.md) and [clickhouse.md](clickhouse.md) for backup, preflight, restore, and migration boundaries.
+
+A project operation should remain a thin composition of these primitives. Migration state machines, field transformations, prompts, rollback policy, and application-specific SQL belong in the project, not in the scaffold or deploy-kit.
+
+## Done criteria
+
+Before treating the scaffold as complete:
+
+- `python -m tools.deploy` is the only CLI entry point, run from the repository root with the project interpreter.
+- `tools/deploy/` contains no credentials, real `deploy.toml`, or `.env` data.
+- Every remote shell fragment is produced by deploy-kit helpers or explicitly validated and quoted by the project.
+- All validation that can run before a side effect does run before the side effect.
+- Tests use temporary configuration files and protocol fakes; no test connects to production or local Docker daemons.
+- `mypy` covers `tools/deploy`, and `.dockerignore` excludes deployment tooling from application images.

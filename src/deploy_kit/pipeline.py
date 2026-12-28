@@ -1,4 +1,7 @@
-"""Composable build, delivery and container deployment environments."""
+"""Composable build, delivery and container deployment environments.
+
+Repository guide: https://gitea.h.rexzhang.com:55555/rex/deploy-kit/src/branch/main/docs/containers.md
+"""
 
 from __future__ import annotations
 
@@ -95,6 +98,13 @@ def build_env(
     extra_tags: Sequence[ImageRef] = (),
     on_milestone: Milestone | None = None,
 ) -> ImageRef:
+    """Build the project image for the selected environment.
+
+    Derives the image reference from the environment registry, delegates to
+    ``build_image`` with optional extra arguments/tags, emits the ``build``
+    milestone when requested, and returns the image reference. No push or
+    remote connection occurs here.
+    """
     image = ImageRef.for_env(project.registry, project.env.name)
     build_image(
         project.container.build,
@@ -139,6 +149,13 @@ def recreate_env_containers(
     conn: SshSession | None = None,
     names: Sequence[str] | None = None,
 ) -> None:
+    """Recreate selected configured containers for an environment.
+
+    Defaults to all configured containers. Validates delivery mode, requires
+    a connection for non-local delivery, verifies selected names exist, and
+    renders/validates every spec before the first stop. Containers are
+    recreated sequentially through ``recreate_container``.
+    """
     selected_names = list(names) if names is not None else list(config.containers)
     behaviour = _delivery_behaviour(config)
     if not behaviour.is_local and conn is None:
@@ -244,6 +261,20 @@ def deploy_env(
     connect: Callable[[SshTarget], SshSession] = SshConnection,
     on_milestone: Milestone | None = None,
 ) -> None:
+    """Deliver and deploy an image according to the environment plan.
+
+    The complete plan is validated before any push or connection: delivery
+    mode, container specs/renderability, restart template, and post-deploy
+    commands. Registry mode pushes; stream mode streams; registry delivery
+    pulls remotely only when enabled. The SSH connection is opened lazily and
+    closed in ``finally``. A configured ``restart_command`` runs instead of
+    recreating containers; otherwise configured containers are recreated.
+
+    Milestones passed to ``on_milestone`` are ``push``, ``stream``, ``pull``,
+    ``deploy`` (restart command), ``recreate``, and ``post`` as applicable.
+    Configuration errors occur before side effects; command and SSH failures
+    propagate.
+    """
     plan = _build_env_plan(project, image)
     if plan.behaviour.push:
         push_image(image, executor=executor)

@@ -37,6 +37,10 @@
     - Pass sudo through remote_version and require_active in deploy_remote_wheel, including the uninstall_failure warn fallback; remote_version accepts an optional sudo flag
   - fix(execution): invoke macOS say without shell interpolation
     - Pass the redacted message as argv and ignore OSError when say is unavailable
+- Docs:
+  - docs: restructure repository documentation for AI agents
+    - Add docs index, framework-agnostic scaffold using `python -m tools.deploy`, topic guides, and Django integration notes
+    - Document public APIs in module docstrings with repository guide links and sync packaged conventions
 
 ## 0.3.0 - 20261227
 

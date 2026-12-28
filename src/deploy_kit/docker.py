@@ -1,4 +1,7 @@
-"""Docker container rendering, image delivery and observability helpers."""
+"""Docker container rendering, image delivery and observability helpers.
+
+Repository guide: https://gitea.h.rexzhang.com:55555/rex/deploy-kit/src/branch/main/docs/containers.md
+"""
 
 from __future__ import annotations
 
@@ -68,11 +71,13 @@ __all__ = [
     "stream_image",
 ]
 
+# Shared Docker command defaults and labels used by deployment tooling.
 DOCKER_PULL_CMD = f"docker pull --platform={DEFAULT_CONTAINER_PLATFORM}"
 DOCKER_BUILD_CMD = f"docker buildx build --platform={DEFAULT_CONTAINER_PLATFORM}"
 WATCHTOWER_DISABLE_LABEL = "com.centurylinklabs.watchtower.enable=false"
 DOCKER_PS_JSON = "docker ps -a --no-trunc --format '{{json .}}'"
 DOCKER_STATS_JSON = "docker stats --no-stream --format '{{json .}}'"
+# Diagnostic command used to inspect host CPU, memory, pressure and top processes.
 HOST_STATS_CMD = (
     "printf '=== Host ===\\n'; "
     "nproc; uptime; free -m; "
@@ -91,7 +96,12 @@ HOST_STATS_CMD = (
 
 @dataclass(frozen=True, slots=True)
 class ContainerStatus:
-    """Docker status row for one configured role."""
+    """Docker status row for one configured role.
+
+    Fields come from ``docker ps`` JSON, except that a configured container
+    absent from the output has ``state="missing"`` and ``"-"`` for the other
+    display fields.
+    """
 
     role: str
     name: str
@@ -103,7 +113,11 @@ class ContainerStatus:
 
 @dataclass(frozen=True, slots=True)
 class ContainerStat:
-    """Docker resource usage row for one running container."""
+    """Docker resource usage row parsed from ``docker stats`` JSON.
+
+    Display strings retain Docker's formatting; missing fields become ``"-"``.
+    Rows are sorted by container name by ``parse_container_stats``.
+    """
 
     name: str
     cpu_percent: str
@@ -116,19 +130,30 @@ class ContainerStat:
 
 @dataclass(frozen=True, slots=True)
 class ContainerStop:
-    """Result of one container stop issued in a concurrent batch."""
+    """Result of one container stop issued in a concurrent batch.
+
+    ``ok`` is true only when the stop command exited with return code zero.
+    """
 
     name: str
     result: RunResult
 
     @property
     def ok(self) -> bool:
+        """Return true when the underlying stop command succeeded."""
         return self.result.ok
 
 
 @dataclass(frozen=True, slots=True)
 class ContainerSpec:
-    """Parameters used to render and recreate a Docker container."""
+    """Validated parameters for rendering and recreating a Docker container.
+
+    ``volumes`` are named volume arguments; ``bind_mounts`` are
+    ``(host_path, container_path)`` pairs. Bind mounts reject controls, edge
+    whitespace, ``..`` segments, and colons; host paths must be absolute or
+    ``~``/``~/...``, while targets must be normalized absolute paths. Images
+    and names reject whitespace, and env keys must be non-empty without ``=``.
+    """
 
     image: str
     name: str = ""
@@ -149,6 +174,7 @@ class ContainerSpec:
     def from_config(
         cls, container: EnvContainerConfigAbc, *, image: str
     ) -> ContainerSpec:
+        """Build a spec from environment container config and an image name."""
         return cls(
             image=image,
             name=container.name,
@@ -256,6 +282,12 @@ def _render_command(spec: ContainerSpec, *, one_shot: bool) -> str:
 
 
 def render_run_command(spec: ContainerSpec, *, workdir: str | None = None) -> str:
+    """Render a detached long-running ``docker run`` command.
+
+    The spec is validated before rendering. Optional groups with empty values
+    are omitted. When ``workdir`` is set, the command is prefixed with a safely
+    quoted ``cd`` expression. Images and arguments are shell-quoted.
+    """
     command = _render_command(spec, one_shot=False)
     if workdir is not None:
         return f"cd {path_expr(workdir)} && {command}"
@@ -263,6 +295,12 @@ def render_run_command(spec: ContainerSpec, *, workdir: str | None = None) -> st
 
 
 def one_shot_command(spec: ContainerSpec, *, workdir: str, prelude: str = "") -> str:
+    """Render a disposable ``docker run --rm`` command in ``workdir``.
+
+    One-shot rendering omits detach mode, restart policy, port publishing,
+    and healthcheck options. ``prelude`` is trusted shell text placed before
+    the directory change; callers must generate or validate it separately.
+    """
     command = _render_command(spec, one_shot=True)
     return f"{prelude}cd {path_expr(workdir)} && {command}"
 
@@ -278,7 +316,11 @@ def run_one_shot(
     quiet: bool = False,
     sudo: bool = False,
 ) -> RunResult:
-    """Render and execute one remote disposable container."""
+    """Render and execute a disposable remote container via ``run_checked``.
+
+    Returns the raw ``RunResult`` for output parsing. A non-zero exit raises
+    ``CommandError``; SSH failures propagate. The caller owns the connection.
+    """
     command = one_shot_command(spec, workdir=workdir, prelude=prelude)
     return run_checked(
         conn,
@@ -300,7 +342,13 @@ def logs_command(
     grep: str = "",
     tail: int | None = None,
 ) -> str:
-    """Build a quoted remote docker logs pipeline."""
+    """Build a quoted remote ``docker logs`` pipeline.
+
+    ``container`` must match Docker's safe container-name subset. Non-empty
+    ``since`` adds ``--since``; ``grep`` adds a case-insensitive extended-regex
+    filter; ``tail`` adds a positive line limit. Stderr is always merged via
+    ``2>&1``, and all values are shell-quoted.
+    """
     if not isinstance(container, str) or not _CONTAINER_NAME_RE.fullmatch(container):
         raise ValidationError("invalid container name")
     for value in (since, grep):
@@ -329,6 +377,14 @@ def recreate_container(
     workdir: str | None = None,
     timeout: float | None = 30.0,
 ) -> None:
+    """Replace one container by stopping, removing, then running the spec.
+
+    The spec name is required and the complete rendered command is validated
+    before the first destructive action. Stop/remove failures are ignored;
+    starting the new container is checked. ``conn=None`` uses local warning
+    helpers for stop/remove and a local checked run. ``workdir`` and
+    ``timeout`` apply to remote commands where relevant.
+    """
     if not spec.name:
         raise ValidationError("container name is required for recreate")
     command = render_run_command(spec, workdir=workdir)
@@ -381,6 +437,14 @@ def _render_table(headers: tuple[str, ...], rows: Sequence[tuple[str, ...]]) -> 
 def parse_container_statuses(
     output: str, container_names: Mapping[str, str]
 ) -> list[ContainerStatus]:
+    """Parse Docker ps JSON lines into rows ordered by configured role.
+
+    ``container_names`` maps roles to container names. Missing containers
+    become ``state="missing"`` rows with ``"-"`` display fields. For present
+    entries, missing ``State`` becomes ``"unknown"`` and other absent display
+    fields become ``"-"``. Invalid JSON or non-object lines raise
+    ``DockerError``.
+    """
     containers: dict[str, dict[str, object]] = {}
     for entry in _parse_json_lines(output, command="docker ps"):
         names = str(entry.get("Names") or "")
@@ -407,6 +471,7 @@ def parse_container_statuses(
 
 
 def format_container_statuses(statuses: list[ContainerStatus]) -> str:
+    """Format container status rows as a fixed-column text table."""
     rows = [
         (item.role, item.name, item.state, item.status, item.image, item.ports)
         for item in statuses
@@ -417,6 +482,11 @@ def format_container_statuses(statuses: list[ContainerStatus]) -> str:
 
 
 def parse_container_stats(output: str) -> list[ContainerStat]:
+    """Parse ``docker stats`` JSON lines into rows sorted by name.
+
+    Missing display fields become ``"-"``. Invalid JSON or non-object lines
+    raise ``DockerError``.
+    """
     stats = [
         ContainerStat(
             name=str(item.get("Name") or "-"),
@@ -433,6 +503,7 @@ def parse_container_stats(output: str) -> list[ContainerStat]:
 
 
 def format_container_stats(stats: list[ContainerStat]) -> str:
+    """Format container resource rows as a fixed-column text table."""
     rows = [
         (
             item.name,
@@ -480,6 +551,14 @@ def build_image(
     extra_build_args: Mapping[str, str] | None = None,
     extra_tags: Sequence[ImageRef] = (),
 ) -> None:
+    """Build the environment image, optionally pulling and pruning first.
+
+    Required build settings are validated before commands run. The base image
+    is pulled according to ``pull_base`` (skip/warn/check), optionally
+    inspected, then pre-commands run before ``docker buildx build``. Extra
+    build arguments override configured keys by name; extra tags are added
+    after the main tag. Pruning follows the configured policy.
+    """
     _require_build_config(build)
     pull_command = (
         f"docker pull --platform={shlex.quote(build.platform)} "
@@ -520,6 +599,7 @@ def push_image(
     executor: Executor,
     extra_tags: Sequence[ImageRef] = (),
 ) -> None:
+    """Push the main image and then each extra tag with local checks."""
     for ref in (image, *extra_tags):
         executor.local(("docker", "push", ref.full_name()))
 
@@ -534,7 +614,13 @@ def pull_image(
     timeout: float | None = None,
     quiet: bool = True,
 ) -> None:
-    """Pull an image and extra tags on a remote host."""
+    """Pull an image and extra tags on a remote host.
+
+    Runs one checked command per reference, using ``platform`` (default
+    ``DEFAULT_CONTAINER_PLATFORM``) and omitting ``--platform`` when the
+    platform argument is empty. ``quiet`` suppresses successful-command logs
+    only; failures raise.
+    """
     for ref in (image, *extra_tags):
         tokens = ["docker", "pull"]
         if platform:
@@ -680,6 +766,14 @@ def stream_image(
     compressor: Compressor = Compressor.ZSTD,
     remote_load_command: str | None = None,
 ) -> None:
+    """Stream a locally saved and compressed image to a remote loader.
+
+    Runs local ``docker save`` through zstd or gzip into ``SshSession.stream_to``
+    using ``docker load`` unless ``remote_load_command`` is supplied. Upstream
+    SIGPIPE/broken-pipe means the downstream closed early; remote errors take
+    precedence. Processes, pipes and stderr drains are cleaned up on every
+    path. An unsupported compressor raises ``ValidationError``.
+    """
     if not isinstance(compressor, Compressor):
         raise ValidationError("unsupported compressor")
     local_compress, default_remote = _COMPRESSOR_COMMANDS[compressor]
@@ -754,7 +848,12 @@ def _validate_image_repo(image_repo: str) -> str:
 
 
 def list_local_image_tags(image_repo: str, *, executor: Executor) -> tuple[str, ...]:
-    """List local Docker tags for a fully qualified image repository."""
+    """Return local Docker tags for a fully qualified repository.
+
+    Validates the repository and runs a quiet checked ``docker image ls``.
+    Output is whitespace-split into a tuple; no wildcard or tag expansion is
+    performed.
+    """
     repo = _validate_image_repo(image_repo)
     result = executor.local(
         ["docker", "image", "ls", "--format", "{{.Tag}}", repo],
@@ -771,7 +870,13 @@ def remove_local_image_tags(
     executor: Executor,
     check: bool = False,
 ) -> tuple[str, ...]:
-    """Remove local Docker tags and return the tags removed successfully."""
+    """Remove local Docker tags and return tags removed successfully.
+
+    All repository and tag values are validated before the first removal.
+    Each removal is a quiet local command; ``check=False`` continues after
+    individual failures and omits them from the result, while ``check=True``
+    raises on the first failure.
+    """
     repo = _validate_image_repo(image_repo)
     for tag in tags:
         if not tag or any(ch.isspace() for ch in tag):
@@ -794,7 +899,12 @@ def stop_containers(
     *,
     timeout: float | None = 30.0,
 ) -> tuple[ContainerStop, ...]:
-    """Stop containers concurrently and return every stop result in order."""
+    """Stop containers concurrently and return every result in input order.
+
+    Empty input returns an empty tuple without a remote call. All names are
+    validated before ``run_batch`` is called. A result-count mismatch raises
+    ``DockerError``; batch execution failures propagate after sibling cleanup.
+    """
     if not names:
         return ()
     checked_names: list[str] = []

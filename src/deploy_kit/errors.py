@@ -1,4 +1,7 @@
-"""Public exception hierarchy for deploy-kit."""
+"""Public exception hierarchy for deploy-kit.
+
+Repository guide: https://gitea.h.rexzhang.com:55555/rex/deploy-kit/src/branch/main/docs/architecture.md
+"""
 
 from __future__ import annotations
 
@@ -34,7 +37,12 @@ class ValidationError(DeployError):
 
 
 class CommandError(DeployError):
-    """A checked command failed or could not be started."""
+    """A checked command failed or could not be started.
+
+    ``command`` and ``return_code`` retain the attempted command and exit
+    code (or ``-1`` for launch failures). An optional ``detail`` is appended
+    to the exception message.
+    """
 
     def __init__(
         self,
@@ -64,7 +72,11 @@ class SshAuthError(SshError):
 
 
 class SshTimeoutError(SshError):
-    """An SSH operation exceeded its timeout."""
+    """An SSH operation exceeded its timeout.
+
+    ``timeout`` records the configured timeout in seconds, or ``None`` when
+    no finite timeout was supplied.
+    """
 
     def __init__(self, timeout: float | None) -> None:
         self.timeout = timeout
@@ -97,7 +109,13 @@ class ClickHouseBackupError(BackupError):
 
 
 class RestoreOutcomeUnknownError(BackupError):
-    """A restore write was attempted and the database state cannot be trusted."""
+    """A restore write was attempted and the database state cannot be trusted.
+
+    Error instances retain the operation name, archive filename, original
+    exception type, and optional protected-backup path for operator follow-up.
+    Do not automatically retry an operation that raises this error; inspect
+    the target database and preserved backup manually.
+    """
 
     def __init__(
         self,

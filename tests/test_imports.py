@@ -90,7 +90,7 @@ def test_installed_package_and_marker_are_non_empty() -> None:
 
 
 CONVENTIONS_MARKER = "ConfigAbc"
-CONVENTIONS_VERSION_MARKER = "跨版本"
+CONVENTIONS_VERSION_MARKER = "No cross-version compatibility"
 
 
 def test_packaged_conventions_are_readable() -> None:

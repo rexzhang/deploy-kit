@@ -1,4 +1,7 @@
-"""Local and remote command execution with redacted logging."""
+"""Local and remote command execution with redacted logging.
+
+Repository guide: https://gitea.h.rexzhang.com:55555/rex/deploy-kit/src/branch/main/docs/ssh.md
+"""
 
 from __future__ import annotations
 
@@ -32,7 +35,12 @@ _PGPASSWORD_RE = re.compile(r"(?P<prefix>PGPASSWORD=)(?:'[^']*'|\"[^\"]*\"|\S+)"
 
 
 def redact_secrets(text: str, *, secrets: Iterable[str] = ()) -> str:
-    """Mask configured literals plus URI credentials and PGPASSWORD values."""
+    """Mask configured literals, URI credentials, and `PGPASSWORD` values.
+
+    Non-empty literal secrets are replaced longest-first with `***`. User-info
+    credentials in URLs and `PGPASSWORD=` values, including quoted forms, are
+    masked by fixed regular expressions; unrelated text is returned unchanged.
+    """
     result = text
     for secret in sorted((value for value in secrets if value), key=len, reverse=True):
         result = result.replace(secret, "***")
@@ -41,7 +49,11 @@ def redact_secrets(text: str, *, secrets: Iterable[str] = ()) -> str:
 
 
 def say_it(message: str) -> None:
-    """Print a redacted milestone and speak it outside pytest."""
+    """Print a redacted milestone and attempt macOS speech outside pytest.
+
+    Speech is invoked with an argv list and launch failures are ignored. Under
+    pytest only the redacted console output is produced.
+    """
     message = redact_secrets(message)
     print(message)
     if "pytest" in sys.modules:
@@ -56,7 +68,9 @@ class Executor(Protocol):
     """Execution surface accepted by shared deployment primitives."""
 
     @property
-    def cwd(self) -> Path: ...
+    def cwd(self) -> Path:
+        """Return the executor's default local working directory."""
+        ...
 
     def local(
         self,
@@ -65,7 +79,15 @@ class Executor(Protocol):
         check: bool = True,
         quiet: bool = False,
         cwd: Path | None = None,
-    ) -> RunResult: ...
+    ) -> RunResult:
+        """Run a local command, optionally raising on non-zero exit.
+
+        A string command is interpreted by a shell; a sequence is executed as
+        argv without a shell. `quiet=True` suppresses logs for successful
+        commands. Failed commands are logged with redaction and raise
+        `CommandError` when `check=True`.
+        """
+        ...
 
     def local_warn(
         self,
@@ -73,7 +95,9 @@ class Executor(Protocol):
         *,
         quiet: bool = False,
         cwd: Path | None = None,
-    ) -> RunResult: ...
+    ) -> RunResult:
+        """Run a local command without raising on non-zero exit."""
+        ...
 
     def remote(
         self,
@@ -84,7 +108,14 @@ class Executor(Protocol):
         check: bool = True,
         quiet: bool = False,
         sudo: bool = False,
-    ) -> RunResult: ...
+    ) -> RunResult:
+        """Run one command through `conn` with redacted logging.
+
+        `sudo` is forwarded to the session. SSH failures propagate as `SshError`
+        subclasses; checked non-zero exits raise `CommandError`. `quiet=True`
+        suppresses successful-command logs only.
+        """
+        ...
 
     def remote_output(
         self,
@@ -93,12 +124,23 @@ class Executor(Protocol):
         *,
         timeout: float | None = 60.0,
         sudo: bool = False,
-    ) -> str: ...
+    ) -> str:
+        """Return exact remote stdout without logging the command or output.
+
+        Any failure raises `CommandError` or an `SshError` subclass.
+        """
+        ...
 
 
 @dataclass(frozen=True, slots=True)
 class CommandExecutor:
-    """Execute commands and keep raw values out of logs and exception text."""
+    """Execute commands while keeping secrets and raw output out of normal logs.
+
+    `cwd` is the default local working directory. `local_prefix` and
+    `remote_prefix` label log lines. Literal `secrets` are redacted from logs
+    and exception messages and are hidden from repr. Other URI credentials and
+    `PGPASSWORD` values are redacted automatically.
+    """
 
     cwd: Path
     local_prefix: str = "[local]"
@@ -162,6 +204,13 @@ class CommandExecutor:
         quiet: bool = False,
         cwd: Path | None = None,
     ) -> RunResult:
+        """Run a local command and return its captured result.
+
+        A string command runs through a shell; a sequence is passed directly as
+        argv. Launch failures and checked non-zero exits raise `CommandError`
+        with redacted command text. `quiet=True` suppresses logs only when the
+        exit status is zero; output remains raw in the returned `RunResult`.
+        """
         return self._local_command(command, check=check, quiet=quiet, cwd=cwd)
 
     def local_warn(
@@ -171,6 +220,11 @@ class CommandExecutor:
         quiet: bool = False,
         cwd: Path | None = None,
     ) -> RunResult:
+        """Run a local command without raising on non-zero exit.
+
+        Logging, quoting, and launch-failure behavior match `local` with
+        `check=False`.
+        """
         return self._local_command(command, check=False, quiet=quiet, cwd=cwd)
 
     def remote(
@@ -183,6 +237,13 @@ class CommandExecutor:
         quiet: bool = False,
         sudo: bool = False,
     ) -> RunResult:
+        """Run a remote command with redacted command and output logs.
+
+        SSH failures propagate unchanged and are logged unless `quiet=True`.
+        Non-zero results are always logged and raise `CommandError` when
+        `check=True`; `sudo=True` adds sudo to the session call and log label.
+        The returned `RunResult` contains raw output.
+        """
         cleaned = self._clean(command)
         try:
             if sudo:
@@ -211,6 +272,11 @@ class CommandExecutor:
         timeout: float | None = 60.0,
         sudo: bool = False,
     ) -> str:
+        """Return exact remote stdout without logging the command or output.
+
+        Any non-zero exit raises `CommandError` with a redacted command and
+        fixed detail; SSH failures propagate as `SshError` subclasses.
+        """
         if sudo:
             result = conn.run(command, timeout=timeout, sudo=True)
         else:
@@ -230,7 +296,12 @@ def run_local(
     quiet: bool = False,
     cwd: Path | None = None,
 ) -> RunResult:
-    """Run a local command through a shared project runner."""
+    """Run a local command through a shared project runner.
+
+    Delegates to `executor.local`. String commands use a shell; sequences use
+    direct argv. `quiet` suppresses only successful-command logs. Checked
+    failures raise `CommandError`.
+    """
     return executor.local(command, check=check, quiet=quiet, cwd=cwd)
 
 
@@ -241,7 +312,7 @@ def run_local_warn(
     quiet: bool = False,
     cwd: Path | None = None,
 ) -> RunResult:
-    """Run a local command without raising on non-zero exit."""
+    """Run a local command through `executor` without raising on non-zero exit."""
     return executor.local_warn(command, quiet=quiet, cwd=cwd)
 
 
@@ -254,7 +325,11 @@ def run_checked(
     quiet: bool = False,
     sudo: bool = False,
 ) -> RunResult:
-    """Run a remote command and raise on non-zero exit."""
+    """Run a remote command whose non-zero exit raises `CommandError`.
+
+    Delegates to `executor.remote` with `check=True`; `quiet` suppresses only
+    successful logs. SSH failures propagate as `SshError` subclasses.
+    """
     return executor.remote(
         conn,
         command,
@@ -274,7 +349,11 @@ def run_warn(
     quiet: bool = False,
     sudo: bool = False,
 ) -> RunResult:
-    """Run a remote command without raising on non-zero exit."""
+    """Run a remote command and return a non-zero result instead of raising it.
+
+    Delegates to `executor.remote` with `check=False`; SSH failures still
+    propagate. Logging and sudo behavior match `run_checked`.
+    """
     return executor.remote(
         conn,
         command,
@@ -293,5 +372,5 @@ def remote_output(
     timeout: float | None = 60.0,
     sudo: bool = False,
 ) -> str:
-    """Return remote command stdout, raising on failure."""
+    """Return exact remote stdout through `executor`, raising on any failure."""
     return executor.remote_output(conn, command, timeout=timeout, sudo=sudo)

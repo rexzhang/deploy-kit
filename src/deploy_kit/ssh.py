@@ -1,4 +1,7 @@
-"""Blocking SSH and SFTP facade over an AsyncSSH event-loop thread."""
+"""Blocking SSH and SFTP facade over an AsyncSSH event-loop thread.
+
+Repository guide: https://gitea.h.rexzhang.com:55555/rex/deploy-kit/src/branch/main/docs/ssh.md
+"""
 
 from __future__ import annotations
 
@@ -48,7 +51,12 @@ def _sudo_auth_failed(stderr: str) -> bool:
 
 
 class SshSession(Protocol):
-    """Minimal connected-session interface accepted by higher-level modules."""
+    """Connected-session interface accepted by public deployment primitives.
+
+    Implementations are blocking from the caller's perspective. Timeouts are
+    passed through as operation limits and do not include event-loop scheduling
+    overhead.
+    """
 
     def run(
         self,
@@ -57,7 +65,15 @@ class SshSession(Protocol):
         timeout: float | None = 30.0,
         input: str | None = None,
         sudo: bool = False,
-    ) -> RunResult: ...
+    ) -> RunResult:
+        """Run one remote command and return its exit status and captured output.
+
+        `timeout=None` disables the command timeout. With `sudo=True`, a
+        configured sudo password is supplied on stdin and cannot be combined
+        with `input`; otherwise non-interactive `sudo -n` is used. Missing exit
+        status, channel failure, and timeout raise `SshError` subclasses.
+        """
+        ...
 
     def put(
         self,
@@ -66,7 +82,13 @@ class SshSession(Protocol):
         *,
         mkdir: bool = False,
         timeout: float | None = None,
-    ) -> None: ...
+    ) -> None:
+        """Upload one local regular file over SFTP.
+
+        When `mkdir=True`, missing remote parent directories are created. SFTP
+        failures map to `SshError` and timeouts to `SshTimeoutError`.
+        """
+        ...
 
     def get(
         self,
@@ -74,14 +96,26 @@ class SshSession(Protocol):
         local_path: Path,
         *,
         timeout: float | None = None,
-    ) -> None: ...
+    ) -> None:
+        """Download one remote file over SFTP without creating local parents.
+
+        SFTP failures map to `SshError` and timeouts to `SshTimeoutError`.
+        """
+        ...
 
     def run_batch(
         self,
         commands: Sequence[str],
         *,
         timeout: float | None = 30.0,
-    ) -> list[RunResult]: ...
+    ) -> list[RunResult]:
+        """Run commands concurrently and return results in input order.
+
+        Stdin and sudo are not supported. If any command raises, unfinished
+        siblings are cancelled and awaited before the first error propagates;
+        partial results are not returned.
+        """
+        ...
 
     def stream_to(
         self,
@@ -89,14 +123,27 @@ class SshSession(Protocol):
         source: BinaryIO,
         *,
         timeout: float | None = None,
-    ) -> RunResult: ...
+    ) -> RunResult:
+        """Pipe binary `source` to a remote command's stdin as raw channel data.
 
-    def close(self) -> None: ...
+        Returned stdout and stderr are decoded with UTF-8 replacement decoding.
+        Stream failures map to `SshError`, timeouts to `SshTimeoutError`, and a
+        missing exit status to `SshConnectError`.
+        """
+        ...
+
+    def close(self) -> None:
+        """Close the session and release its resources; repeated calls are safe."""
+        ...
 
 
 @dataclass(frozen=True, slots=True)
 class RunResult:
-    """Captured result of a local or remote command."""
+    """Captured result of a local or remote command.
+
+    `return_code` is the process exit status. `stdout` and `stderr` are decoded
+    text and are excluded from repr. Use `ok` to test for exit status zero.
+    """
 
     return_code: int
     stdout: str = field(repr=False)
@@ -104,12 +151,21 @@ class RunResult:
 
     @property
     def ok(self) -> bool:
+        """Return whether the command exited with status zero."""
         return self.return_code == 0
 
 
 @dataclass(frozen=True, slots=True)
 class SshTarget:
-    """SSH connection settings; credentials never appear in repr."""
+    """SSH connection settings; credentials never appear in repr.
+
+    `known_hosts="ignore"` disables host-key checking, `None` delegates to
+    AsyncSSH defaults, and any other string selects that file. `jump` is an
+    optional tunnel target. An empty `client_keys` tuple means no explicit keys,
+    while `None` lets AsyncSSH use its defaults. `load_ssh_config` controls
+    whether the user's SSH config is applied. password, passphrase, and sudo
+    password fields are excluded from repr and equality.
+    """
 
     host: str
     port: int = 22
@@ -152,7 +208,13 @@ def parse_ssh_jump(
     *,
     known_hosts: str | None = None,
 ) -> SshTarget | None:
-    """Parse a ``user@host[:port]`` jump value into an SSH target."""
+    """Parse a jump-host specification into an `SshTarget`.
+
+    Accepts `user@host[:port]` and bracketed IPv6 forms, with port 22 when
+    omitted. Falsy input returns `None`. Missing user/host, malformed values,
+    non-numeric ports, and ports outside 1-65535 raise `ValidationError`.
+    `known_hosts` is copied onto the returned target.
+    """
     if not jump:
         return None
     user, host, port = _parse_jump_value(jump)
@@ -182,7 +244,14 @@ def _decode(value: str | bytes | None) -> str:
 
 
 class SshConnection:
-    """Blocking SSH connection backed by a dedicated event-loop thread."""
+    """Blocking SSH connection backed by a dedicated event-loop thread.
+
+    Connects synchronously during construction. Connection failures raise
+    `SshConnectError`, authentication failures raise `SshAuthError`, and a
+    failed target connection closes any jump connection. Operations on a closed
+    connection raise `SshConnectError`. Supports context-manager use and an
+    idempotent `close()`. Do not share one instance across threads.
+    """
 
     def __init__(self, target: SshTarget) -> None:
         self._target = target
@@ -337,6 +406,15 @@ class SshConnection:
         input: str | None = None,
         sudo: bool = False,
     ) -> RunResult:
+        """Run one remote command and capture decoded stdout and stderr.
+
+        Output is decoded with UTF-8 replacement handling. Timeout, channel,
+        and missing-exit-status failures map to `SshError` subclasses. With
+        `sudo=True`, a configured sudo password is sent on stdin and
+        cannot be combined with `input`; otherwise non-interactive `sudo -n` is
+        used. Sudo authentication failures raise `SshAuthError` without echoing
+        diagnostics. Other non-zero exits are returned in the `RunResult`.
+        """
         wait = None if timeout is None else timeout + 5
         return self._submit(
             self._run_once(command, timeout=timeout, input=input, sudo=sudo),
@@ -349,6 +427,13 @@ class SshConnection:
         *,
         timeout: float | None = 30.0,
     ) -> list[RunResult]:
+        """Run commands concurrently and return results in input order.
+
+        Stdin and sudo are unavailable. On the first failure, unfinished
+        commands are cancelled and awaited before the error propagates; no
+        partial result list is returned.
+        """
+
         async def gather_all() -> list[RunResult]:
             tasks = [
                 asyncio.create_task(
@@ -410,6 +495,12 @@ class SshConnection:
         mkdir: bool = False,
         timeout: float | None = None,
     ) -> None:
+        """Upload one existing local regular file over SFTP.
+
+        `mkdir=True` creates missing remote parent directories. A missing or
+        non-file source, transfer errors, and timeouts map to `SshError` or
+        `SshTimeoutError`.
+        """
         path = Path(local_path)
         if not path.is_file():
             raise SshError("SFTP source file does not exist")
@@ -449,6 +540,10 @@ class SshConnection:
         *,
         timeout: float | None = None,
     ) -> None:
+        """Download one remote file over SFTP without creating local parents.
+
+        Transfer errors map to `SshError` and timeouts to `SshTimeoutError`.
+        """
         wait = None if timeout is None else timeout + 5
         self._submit(
             self._get(remote_path, Path(local_path), timeout=timeout),
@@ -494,6 +589,12 @@ class SshConnection:
         *,
         timeout: float | None = None,
     ) -> RunResult:
+        """Pipe binary `source` to a remote command's stdin as raw channel data.
+
+        Remote stdout and stderr are decoded for the returned `RunResult`.
+        Stream failures map to `SshError`, timeouts to `SshTimeoutError`, and a
+        missing exit status to `SshConnectError`.
+        """
         wait = None if timeout is None else timeout + 5
         return self._submit(
             self._stream(command, source, timeout=timeout),

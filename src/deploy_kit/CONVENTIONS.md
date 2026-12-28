@@ -1,45 +1,68 @@
-# deploy-kit 跨项目约定
+# deploy-kit cross-project conventions
 
-本文件随 `deploy-kit` 包分发，供使用 deploy-kit 的项目读取并遵循。可通过 Python 调用 `deploy_kit.read_conventions()` 获取全文。
+This file ships with the `deploy-kit` package and is returned by `deploy_kit.read_conventions()`. It lists mandatory rules for consumer projects. Detailed guides live in the deploy-kit repository under `https://gitea.h.rexzhang.com:55555/rex/deploy-kit/src/branch/main/docs/`; start with `docs/index.md` or the matching guide linked from the relevant module docstring.
 
-## 不做跨版本兼容
+## Documentation and source of truth
 
-重设计配置模型、类名、TOML 键名和公开接口时，不考虑旧版本兼容性，不保留兼容别名、旧键映射或迁移层；直接使用新设计并同步更新调用方。
+- Public docstrings, type annotations, and tests define exact API contracts. Repository guides explain workflows and cross-module rules.
+- Read the module docstring link before extending a deployment flow. The documentation is written for AI coding agents; `README.md` is the human-facing Chinese entry point.
+- Do not duplicate kit constants, defaults, validation rules, or exception classes in consumer projects. Extend a kit primitive or `*ConfigAbc` base when behavior is genuinely cross-project.
 
-## 公开异常
+## No cross-version compatibility
 
-所有公开异常位于 `deploy_kit.errors` 并继承 `DeployError`；消费项目应从该模块导入具体异常，不使用兼容别名。配置错误为 `ConfigError`，公开参数/值对象校验为 `ValidationError`，命令、SSH、registry、Docker、环境文件使用对应领域异常；备份失败基类为 `BackupError`，PostgreSQL 与 ClickHouse 分别使用 `PostgresBackupError`、`ClickHouseBackupError`；`RestoreOutcomeUnknownError` 要求显式处理，不得自动重试恢复。
+Redesign configuration models, class names, TOML keys, and public interfaces directly. Do not keep compatibility aliases, old key mappings, migration layers, or legacy exception names. Update consumers together with the kit.
 
-## 共享默认值与常量
+## Public exceptions
 
-`container.env`、`server`、`linux/amd64`、`unless-stopped` 等容器部署默认值，以及 Docker pull/build 前缀、Watchtower label、基础镜像与 PostgreSQL 镜像默认值，都由 deploy-kit 统一导出或作为基类字段默认值提供。消费项目不得复制常量；跨项目共有的部署设置应由 deploy-kit 增加或扩展 `*ConfigAbc` 配置基类。
+All public exceptions live in `deploy_kit.errors` and inherit `DeployError`. Import exception classes from that module only; do not re-export aliases from other modules.
 
-## ConfigAbc 子类继承
+- `ConfigError`: configuration file, model construction, or strict configuration mapping failure.
+- `ValidationError`: invalid public argument or value object.
+- `CommandError`, `SshError` subclasses, `RegistryError`, `DockerError`, `EnvFileError`: domain operation failures.
+- `BackupError`; `PostgresBackupError`; `ClickHouseBackupError`: backup/restore failures.
+- `RestoreOutcomeUnknownError`: an operation may have changed the database. Stop, preserve protection backups, and require manual inspection; never automatically retry.
 
-`*ConfigAbc` 子类只声明新增字段或确实发生变化的字段；类型、默认值和 metadata 完全相同的基类字段保持继承，不要重复声明。deploy-kit 通过运行时 `get_type_hints()` 与 `dataclasses.fields()` 读取配置，继承字段自动参与校验与 `fromdict` 映射。
+## Shared defaults and constants
 
-必须重新声明的情况：
+Container defaults (`container.env`, `server`, `linux/amd64`, `unless-stopped`), healthcheck options, base/PostgreSQL images, Docker command prefixes, Watchtower labels, and systemd default paths are exported by `deploy_kit.config` or `deploy_kit.docker`. Consumer projects import these values; they must not copy them. Cross-project deployment settings belong in a deploy-kit `*ConfigAbc` base.
 
-- 泛型字段具体化（例如 `EnvConfig.containers`、`DeployConfig.env`）；`containers` 重新声明时需重复 `field(default_factory=dict)`，`DeployConfig.env` 声明为单个具体环境类型并提供 `field(default_factory=<EnvConfig>)`，否则字段变成必填。
-- 修改默认值（例如 `base_image`、`prune`、项目名称）；若基类字段带 metadata（`port`、`positive`、`non_negative` 等），必须用 `field(default=..., metadata=...)` 一并保留，否则校验丢失。
-- 嵌套字段改为项目具体子类（例如 `ContainerConfig.build`、`DeployConfig.container`、`EnvConfig.wheel`），否则加载结果是基类实例。
-- 项目新增字段必须写在具体配置类中。
+## ConfigAbc subclass inheritance
 
-配置归属：registry 默认来自顶层 `[container.registry]`；需要按环境使用不同 registry 时，在选中环境的 `[env.<env>.registry]` 提供完整 `host`/`namespace`/`image` 覆盖（可用 `[env.base.registry]` 共享基底），环境覆盖不与顶层字段级合并；未提供时回退顶层。wheel 配置只位于选中环境 `[env.<env>.wheel]` 的 `dependencies`、`[env.<env>.wheel.build]` 与 `[env.<env>.wheel.delivery]`，通过 `DeployConfigAbc.wheel` 只读属性访问；systemd 配置位于 `[env.<env>.systemd]`；不提供顶层 wheel 或环境级 wheel 覆盖字段。策略字段类型为 `PullPolicy`、`ReinstallMode`、`UninstallFailurePolicy` 等枚举，TOML 中仍填写其字符串值。
+`*ConfigAbc` classes are frozen dataclasses with defaults. Consumer subclasses declare only new fields or fields whose type, default, or behavior genuinely changes. Runtime loading reads `get_type_hints()` and `dataclasses.fields()`, so inherited fields participate in validation automatically.
 
-## 项目侧部署脚本布局
+Re-declare a field when:
 
-deploy-kit 只提供共享部署原语与配置模型；消费项目的部署脚本采用薄入口加 `tools/deploy/` 项目包的结构：
+- A generic field must be concretized, for example `EnvConfig.containers` or `DeployConfig.env`.
+- A default value changes, such as a project base image, pruning policy, or project name.
+- A nested field narrows to a project-specific subclass, such as `ContainerConfig.build` or `EnvConfig.wheel`.
+- The project adds a field.
 
-- 根目录 `deploy.py` 只保留解释器/虚拟环境重执行引导与调用 `tools.deploy.cli.main()`，不放配置模型、业务逻辑或 shell/SQL 拼接。
-- 实现模块放在根目录 `tools/deploy/` 包，不使用与入口同名的 `deploy/` 包：`config.py` 放配置模型，`runtime.py` 绑定 `Executor` 与运行器助手，`containers.py` 放容器规格与镜像交付，`remote.py` 放一次性远端容器命令，`operations.py` 放项目运维操作，`cli_args.py` 放参数 dataclass，`cli.py` 放命令注册与 handler。
-- 模块只通过 `runtime` 模块属性访问执行器与运行器助手，避免按值绑定导致测试替换失效；模块依赖保持单向，由 `cli` 聚合。
-- 重复的 `docker run ... ./manage.py ...` 命令、角色健康检查/环境变量计算和 SQL 构造应抽取为纯函数或统一命令构造器，CLI handler 只做参数校验、调用与输出。
-- 项目包纳入 mypy 检查范围；若 Docker 镜像复制整个仓库，将 `tools/` 加入 `.dockerignore`，避免部署工具实现进入应用镜像。
-- 测试从实际归属模块导入并 patch 符号，不依赖根入口脚本重新导出内部符号。
+When re-declaring a field that carries metadata (`port`, `positive`, `non_negative`, `choices`, and similar), repeat the metadata in `field(...)`. For a container mapping, repeat `default_factory=dict`. For `DeployConfig.env`, declare one concrete environment class with a default factory. Type parameters are not runtime substitutions: if a field stays annotated as a base class, the loader creates a base instance and project-only fields will not be mapped.
 
-## 通用部署原语边界
+Configuration ownership:
 
-- 路径校验、静态备份目录 shell 守卫、自定义 env 文件读写、一次性容器执行与 logs 构造、ClickHouse 恢复预检格式化使用 deploy-kit 对应模块；项目的配置字段名、挂载目标、迁移状态机、DDL、字段变换、失败提示和回滚策略留在项目侧。
-- 版本 tag 统一由 `VersionTagPolicy` 生成和解析：新格式编码本地时间及偏移，零偏移使用 `Z`，正/负偏移使用 `p`/`m` 后接 `HHMM`；旧无时区格式不再识别。
-- 一次性容器通过 `ContainerSpec`（含 `bind_mounts`）和 `run_one_shot` 执行，挂载路径和命令参数必须由 kit 引用，项目不拼接未校验 shell 片段。
+- Registry defaults come from top-level `[container.registry]`. An environment may provide a complete `[env.<env>.registry]` override (optionally assembled with `[env.base.registry]`). Environment overrides do not merge field-by-field with top-level registry settings.
+- Wheel settings exist only on the selected environment: `[env.<env>.wheel]`, `[env.<env>.wheel.build]`, and `[env.<env>.wheel.delivery]`. Access them through the read-only `DeployConfigAbc.wheel` property.
+- Systemd settings live at `[env.<env>.systemd]`.
+- Strategy values are strings in TOML corresponding to enums (`PullPolicy`, `ReinstallMode`, `UninstallFailurePolicy`, `DeliveryMode`, `Compressor`, and others). Invalid values are configuration errors.
+- Use non-Optional defaults when a field has a clear default; reserve `None` for real runtime absence. Keep derived zero-argument values as lazily validated properties and parameterized behavior as methods.
+
+## Project-side deployment layout
+
+Consumer projects use a package entry point rather than a root `deploy.py` wrapper:
+
+- Entry point: `tools/deploy/__main__.py`, invoked from the repository root as `python -m tools.deploy` (or `.venv/bin/python -m tools.deploy`) with the project interpreter that has dependencies installed.
+- Implementation package: `tools/deploy/`. Recommended modules: `config.py` (configuration models), `runtime.py` (executor and bound runner helpers), `containers.py` (container specs and image delivery), `remote.py` (one-shot remote commands and remote file helpers), `operations.py` (project operations), `cli_args.py` (argument dataclasses), and `cli.py` (command registration and handlers).
+- Keep `tools/` and `tests/` out of application images with `.dockerignore` when the image copies the repository.
+- Modules access the executor and runner helpers through the `runtime` module (`runtime.run_checked(...)`), not by-value imports that defeat patching. Keep module dependencies one-way and aggregate them in `cli`.
+- Extract repeated command builders, health checks, environment mutations, and SQL construction into pure functions or the appropriate kit primitive; CLI handlers perform argument validation, invocation, and output only.
+- Put deployment tests under `tests/` and import/patch symbols from the owning module. Prefer protocol fakes and temporary config files over live hosts.
+
+## Deployment primitive boundaries
+
+- Path validation, static backup directory shell guards, env file reads/writes, one-shot container construction/execution, Docker logs command construction, and ClickHouse restore preflight formatting are deploy-kit responsibilities. Project configuration field names, mount targets, migration state machines, DDL, field transforms, prompts, and rollback policy remain project-owned.
+- Container specs use `ContainerSpec` including `bind_mounts`; one-shot containers use `run_one_shot`; logs use `logs_command`. Do not assemble unvalidated shell fragments for paths, mounts, or arguments.
+- Transfer and backup helpers pass through `Executor`/`SshSession` seams and preserve timeouts, atomic temp-file replacement, and failure cleanup.
+- Rely on `VersionTagPolicy` for version tag format and parsing. The format encodes local wall-clock time plus offset: `Z` for UTC, `pHHMM` for positive offsets, and `mHHMM` for negative offsets, appended directly after the local `HHMM` time (for example `<env>-<commit>-20260101-1200p0800` for a local time of 12:00 at +08:00). Legacy tags without an offset are not recognized by selection or pruning; rebuild or clean them manually.
+- Restore operations require read-only preflight, explicit confirmation matched to the preflight fingerprint, and a fresh state check before writing. Do not auto-retry after `RestoreOutcomeUnknownError`.
+- Secrets stay out of repository files, `repr`, normal logs, and generated command strings. Use kit redaction and credential-safe models; never commit private `deploy.toml`, `.env`, or credentials.
