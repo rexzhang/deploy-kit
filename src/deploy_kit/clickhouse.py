@@ -1,6 +1,6 @@
 """ClickHouse whole-database backup, archive verification and restore.
 
-Repository guide: https://gitea.h.rexzhang.com:55555/rex/deploy-kit/src/branch/main/docs/clickhouse.md
+Repository guide: https://github.com/rexzhang/deploy-kit/blob/main/docs/clickhouse.md
 """
 
 import gzip

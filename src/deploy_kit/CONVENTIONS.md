@@ -1,6 +1,6 @@
 # deploy-kit cross-project conventions
 
-This file ships with the `deploy-kit` package and is returned by `deploy_kit.read_conventions()`. It lists mandatory rules for consumer projects. Detailed guides live in the deploy-kit repository under `https://gitea.h.rexzhang.com:55555/rex/deploy-kit/src/branch/main/docs/`; start with `docs/index.md` or the matching guide linked from the relevant module docstring.
+This file ships with the `deploy-kit` package and is returned by `deploy_kit.read_conventions()`. It lists mandatory rules for consumer projects. Detailed guides live in the deploy-kit repository under `https://github.com/rexzhang/deploy-kit/blob/main/docs/`; start with `docs/index.md` or the matching guide linked from the relevant module docstring.
 
 ## Documentation and source of truth
 

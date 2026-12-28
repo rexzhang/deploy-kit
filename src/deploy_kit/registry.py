@@ -3,7 +3,7 @@
 ``ImageRef`` is re-exported from ``deploy_kit.config`` for convenience and is
 the same class used by the registry and Docker modules.
 
-Repository guide: https://gitea.h.rexzhang.com:55555/rex/deploy-kit/src/branch/main/docs/containers.md
+Repository guide: https://github.com/rexzhang/deploy-kit/blob/main/docs/containers.md
 """
 
 from __future__ import annotations

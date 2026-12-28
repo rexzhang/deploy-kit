@@ -24,7 +24,7 @@ Write for AI coding agents first:
 - All Markdown except `README.md` is English. `README.md` is human-facing Chinese.
 - Do not use bold emphasis (`**`) in Markdown and do not hard-wrap paragraphs unless a repository line-width rule exists.
 - `docs/index.md` is the reading router. Add or update topic guides when behavior spans modules.
-- Public modules expose behavior in English docstrings with complete parameter, return, exception, and ordering contracts. Module docstrings link to the relevant repository guide using the canonical URL prefix `https://gitea.h.rexzhang.com:55555/rex/deploy-kit/src/branch/main/`.
+- Public modules expose behavior in English docstrings with complete parameter, return, exception, and ordering contracts. Module docstrings link to the relevant repository guide using the canonical URL prefix `https://github.com/rexzhang/deploy-kit/blob/main/`.
 - Long-form guides stay in the repository; they are not shipped in the wheel. `src/deploy_kit/CONVENTIONS.md` is packaged and returned by `deploy_kit.read_conventions()`. Keep it limited to mandatory cross-project rules and update the copy when conventions change.
 - When changing public APIs, update docstrings, the related guide, and `CHANGELOG.md` together. Do not write historical change narratives in code comments or guides.
 - Consumer project layout recommends `python -m tools.deploy` with `tools/deploy/__main__.py`; do not reintroduce a root `deploy.py` recommendation.

@@ -9,7 +9,7 @@ deploy-kit 不提供项目级 CLI、服务拓扑、数据库迁移策略或回�
 从 Git 仓库固定提交安装：
 
 ```text
-deploy-kit @ git+https://gitea.h.rexzhang.com:55555/rex/deploy-kit.git@<commit-sha>
+deploy-kit @ git+https://github.com/rexzhang/deploy-kit.git@<commit-sha>
 ```
 
 运行时依赖只有 `asyncssh~=2.24.2` 与 `dataclass-wizard~=1.0.0`。包内不依赖 click、Django、ClickHouse 驱动或任何消费项目模块。

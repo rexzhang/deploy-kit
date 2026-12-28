@@ -1,6 +1,6 @@
 """PostgreSQL whole-database backup, manifest and verified restore helpers.
 
-Repository guide: https://gitea.h.rexzhang.com:55555/rex/deploy-kit/src/branch/main/docs/postgres.md
+Repository guide: https://github.com/rexzhang/deploy-kit/blob/main/docs/postgres.md
 """
 
 import hashlib

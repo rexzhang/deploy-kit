@@ -1,6 +1,6 @@
 """Wheel building, upload and remote installation primitives.
 
-Repository guide: https://gitea.h.rexzhang.com:55555/rex/deploy-kit/src/branch/main/docs/wheel.md
+Repository guide: https://github.com/rexzhang/deploy-kit/blob/main/docs/wheel.md
 """
 
 from __future__ import annotations

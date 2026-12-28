@@ -1,6 +1,6 @@
 """Shared deployment primitives.
 
-Repository guide: https://gitea.h.rexzhang.com:55555/rex/deploy-kit/src/branch/main/docs/index.md
+Repository guide: https://github.com/rexzhang/deploy-kit/blob/main/docs/index.md
 """
 
 from importlib import resources

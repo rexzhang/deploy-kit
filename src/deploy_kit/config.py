@@ -1,6 +1,6 @@
 """Normalized deploy.toml configuration models and loaders.
 
-Repository guide: https://gitea.h.rexzhang.com:55555/rex/deploy-kit/src/branch/main/docs/config.md
+Repository guide: https://github.com/rexzhang/deploy-kit/blob/main/docs/config.md
 """
 
 import math

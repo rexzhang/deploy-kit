@@ -41,6 +41,8 @@
   - docs: restructure repository documentation for AI agents
     - Add docs index, framework-agnostic scaffold using `python -m tools.deploy`, topic guides, and Django integration notes
     - Document public APIs in module docstrings with repository guide links and sync packaged conventions
+  - docs: update repository URLs to GitHub
+    - Point package metadata, documentation, conventions, and module docstring guide links at github.com/rexzhang/deploy-kit
 
 ## 0.3.0 - 20261227
 

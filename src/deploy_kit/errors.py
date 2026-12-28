@@ -1,6 +1,6 @@
 """Public exception hierarchy for deploy-kit.
 
-Repository guide: https://gitea.h.rexzhang.com:55555/rex/deploy-kit/src/branch/main/docs/architecture.md
+Repository guide: https://github.com/rexzhang/deploy-kit/blob/main/docs/architecture.md
 """
 
 from __future__ import annotations

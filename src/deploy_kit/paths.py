@@ -1,6 +1,6 @@
 """Remote shell path helpers.
 
-Repository guide: https://gitea.h.rexzhang.com:55555/rex/deploy-kit/src/branch/main/docs/ssh.md
+Repository guide: https://github.com/rexzhang/deploy-kit/blob/main/docs/ssh.md
 """
 
 import shlex

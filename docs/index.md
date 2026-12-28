@@ -14,7 +14,7 @@ Use this order when working on a consumer project:
 The Python package is installed from this Git repository. Long-form guides are not shipped in the wheel. Installed public module docstrings include direct links to the corresponding repository documents, using this URL prefix:
 
 ```text
-https://gitea.h.rexzhang.com:55555/rex/deploy-kit/src/branch/main/
+https://github.com/rexzhang/deploy-kit/blob/main/
 ```
 
 For example, the Docker module links to `docs/containers.md` under that prefix. If a local checkout exists, prefer reading the matching file directly; otherwise fetch the URL above.

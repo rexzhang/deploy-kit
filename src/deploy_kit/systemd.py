@@ -1,6 +1,6 @@
 """Systemd unit installation, service action and pause primitives.
 
-Repository guide: https://gitea.h.rexzhang.com:55555/rex/deploy-kit/src/branch/main/docs/systemd.md
+Repository guide: https://github.com/rexzhang/deploy-kit/blob/main/docs/systemd.md
 """
 
 from __future__ import annotations
