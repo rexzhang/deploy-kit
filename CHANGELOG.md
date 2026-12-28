@@ -2,6 +2,10 @@
 
 ## Next
 
+- Features:
+  - feat(docker): support static container IP in ContainerSpec and container config
+    - Add ContainerSpec.ip and EnvContainerConfigAbc.ip validated as IPv4 on a configured network and rendered as --ip
+
 ## 0.4.0 - 20261228
 
 - Breaking change:

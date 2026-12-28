@@ -507,7 +507,8 @@ class EnvContainerConfigAbc:
     The container name defaults to the TOML table key if omitted. Command is an
     argv tuple; environment variables are ordered key/value pairs; labels and
     volumes are Docker strings. Network, platform, healthcheck, and restart
-    defaults come from shared deploy-kit constants.
+    defaults come from shared deploy-kit constants. ``ip`` optionally pins a
+    static IPv4 address on the configured network.
     """
 
     name: str = ""
@@ -522,6 +523,7 @@ class EnvContainerConfigAbc:
     healthcheck_cmd: str = ""
     healthcheck_options: str = DEFAULT_HEALTHCHECK_OPTIONS
     restart_policy: str = DEFAULT_CONTAINER_RESTART_POLICY
+    ip: str = ""
 
 
 _TContainer = TypeVar("_TContainer", bound=EnvContainerConfigAbc)

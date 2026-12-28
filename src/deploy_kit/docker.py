@@ -5,6 +5,7 @@ Repository guide: https://github.com/rexzhang/deploy-kit/blob/main/docs/containe
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 import shlex
@@ -152,7 +153,8 @@ class ContainerSpec:
     ``(host_path, container_path)`` pairs. Bind mounts reject controls, edge
     whitespace, ``..`` segments, and colons; host paths must be absolute or
     ``~``/``~/...``, while targets must be normalized absolute paths. Images
-    and names reject whitespace, and env keys must be non-empty without ``=``.
+    and names reject whitespace, env keys must be non-empty without ``=``, and
+    a non-empty ``ip`` must be a valid IPv4 address on a non-empty network.
     """
 
     image: str
@@ -169,6 +171,7 @@ class ContainerSpec:
     healthcheck_cmd: str = ""
     healthcheck_options: str = DEFAULT_HEALTHCHECK_OPTIONS
     restart_policy: str = DEFAULT_CONTAINER_RESTART_POLICY
+    ip: str = ""
 
     @classmethod
     def from_config(
@@ -189,6 +192,7 @@ class ContainerSpec:
             healthcheck_cmd=container.healthcheck_cmd,
             healthcheck_options=container.healthcheck_options,
             restart_policy=container.restart_policy,
+            ip=container.ip,
         )
 
     def _validate(self) -> None:
@@ -199,6 +203,13 @@ class ContainerSpec:
         for key, _ in self.env_vars:
             if not key or "=" in key:
                 raise ValidationError("invalid environment key")
+        if self.ip:
+            if not self.network:
+                raise ValidationError("container ip requires network")
+            try:
+                ipaddress.IPv4Address(self.ip)
+            except ValueError:
+                raise ValidationError("invalid container ip") from None
         _bind_mount_options(self.bind_mounts)
 
 
@@ -244,6 +255,7 @@ def _render_command(spec: ContainerSpec, *, one_shot: bool) -> str:
     spec._validate()
     parts = ["docker run"]
     network_option = f"--network {shlex.quote(spec.network)}" if spec.network else None
+    ip_option = f"--ip {shlex.quote(spec.ip)}" if spec.ip else None
     platform_option = (
         f"--platform={shlex.quote(spec.platform)}" if spec.platform else None
     )
@@ -251,6 +263,8 @@ def _render_command(spec: ContainerSpec, *, one_shot: bool) -> str:
         parts.append("--rm")
         if network_option is not None:
             parts.append(network_option)
+        if ip_option is not None:
+            parts.append(ip_option)
         if platform_option is not None:
             parts.append(platform_option)
     else:
@@ -259,6 +273,8 @@ def _render_command(spec: ContainerSpec, *, one_shot: bool) -> str:
         parts.extend(("-dit", f"--restart {shlex.quote(spec.restart_policy)}"))
         if network_option is not None:
             parts.append(network_option)
+        if ip_option is not None:
+            parts.append(ip_option)
         if spec.publish:
             parts.append(f"-p {shlex.quote(spec.publish)}")
         if spec.healthcheck_cmd:

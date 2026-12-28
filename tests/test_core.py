@@ -94,6 +94,7 @@ BASE_IMAGE = "python:3.15-alpine"
 PG_IMAGE = "postgres:18-alpine"
 SSH_HOST = "host.example.com"
 SSH_USER = "deploy"
+STATIC_IP = "172.20.0.122"
 WORKPATH = "~/app"
 REMOTE_DIR = "/tmp/deploy"
 PIP_TIMEOUT = 35.0
@@ -267,6 +268,7 @@ host = "dev.example.com"
 
 [env.dev.containers.web]
 env_vars = {{ FOO = "1" }}
+ip = "{STATIC_IP}"
 
 [env.dev.wheel.delivery]
 pip_timeout = {UPLOAD_TIMEOUT}
@@ -290,6 +292,7 @@ pip_timeout = {UPLOAD_TIMEOUT}
     assert env.containers[CONTAINER_KEY].name == CONTAINER_KEY
     assert isinstance(env.containers[CONTAINER_KEY], EnvContainerConfig)
     assert env.containers[CONTAINER_KEY].env_vars == (("FOO", "1"),)
+    assert env.containers[CONTAINER_KEY].ip == STATIC_IP
     assert project.container.build.pull_base is PullPolicy.CHECK
     assert env.wheel.build.dist_name == IMAGE_NAME
     assert env.wheel.delivery.remote_dir == REMOTE_DIR

@@ -15,14 +15,17 @@ Key fields:
 - `labels`, `volumes`: Docker labels and named volume declarations.
 - `bind_mounts`: ordered `(host_path, container_path)` pairs.
 - `healthcheck_cmd`, `healthcheck_options`, `restart_policy`.
+- `ip`: optional static IPv4 address on the configured network.
 
 `bind_mounts` are validated before rendering: host paths must be POSIX absolute or start with `~`/`~/`; container paths must be normalized absolute paths; controls, whitespace at edges, `..` segments, and `:` separators are rejected. Host paths use the kit's `~`-aware shell expression helper, while container paths are independently shell-quoted. Never build bind-mount arguments by string concatenation in a consumer.
+
+A non-empty `ip` must be a valid IPv4 address and requires a non-empty `network`; invalid values raise `ValidationError` before rendering.
 
 `render_run_command(spec, workdir=None)` produces a detached long-running container command:
 
 ```text
 [cd <workdir> && ]docker run --platform=<platform> -dit --restart <policy> \
-  [--network <network>] [-p <publish>] [--health-cmd <cmd> <options>] \
+  [--network <network>] [--ip <ip>] [-p <publish>] [--health-cmd <cmd> <options>] \
   [--env-file <file>] [-e KEY=VALUE ...] [--name <name>] [--label <label> ...] \
   [-v <volume> ...] [-v <host>:<target> ...] <image> <command...>
 ```

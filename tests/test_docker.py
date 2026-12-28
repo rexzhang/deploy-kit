@@ -102,6 +102,8 @@ INVALID_BIND_MOUNTS = (
     ("/srv/app", "/data:ro"),
 )
 INVALID_CONTAINER_NAMES = ("", "bad name", "-leading", "bad/name", "bad\nname")
+STATIC_IP = "172.20.0.122"
+INVALID_STATIC_IPS = ("not-an-ip", "999.20.0.1", "172.20.0.122/24")
 
 
 class RecordingExecutor:
@@ -468,6 +470,7 @@ def test_container_spec_from_config_maps_all_runtime_fields() -> None:
         healthcheck_cmd=HEALTHCHECK_CMD,
         healthcheck_options=" --health-interval 5s",
         restart_policy="always",
+        ip=STATIC_IP,
     )
     spec = ContainerSpec.from_config(container, image=IMAGE)
     assert spec == ContainerSpec(
@@ -484,7 +487,24 @@ def test_container_spec_from_config_maps_all_runtime_fields() -> None:
         healthcheck_cmd=HEALTHCHECK_CMD,
         healthcheck_options=" --health-interval 5s",
         restart_policy="always",
+        ip=STATIC_IP,
     )
+
+
+def test_container_spec_renders_and_validates_static_ip() -> None:
+    spec = ContainerSpec(image=IMAGE, network=NETWORK, ip=STATIC_IP)
+    command = render_run_command(spec)
+    assert f"--network {NETWORK} --ip {STATIC_IP}" in command
+    one_shot = one_shot_command(spec, workdir=WORKDIR)
+    assert f"--rm --network {NETWORK} --ip {STATIC_IP}" in one_shot
+    assert "--ip" not in render_run_command(ContainerSpec(image=IMAGE))
+    for invalid_ip in INVALID_STATIC_IPS:
+        with pytest.raises(ValidationError, match="container ip"):
+            render_run_command(
+                ContainerSpec(image=IMAGE, network=NETWORK, ip=invalid_ip)
+            )
+    with pytest.raises(ValidationError, match="requires network"):
+        render_run_command(ContainerSpec(image=IMAGE, network="", ip=STATIC_IP))
 
 
 def test_render_command_golden_bytes() -> None:
