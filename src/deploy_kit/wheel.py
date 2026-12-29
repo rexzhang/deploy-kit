@@ -11,7 +11,7 @@ import subprocess
 import sys
 import uuid
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 
 from deploy_kit.config import (
@@ -19,7 +19,9 @@ from deploy_kit.config import (
     ReinstallMode,
     UninstallFailurePolicy,
     WheelConfigAbc,
+    WheelPackagesConfigAbc,
     _normalize_dist_name,
+    resolve_wheel_packages,
 )
 from deploy_kit.errors import CommandError, ConfigError
 from deploy_kit.execution import Executor
@@ -55,8 +57,13 @@ class UploadedWheel:
 
 @dataclass(frozen=True, slots=True)
 class WheelPlanItem:
-    """One entry in an expanded wheel installation plan."""
+    """One entry in a dependency-ordered multi-package wheel plan.
 
+    ``package`` is the declared package key, ``config`` is the resolved
+    single-package configuration, and ``wheel`` is the selected local artifact.
+    """
+
+    package: str
     config: WheelConfigAbc
     wheel: Path
 
@@ -74,15 +81,7 @@ def _require_dist_name(config: WheelConfigAbc) -> str:
     return dist_name
 
 
-def _require_plan_expanded(config: WheelConfigAbc) -> None:
-    if config.dependencies:
-        raise ConfigError(
-            "wheel.dependencies: expand with plan_wheels before deploying"
-        )
-
-
 def _require_upload_config(config: WheelConfigAbc) -> str:
-    _require_plan_expanded(config)
     dist_name = _require_dist_name(config)
     if not config.delivery.remote_dir:
         raise ConfigError("wheel.delivery.remote_dir: required")
@@ -90,7 +89,6 @@ def _require_upload_config(config: WheelConfigAbc) -> str:
 
 
 def _require_install_config(config: WheelConfigAbc) -> tuple[str, list[str]]:
-    _require_plan_expanded(config)
     dist_name = _require_dist_name(config)
     return dist_name, _pip_prefix(config)
 
@@ -139,47 +137,40 @@ def find_wheel(dist_dir: Path, pattern: str, *, dist_name: str | None = None) ->
     return matches[-1][2]
 
 
-def _resolve_wheel_configs(config: WheelConfigAbc) -> tuple[WheelConfigAbc, ...]:
-    configs: list[WheelConfigAbc] = []
-    for dependency in config.dependencies:
-        configs.append(
-            replace(
-                config,
-                build=replace(config.build, dist_name=dependency),
-                dependencies=(),
-            )
-        )
-    primary = replace(config, dependencies=()) if config.dependencies else config
-    configs.append(primary)
-    return tuple(configs)
-
-
 def plan_wheels(
-    config: WheelConfigAbc,
+    config: WheelPackagesConfigAbc,
     *,
     repo_root: Path,
+    packages: Sequence[str] | None = None,
     pattern: str = "*.whl",
 ) -> tuple[WheelPlanItem, ...]:
-    """Plan dependency wheels first, followed by the primary wheel.
+    """Plan dependency-ordered wheel packages for installation.
 
-    Every entry is validated for upload and install settings before its wheel
-    is selected. Dependency entries clear ``dependencies`` after expansion so
-    they can be deployed individually. Raises ``ConfigError`` with the
-    offending package label when validation or selection fails; duplicate
-    entries are not removed.
+    Resolves the default or explicit package selection with package dependency
+    expansion, validates upload and install settings for every selected
+    package, then selects one matching wheel from each package build directory
+    in installation order. ``packages=None`` selects every package with
+    ``deploy_by_default=True``. Raises ``ConfigError`` with the offending
+    package label when validation or selection fails before any remote side
+    effect.
     """
-    dist_dir = (config.build.repo_dir or Path(repo_root)) / "dist"
-    items: list[WheelPlanItem] = []
-    for entry in _resolve_wheel_configs(config):
-        dist_name = entry.build.dist_name
+    resolved = resolve_wheel_packages(config, packages)
+    for name, entry in resolved:
         try:
             _require_upload_config(entry)
             _require_install_config(entry)
+        except ConfigError as exc:
+            label = entry.build.dist_name or name
+            raise ConfigError(f"wheel package {label}: {exc}") from None
+    items: list[WheelPlanItem] = []
+    for name, entry in resolved:
+        dist_name = _require_dist_name(entry)
+        dist_dir = (entry.build.repo_dir or Path(repo_root)) / "dist"
+        try:
             wheel = find_wheel(dist_dir, pattern, dist_name=dist_name)
         except ConfigError as exc:
-            label = dist_name or "primary"
-            raise ConfigError(f"wheel package {label}: {exc}") from None
-        items.append(WheelPlanItem(entry, wheel))
+            raise ConfigError(f"wheel package {name}: {exc}") from None
+        items.append(WheelPlanItem(package=name, config=entry, wheel=wheel))
     return tuple(items)
 
 
@@ -266,8 +257,8 @@ def remote_version(
     Runs ``pip show`` through ``executor.remote`` with the configured pip
     timeout and ``sudo``. Returns the stripped ``Version:`` value, or ``""``
     only when pip reports the exact single-package not-found shape. Raises
-    ``ConfigError`` when wheel configuration is incomplete or unexpanded,
-    and ``CommandError`` for missing version lines or unexpected failures.
+    ``ConfigError`` when wheel configuration is incomplete, and
+    ``CommandError`` for missing version lines or unexpected failures.
     """
     dist_name, pip = _require_install_config(config)
     argv = [*pip, "show", dist_name]
@@ -304,11 +295,11 @@ def upload_wheel(
 ) -> UploadedWheel:
     """Upload a local wheel to a validated remote staging directory.
 
-    Validates expanded configuration, ``remote_dir``, the local file, and the
-    normalized distribution name before using SFTP. ``staging_id`` defaults
-    to a random value and may not contain whitespace or path separators.
-    Uploads never use sudo. Raises ``ConfigError`` for invalid input or
-    staging identifiers; transport failures propagate from ``conn.put``.
+    Validates ``remote_dir``, the local file, and the normalized distribution
+    name before using SFTP. ``staging_id`` defaults to a random value and may
+    not contain whitespace or path separators. Uploads never use sudo. Raises
+    ``ConfigError`` for invalid input or staging identifiers; transport
+    failures propagate from ``conn.put``.
     """
     dist_name = _require_upload_config(config)
     source = Path(wheel)

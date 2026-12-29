@@ -56,7 +56,7 @@ If a guide and an API docstring appear to disagree, follow the docstring and its
 | `deploy_kit.paths` | Remote path validation and shell preludes | [ssh.md](ssh.md) |
 | `deploy_kit.envfile` | Remote env file reads, updates, and key checks | [ssh.md](ssh.md) |
 | `deploy_kit.systemd` | Unit validation, installation, lifecycle, pause/resume | [systemd.md](systemd.md) |
-| `deploy_kit.wheel` | Wheel selection, build, upload, and installation | [wheel.md](wheel.md) |
+| `deploy_kit.wheel` | Multi-package wheel selection, planning, build, upload, and installation | [wheel.md](wheel.md) |
 | `deploy_kit.postgres` | PostgreSQL backup, preflight, restore, transfer | [postgres.md](postgres.md) |
 | `deploy_kit.clickhouse` | ClickHouse backup, verification, preflight, restore | [clickhouse.md](clickhouse.md) |
 

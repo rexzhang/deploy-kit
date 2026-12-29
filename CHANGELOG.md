@@ -3,6 +3,9 @@
 ## Next
 
 - Breaking change:
+  - refactor(config)!: model wheel deployment as ordered packages per environment
+    - Replace env.wheel.build and env.wheel.dependencies with environment delivery defaults plus an ordered env.wheel.packages mapping; WheelConfigAbc becomes the resolved single-package configuration accepted by wheel primitives
+    - Validate package keys, distribution names, dependency references, and cycles during configuration loading; plan_wheels takes WheelPackagesConfigAbc with package selection and returns WheelPlanItem entries carrying the package key
   - refactor(config)!: require DeployEnv values for deploy.toml environments
     - Restrict [env.*] names and the from_toml env argument to DeployEnv values; invalid names raise ConfigError with the allowed enum values
   - refactor(config)!: replace container_name and instance_suffix with name templates
@@ -30,6 +33,9 @@
   - refactor(config)!: replace bind_mounts with structured ContainerMount config
     - Add ContainerMount(source, target, read_only=False) and mounts fields on EnvContainerConfigAbc and ContainerSpec, render :ro, and pass mounts through from_config; existing bind_mounts callers must use mounts=(ContainerMount(...),)
 - Features:
+  - feat(wheel): plan multi-package wheel deployments with dependency ordering
+    - Add WheelDeliveryOverrideConfigAbc, WheelPackageConfigAbc, WheelPackagesConfigAbc, parse_wheel_packages, select_wheel_packages, resolve_wheel_config, and resolve_wheel_packages
+    - Default selection follows deploy_by_default declarations; explicit selections expand sibling dependencies; selected packages reject duplicate normalized distribution names
   - feat(cli): add shared DeployCli and DeployEnvChoice base
     - Add deploy_kit.cli depending on click and dataclass-click, with fixed chainable group behavior, env subset choice conversion, config loading into ctx.obj, and the shared redacted failure boundary
     - Document the mandatory consumer CLI contract and environment subset declaration in docs/cli.md, docs/scaffold.md, and CONVENTIONS.md

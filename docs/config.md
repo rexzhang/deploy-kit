@@ -47,7 +47,11 @@ Validation failures use `ConfigError` containing a key path and a fixed reason. 
 - `ContainerDeliveryConfigAbc`: effective delivery mode, compressor, remote load command, remote pull platform, restart command.
 - `ContainerDeliveryOverrideConfigAbc`: field-level environment delivery overrides; `None` inherits the top-level value.
 - `EnvContainerOverridesConfigAbc`: the singular `env.<env>.container` override table, currently holding `delivery`; distinct from the plural `containers` role mapping.
-- `WheelConfigAbc`: build and delivery settings plus dependency wheel names, owned by the selected environment.
+- `WheelDeliveryConfigAbc`: effective wheel delivery settings (environment defaults or merged result).
+- `WheelDeliveryOverrideConfigAbc`: field-level package delivery overrides using `None` to inherit environment defaults; explicit empty strings and empty tuples remain overrides.
+- `WheelPackageConfigAbc`: one package declaration under `env.<env>.wheel.packages.<name>` (`build`, `delivery` override, sibling `dependencies`, `deploy_by_default`).
+- `WheelPackagesConfigAbc`: environment wheel settings at `env.<env>.wheel` (`delivery` defaults plus ordered `packages` mapping); `validate(path)` checks package names, distribution names, and the dependency graph.
+- `WheelConfigAbc`: resolved single-package configuration returned by `resolve_wheel_config()` and `resolve_wheel_packages()` and accepted by wheel build, upload, install, and version helpers.
 - `PostgresConfigAbc`, `ClickHouseConfigAbc`, `SystemdConfigAbc`: database and systemd defaults used by their respective workflows.
 
 Strategy enums are string enums:
@@ -210,11 +214,11 @@ tmp_dir = "/tmp"
 
 Do not commit real URIs or credentials. `admin_database_uri` is excluded from `repr`; the same applies to SSH secret fields. Use a temporary or injected configuration in tests.
 
-Wheel settings belong only to the selected environment: `[env.<env>.wheel].dependencies`, `[env.<env>.wheel.build]`, and `[env.<env>.wheel.delivery]`. `DeployConfigAbc.wheel` is a read-only property pointing to the selected environment's wheel configuration. See [wheel.md](wheel.md).
+Wheel settings belong only to the selected environment: `[env.<env>.wheel.delivery]` holds environment delivery defaults and `[env.<env>.wheel.packages.<name>]` declares each package (`build`, `delivery` override, sibling `dependencies`, and `deploy_by_default`). Package delivery fields merge over environment defaults field by field with `None` meaning inherit. `DeployConfigAbc.wheel` is a read-only property returning the selected environment's `WheelPackagesConfigAbc`. See [wheel.md](wheel.md).
 
 ## Derived properties and deployment context
 
-- `wheel` returns the selected environment's wheel configuration.
+- `wheel` returns the selected environment's wheel packages configuration.
 - `registry` validates and returns the selected environment's registry override, or the top-level registry.
 - `delivery` returns effective delivery settings by applying non-None `env.<env>.container.delivery` fields over `container.delivery` defaults.
 - `roles` returns the top-level `container.roles` tuple in order.

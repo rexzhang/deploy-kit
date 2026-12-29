@@ -50,7 +50,7 @@ deploy-kit @ git+https://github.com/rexzhang/deploy-kit.git@<commit-sha>
 | `paths` | 路径校验、路径 shell 引用与静态备份目录守卫 | [ssh.md](docs/ssh.md) |
 | `envfile` | 远端 env 文件读写与校验 | [ssh.md](docs/ssh.md) |
 | `systemd` | 单元验证安装、服务动作与暂停恢复 | [systemd.md](docs/systemd.md) |
-| `wheel` | wheel 规划、构建、上传、安装与版本验证 | [wheel.md](docs/wheel.md) |
+| `wheel` | 多包 wheel 选择、规划、构建、上传、安装与版本验证 | [wheel.md](docs/wheel.md) |
 | `postgres` | PostgreSQL 备份、清单、预检与恢复 | [postgres.md](docs/postgres.md) |
 | `clickhouse` | ClickHouse 备份、归档校验、预检与恢复 | [clickhouse.md](docs/clickhouse.md) |
 

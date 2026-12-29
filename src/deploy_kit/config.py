@@ -75,11 +75,18 @@ __all__ = [
     "WheelBuildConfigAbc",
     "WheelConfigAbc",
     "WheelDeliveryConfigAbc",
+    "WheelDeliveryOverrideConfigAbc",
+    "WheelPackageConfigAbc",
+    "WheelPackagesConfigAbc",
     "default_deploy_roles",
     "parse_roles",
+    "parse_wheel_packages",
     "render_command_template",
     "require_absolute_path",
+    "resolve_wheel_config",
+    "resolve_wheel_packages",
     "select_deploy_roles",
+    "select_wheel_packages",
     "validate_container_name",
     "validate_container_roles",
 ]
@@ -149,31 +156,66 @@ def _normalize_dist_name(value: str) -> str:
     return value.lower().replace("-", "_").replace(".", "_")
 
 
-def _validate_wheel_dependencies(
-    raw: object,
-    *,
-    dist_name: str,
-    path: str,
-) -> tuple[str, ...]:
+def _require_wheel_package_name(name: object, path: str) -> str:
+    if not isinstance(name, str) or not name:
+        raise ConfigError(f"{path}: invalid package name")
+    if any(character.isspace() or character == "," for character in name):
+        raise ConfigError(f"{path}: invalid package name")
+    return name
+
+
+def _validate_wheel_dependencies(raw: object, path: str) -> tuple[str, ...]:
     if not isinstance(raw, (list, tuple)):
         raise ConfigError(f"{path}: must be an array")
     dependencies: list[str] = []
     seen: set[str] = set()
-    primary = _normalize_dist_name(dist_name) if dist_name else ""
     for index, item in enumerate(raw):
         item_path = f"{path}[{index}]"
-        if not isinstance(item, str):
-            raise ConfigError(f"{item_path}: must be a string")
-        if not _DIST_NAME_RE.fullmatch(item):
-            raise ConfigError(f"{item_path}: invalid distribution name")
-        normalized = _normalize_dist_name(item)
-        if normalized in seen or (primary and normalized == primary):
-            raise ConfigError(f"{item_path}: duplicate distribution name")
-        seen.add(normalized)
+        _require_wheel_package_name(item, item_path)
+        if item in seen:
+            raise ConfigError(f"{item_path}: duplicate package name")
+        seen.add(item)
         dependencies.append(item)
-    if dependencies and not dist_name:
-        raise ConfigError("wheel.build.dist_name: required when dependencies are set")
     return tuple(dependencies)
+
+
+def _require_wheel_dist_name(
+    package: "WheelPackageConfigAbc",
+    path: str,
+) -> str:
+    dist_name = package.build.dist_name
+    if not dist_name:
+        raise ConfigError(f"{path}.build.dist_name: required")
+    if not _DIST_NAME_RE.fullmatch(dist_name):
+        raise ConfigError(f"{path}.build.dist_name: invalid distribution name")
+    return dist_name
+
+
+def _validate_wheel_dependency_graph(
+    packages: Mapping[str, "WheelPackageConfigAbc"],
+    path: str,
+) -> None:
+    states: dict[str, int] = {}
+
+    def visit(name: str) -> None:
+        state = states.get(name, 0)
+        if state == 1:
+            raise ConfigError(f"{path}.{name}.dependencies: dependency cycle")
+        if state == 2:
+            return
+        states[name] = 1
+        package = packages[name]
+        for index, dependency in enumerate(package.dependencies):
+            item_path = f"{path}.{name}.dependencies[{index}]"
+            if dependency == name:
+                raise ConfigError(f"{item_path}: self reference")
+            if dependency not in packages:
+                raise ConfigError(f"{item_path}: unknown package")
+            visit(dependency)
+        states[name] = 2
+
+    for package_name in packages:
+        visit(package_name)
 
 
 class DeliveryMode(StrEnum):
@@ -526,7 +568,7 @@ class SystemdConfigAbc:
 
 @dataclass(frozen=True, slots=True)
 class WheelDeliveryConfigAbc:
-    """Wheel upload and installation settings at ``env.<env>.wheel.delivery``.
+    """Effective wheel upload and installation settings.
 
     ``reinstall`` and ``uninstall_failure`` accept enum values or matching TOML
     strings. Timeout fields must be positive finite numbers when set. Command
@@ -571,8 +613,61 @@ class WheelDeliveryConfigAbc:
 
 
 @dataclass(frozen=True, slots=True)
+class WheelDeliveryOverrideConfigAbc:
+    """Field-level wheel delivery overrides at ``env.<env>.wheel.packages.<name>.delivery``.
+
+    ``None`` inherits the environment-level ``env.<env>.wheel.delivery`` value.
+    Non-None enum fields accept enum members or matching TOML strings. Explicit
+    empty strings and empty tuples remain effective overrides.
+    """
+
+    remote_dir: str | None = None
+    remote_python: str | None = None
+    venv_path: str | None = None
+    pip_command: tuple[str, ...] | None = None
+    pip_args: tuple[str, ...] | None = None
+    reinstall: ReinstallMode | None = None
+    uninstall_failure: UninstallFailurePolicy | None = None
+    pip_timeout: float | None = field(default=None, metadata={"positive": True})
+    command_timeout: float | None = field(default=None, metadata={"positive": True})
+    upload_timeout: float | None = field(default=None, metadata={"positive": True})
+    pre_install_commands: tuple[str, ...] | None = None
+    post_install_commands: tuple[str, ...] | None = None
+    restart_services: tuple[str, ...] | None = None
+    verify_services: tuple[str, ...] | None = None
+
+    def __post_init__(self) -> None:
+        if self.reinstall is not None:
+            object.__setattr__(
+                self,
+                "reinstall",
+                _coerce_enum(
+                    self.reinstall,
+                    ReinstallMode,
+                    "wheel.packages.delivery.reinstall",
+                ),
+            )
+        if self.uninstall_failure is not None:
+            object.__setattr__(
+                self,
+                "uninstall_failure",
+                _coerce_enum(
+                    self.uninstall_failure,
+                    UninstallFailurePolicy,
+                    "wheel.packages.delivery.uninstall_failure",
+                ),
+            )
+        for name in ("pip_timeout", "command_timeout", "upload_timeout"):
+            value: object = getattr(self, name)
+            if value is not None and not _is_positive_number(value):
+                raise ConfigError(
+                    f"wheel.packages.delivery.{name}: must be a positive number"
+                )
+
+
+@dataclass(frozen=True, slots=True)
 class WheelBuildConfigAbc:
-    """Wheel build settings at ``env.<env>.wheel.build``.
+    """Wheel build settings for one package.
 
     ``repo_dir`` may be omitted or empty; relative TOML paths are resolved
     against the configuration file directory. ``build_command`` overrides the
@@ -585,25 +680,268 @@ class WheelBuildConfigAbc:
 
 
 @dataclass(frozen=True, slots=True)
-class WheelConfigAbc:
-    """Wheel configuration owned by the selected environment.
+class WheelPackageConfigAbc:
+    """One wheel package declaration at ``env.<env>.wheel.packages.<name>``.
 
-    ``dependencies`` lists distribution names installed before the primary
-    wheel. Names must be valid distribution names, must not repeat after
-    normalization, and require a non-empty ``build.dist_name``.
+    ``dependencies`` lists sibling package keys in the same environment that
+    are deployed first. Entries must be non-empty, unique package names;
+    existence and cycles are validated by ``WheelPackagesConfigAbc.validate``.
     """
 
     build: WheelBuildConfigAbc = field(default_factory=WheelBuildConfigAbc)
-    delivery: WheelDeliveryConfigAbc = field(default_factory=WheelDeliveryConfigAbc)
+    delivery: WheelDeliveryOverrideConfigAbc = field(
+        default_factory=WheelDeliveryOverrideConfigAbc
+    )
     dependencies: tuple[str, ...] = ()
+    deploy_by_default: bool = True
 
     def __post_init__(self) -> None:
         dependencies = _validate_wheel_dependencies(
             self.dependencies,
-            dist_name=self.build.dist_name,
-            path="wheel.dependencies",
+            path="wheel.packages.dependencies",
         )
         object.__setattr__(self, "dependencies", dependencies)
+
+
+@dataclass(frozen=True, slots=True)
+class WheelConfigAbc:
+    """Resolved single-package wheel configuration.
+
+    Returned by ``resolve_wheel_config`` and ``resolve_wheel_packages`` and
+    accepted by the wheel build, upload, install, and version helpers.
+    """
+
+    build: WheelBuildConfigAbc = field(default_factory=WheelBuildConfigAbc)
+    delivery: WheelDeliveryConfigAbc = field(default_factory=WheelDeliveryConfigAbc)
+
+
+@dataclass(frozen=True, slots=True)
+class WheelPackagesConfigAbc:
+    """Wheel deployment settings at ``env.<env>.wheel``.
+
+    ``delivery`` holds environment-level delivery defaults; ``packages`` maps
+    package keys to declarations in deployment order. Static package fields and
+    the dependency graph are validated by ``validate(path)``.
+    """
+
+    delivery: WheelDeliveryConfigAbc = field(default_factory=WheelDeliveryConfigAbc)
+    packages: dict[str, WheelPackageConfigAbc] = field(default_factory=dict)
+
+    def validate(self, path: str = "wheel") -> None:
+        packages_path = f"{path}.packages"
+        for name, package in self.packages.items():
+            package_path = f"{packages_path}.{name}"
+            _require_wheel_package_name(name, package_path)
+            _require_wheel_dist_name(package, package_path)
+        _validate_wheel_dependency_graph(self.packages, packages_path)
+
+
+def parse_wheel_packages(
+    spec: str,
+    config: WheelPackagesConfigAbc,
+) -> tuple[str, ...] | None:
+    """Parse a comma-separated package selection for CLI options.
+
+    Empty segments and surrounding whitespace are ignored. A blank spec returns
+    ``None`` to select the environment's default packages. Unknown names raise
+    ``ConfigError`` listing the configured package keys.
+    """
+    selected = tuple(item.strip() for item in spec.split(",") if item.strip())
+    if not selected:
+        return None
+    available = ", ".join(config.packages) or "(none)"
+    unknown = [item for item in selected if item not in config.packages]
+    if unknown:
+        raise ConfigError(
+            f"wheel.packages: unknown packages: {', '.join(unknown)}; "
+            f"available: {available}"
+        )
+    return selected
+
+
+def _validate_wheel_selection_config(
+    config: WheelPackagesConfigAbc,
+    requested: Sequence[str],
+    *,
+    path: str,
+) -> None:
+    for name in requested:
+        _require_wheel_package_name(name, f"{path}.{name}")
+    _validate_wheel_dependency_graph(config.packages, path)
+
+
+def select_wheel_packages(
+    config: WheelPackagesConfigAbc,
+    packages: Sequence[str] | None = None,
+) -> tuple[str, ...]:
+    """Return dependency-ordered package keys for a selection.
+
+    ``packages=None`` or an empty sequence selects every ``deploy_by_default``
+    package in declaration order. Explicit selections must contain non-empty,
+    unique configured package keys and may include ``deploy_by_default=False``
+    packages. Sibling dependencies are expanded depth-first in declared order
+    before their dependents. Duplicate normalized ``build.dist_name`` values
+    within the expanded selection raise ``ConfigError``.
+    """
+    if packages is None or len(packages) == 0:
+        requested = [
+            name
+            for name, package in config.packages.items()
+            if package.deploy_by_default
+        ]
+        if not requested:
+            raise ConfigError("wheel.packages: no deployable packages")
+    else:
+        available = ", ".join(config.packages) or "(none)"
+        requested_list: list[str] = []
+        seen_requested: set[str] = set()
+        for index, item in enumerate(packages):
+            item_path = f"wheel.packages[{index}]"
+            _require_wheel_package_name(item, item_path)
+            if item in seen_requested:
+                raise ConfigError(f"{item_path}: duplicate package: {item}")
+            if item not in config.packages:
+                raise ConfigError(
+                    f"{item_path}: unknown package: {item}; available: {available}"
+                )
+            seen_requested.add(item)
+            requested_list.append(item)
+        requested = requested_list
+    _validate_wheel_selection_config(config, requested, path="wheel.packages")
+    ordered: list[str] = []
+    started: set[str] = set()
+
+    def visit(name: str) -> None:
+        if name in started:
+            return
+        started.add(name)
+        for dependency in config.packages[name].dependencies:
+            visit(dependency)
+        ordered.append(name)
+
+    for name in requested:
+        visit(name)
+    seen_dist: dict[str, str] = {}
+    for name in ordered:
+        package_path = f"wheel.packages.{name}"
+        _require_wheel_package_name(name, package_path)
+        dist_name = _require_wheel_dist_name(config.packages[name], package_path)
+        normalized = _normalize_dist_name(dist_name)
+        if normalized in seen_dist:
+            raise ConfigError(
+                f"{package_path}.build.dist_name: duplicate distribution name: "
+                f"{dist_name}"
+            )
+        seen_dist[normalized] = name
+    return tuple(ordered)
+
+
+def _resolve_wheel_delivery(
+    defaults: WheelDeliveryConfigAbc,
+    override: WheelDeliveryOverrideConfigAbc,
+) -> WheelDeliveryConfigAbc:
+    return WheelDeliveryConfigAbc(
+        remote_dir=(
+            defaults.remote_dir if override.remote_dir is None else override.remote_dir
+        ),
+        remote_python=(
+            defaults.remote_python
+            if override.remote_python is None
+            else override.remote_python
+        ),
+        venv_path=(
+            defaults.venv_path if override.venv_path is None else override.venv_path
+        ),
+        pip_command=(
+            defaults.pip_command
+            if override.pip_command is None
+            else override.pip_command
+        ),
+        pip_args=defaults.pip_args if override.pip_args is None else override.pip_args,
+        reinstall=(
+            defaults.reinstall if override.reinstall is None else override.reinstall
+        ),
+        uninstall_failure=(
+            defaults.uninstall_failure
+            if override.uninstall_failure is None
+            else override.uninstall_failure
+        ),
+        pip_timeout=(
+            defaults.pip_timeout
+            if override.pip_timeout is None
+            else override.pip_timeout
+        ),
+        command_timeout=(
+            defaults.command_timeout
+            if override.command_timeout is None
+            else override.command_timeout
+        ),
+        upload_timeout=(
+            defaults.upload_timeout
+            if override.upload_timeout is None
+            else override.upload_timeout
+        ),
+        pre_install_commands=(
+            defaults.pre_install_commands
+            if override.pre_install_commands is None
+            else override.pre_install_commands
+        ),
+        post_install_commands=(
+            defaults.post_install_commands
+            if override.post_install_commands is None
+            else override.post_install_commands
+        ),
+        restart_services=(
+            defaults.restart_services
+            if override.restart_services is None
+            else override.restart_services
+        ),
+        verify_services=(
+            defaults.verify_services
+            if override.verify_services is None
+            else override.verify_services
+        ),
+    )
+
+
+def resolve_wheel_config(
+    config: WheelPackagesConfigAbc,
+    name: str,
+) -> WheelConfigAbc:
+    """Merge environment defaults and package overrides for one package key.
+
+    Unknown packages raise ``ConfigError`` listing configured keys. The merged
+    delivery tests ``is not None`` so explicit empty values override defaults.
+    Raises ``ConfigError`` when the package distribution name is missing or
+    invalid.
+    """
+    available = ", ".join(config.packages) or "(none)"
+    if name not in config.packages:
+        raise ConfigError(
+            f"wheel.packages.{name}: unknown package; available: {available}"
+        )
+    package_path = f"wheel.packages.{name}"
+    _require_wheel_package_name(name, package_path)
+    package = config.packages[name]
+    _require_wheel_dist_name(package, package_path)
+    return WheelConfigAbc(
+        build=package.build,
+        delivery=_resolve_wheel_delivery(config.delivery, package.delivery),
+    )
+
+
+def resolve_wheel_packages(
+    config: WheelPackagesConfigAbc,
+    packages: Sequence[str] | None = None,
+) -> tuple[tuple[str, WheelConfigAbc], ...]:
+    """Resolve a dependency-ordered selection into effective package configs.
+
+    Returns ``(package_name, resolved_config)`` pairs in installation order.
+    Raises ``ConfigError`` for selection, dependency, duplicate distribution, or
+    package configuration errors before any deployment side effect.
+    """
+    names = select_wheel_packages(config, packages)
+    return tuple((name, resolve_wheel_config(config, name)) for name in names)
 
 
 @dataclass(frozen=True, slots=True)
@@ -799,17 +1137,19 @@ class EnvConfigAbc(Generic[_TContainer]):
     clickhouse: ClickHouseConfigAbc = field(default_factory=ClickHouseConfigAbc)
     systemd: SystemdConfigAbc = field(default_factory=SystemdConfigAbc)
     containers: dict[str, _TContainer] = field(default_factory=dict)
-    wheel: WheelConfigAbc = field(default_factory=WheelConfigAbc)
+    wheel: WheelPackagesConfigAbc = field(default_factory=WheelPackagesConfigAbc)
     post_deploy_commands: tuple[str, ...] = ()
     registry: RegistryConfigAbc | None = None
 
     def validate(self) -> None:
-        """Validate configured environment-level path fields.
+        """Validate configured environment-level paths and wheel packages.
 
         A non-empty ``workpath`` must be an absolute or home-relative
-        (`~`, `~/...`) path. Subclasses with additional fields should override
-        and call ``EnvConfigAbc.validate(self)`` explicitly (zero-argument
-        ``super()`` fails with ``slots=True`` dataclasses on Python 3.11/3.12).
+        (`~`, `~/...`) path. Wheel packages are validated through
+        ``WheelPackagesConfigAbc.validate(path)`` with the environment path
+        prefix. Subclasses with additional fields should override and call
+        ``EnvConfigAbc.validate(self)`` explicitly (zero-argument ``super()``
+        fails with ``slots=True`` dataclasses on Python 3.11/3.12).
         """
         if self.workpath:
             try:
@@ -819,6 +1159,7 @@ class EnvConfigAbc(Generic[_TContainer]):
                     f"env.{self.name}.workpath: "
                     "must be an absolute or home-relative path"
                 ) from None
+        self.wheel.validate(path=f"env.{self.name}.wheel")
 
     def to_ssh_target(self) -> SshTarget | None:
         """Build an ``SshTarget``, or return ``None`` when no SSH host is set.
@@ -931,8 +1272,8 @@ class DeployConfigAbc(Generic[_TEnv]):
         self.env.validate()
 
     @property
-    def wheel(self) -> WheelConfigAbc:
-        """Return the selected environment's wheel configuration."""
+    def wheel(self) -> WheelPackagesConfigAbc:
+        """Return the selected environment's wheel packages configuration."""
         return self.env.wheel
 
     @property
@@ -1668,24 +2009,38 @@ def _normalize_env_section(
         merged["systemd"] = _as_table(merged["systemd"], f"{env_path}.systemd")
     if "wheel" in merged:
         wheel_data = _as_table(merged["wheel"], f"{env_path}.wheel")
-        if "build" in wheel_data:
-            wheel_data["build"] = _normalize_wheel_build(
-                wheel_data["build"],
-                base_dir=base_dir,
-                path=f"{env_path}.wheel.build",
+        if "delivery" in wheel_data:
+            wheel_data["delivery"] = _as_table(
+                wheel_data["delivery"],
+                f"{env_path}.wheel.delivery",
             )
-        if "dependencies" in wheel_data:
-            build_data = wheel_data.get("build")
-            dist_name = (
-                str(build_data.get("dist_name", ""))
-                if isinstance(build_data, Mapping)
-                else ""
+        if "packages" in wheel_data:
+            packages_raw = _as_table(
+                wheel_data["packages"],
+                f"{env_path}.wheel.packages",
             )
-            wheel_data["dependencies"] = _validate_wheel_dependencies(
-                wheel_data["dependencies"],
-                dist_name=dist_name,
-                path=f"{env_path}.wheel.dependencies",
-            )
+            packages: dict[str, object] = {}
+            for package_name, raw_package in packages_raw.items():
+                package_path = f"{env_path}.wheel.packages.{package_name}"
+                package_data = _as_table(raw_package, package_path)
+                if "build" in package_data:
+                    package_data["build"] = _normalize_wheel_build(
+                        package_data["build"],
+                        base_dir=base_dir,
+                        path=f"{package_path}.build",
+                    )
+                if "delivery" in package_data:
+                    package_data["delivery"] = _as_table(
+                        package_data["delivery"],
+                        f"{package_path}.delivery",
+                    )
+                if "dependencies" in package_data:
+                    package_data["dependencies"] = _validate_wheel_dependencies(
+                        package_data["dependencies"],
+                        path=f"{package_path}.dependencies",
+                    )
+                packages[package_name] = package_data
+            wheel_data["packages"] = packages
         merged["wheel"] = wheel_data
 
 

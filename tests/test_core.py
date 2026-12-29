@@ -46,12 +46,19 @@ from deploy_kit.config import (
     WheelBuildConfigAbc,
     WheelConfigAbc,
     WheelDeliveryConfigAbc,
+    WheelDeliveryOverrideConfigAbc,
+    WheelPackageConfigAbc,
+    WheelPackagesConfigAbc,
     _load_config,
     default_deploy_roles,
     parse_roles,
+    parse_wheel_packages,
     render_command_template,
     require_absolute_path,
+    resolve_wheel_config,
+    resolve_wheel_packages,
     select_deploy_roles,
+    select_wheel_packages,
     validate_container_name,
     validate_container_roles,
 )
@@ -217,9 +224,8 @@ class WheelDeliveryConfig(WheelDeliveryConfigAbc):
 
 
 @dataclass(frozen=True, slots=True)
-class WheelConfig(WheelConfigAbc):
-    build: WheelBuildConfig = field(default_factory=WheelBuildConfig)
-    delivery: WheelDeliveryConfig = field(default_factory=WheelDeliveryConfig)
+class WheelPackagesConfig(WheelPackagesConfigAbc):
+    pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -236,7 +242,7 @@ class EnvContainerConfig(EnvContainerConfigAbc):
 class EnvConfig(EnvConfigAbc[EnvContainerConfig]):
     ssh: EnvSshConfig = field(default_factory=EnvSshConfig)
     containers: dict[str, EnvContainerConfig] = field(default_factory=dict)
-    wheel: WheelConfig = field(default_factory=WheelConfig)
+    wheel: WheelPackagesConfig = field(default_factory=WheelPackagesConfig)
     web_publish: str = ""
     secret_token: str = field(default="", repr=False)
 
@@ -301,10 +307,13 @@ workpath = "{WORKPATH}"
 container_env_file = "container.env"
 container_network = "{NETWORK}"
 
-[env.base.wheel.build]
+[env.base.wheel.packages.demo.build]
 dist_name = "{IMAGE_NAME}"
 repo_dir = "pkg"
 build_command = ["python", "-m", "build"]
+
+[env.base.wheel.packages.demo.delivery]
+verify_services = ["demo-service"]
 
 [env.base.wheel.delivery]
 remote_dir = "{REMOTE_DIR}"
@@ -347,7 +356,10 @@ pip_timeout = {UPLOAD_TIMEOUT}
     assert project.container.build.build_args == (("FOO", "bar"),)
     assert project.container.roles == CONFIGURED_ROLES
     assert project.roles == CONFIGURED_ROLES
-    assert project.wheel.build.repo_dir == (tmp_path / "pkg").resolve()
+    package = project.wheel.packages["demo"]
+    assert package.build.repo_dir == (tmp_path / "pkg").resolve()
+    assert package.build.build_command == ("python", "-m", "build")
+    assert package.delivery.verify_services == ("demo-service",)
     assert project.wheel.delivery.remote_dir == REMOTE_DIR
     env = project.env
     assert env.name == DEV_ENV
@@ -367,7 +379,7 @@ pip_timeout = {UPLOAD_TIMEOUT}
         ContainerMount(MOUNT_SOURCE, MOUNT_TARGET, True),
     )
     assert project.container.build.pull_base is PullPolicy.CHECK
-    assert env.wheel.build.dist_name == IMAGE_NAME
+    assert env.wheel.packages["demo"].build.dist_name == IMAGE_NAME
     assert env.wheel.delivery.remote_dir == REMOTE_DIR
     assert env.wheel.delivery.pip_timeout == UPLOAD_TIMEOUT
 
@@ -506,7 +518,7 @@ def test_config_defaults_allow_missing_optional_sections(tmp_path: Path) -> None
     assert project.delivery.mode is DeliveryMode.REGISTRY
     assert project.roles == ()
     assert env.container.delivery.mode is None
-    assert env.wheel.build.dist_name == ""
+    assert env.wheel.packages == {}
     assert env.wheel.delivery.remote_dir == ""
     assert env.containers == {}
     with pytest.raises(ConfigError, match=REGISTRY_PATH_PATTERN):
@@ -581,10 +593,6 @@ workpath = ""
 web_publish = ""
 secret_token = ""
 
-[env.dev.wheel.build]
-dist_name = ""
-repo_dir = ""
-
 [env.dev.wheel.delivery]
 remote_dir = ""
 venv_path = ""
@@ -598,8 +606,7 @@ venv_path = ""
     assert (
         project.container.build is not None and project.container.build.base_image == ""
     )
-    assert project.wheel.build.dist_name == ""
-    assert project.wheel.build.repo_dir is None
+    assert project.wheel.packages == {}
     assert project.wheel.delivery.remote_dir == ""
     assert env.workpath == ""
     assert env.web_publish == ""
@@ -2937,161 +2944,457 @@ def test_config_rejects_removed_wheel_tmp_dir_and_invalid_systemd_types(
         DeployConfig.from_toml(path, env=DEV_ENV)
 
 
-def test_config_loads_wheel_dependencies_and_base_override(tmp_path: Path) -> None:
+WHEEL_PACKAGE_MAIN = "main"
+WHEEL_PACKAGE_HELPER = "helper-pkg"
+WHEEL_PACKAGE_THIRD = "third"
+WHEEL_PACKAGE_HIDDEN = "hidden"
+WHEEL_PACKAGE_ALT = "alt"
+WHEEL_ALT_DIST = "demo-alt"
+WHEEL_DUPLICATE_DIST = "demo_pkg"
+WHEEL_PACKAGE_DIST = "demo-pkg"
+WHEEL_REMOTE_PYTHON = "python3"
+WHEEL_OVERRIDE_PYTHON = "/opt/pkg/bin/python"
+WHEEL_FLAG = "--flag"
+WHEEL_POST_MAIN = "post-main"
+WHEEL_SERVICE = "main-service"
+WHEEL_VERIFY_ENV = "env-service"
+WHEEL_PACKAGE_BAD_NAME = "bad,name"
+WHEEL_BAD_DIST = "bad name"
+
+
+def _wheel_package(
+    dist_name: str,
+    *,
+    repo_dir: Path | None = None,
+    dependencies: tuple[str, ...] = (),
+    deploy_by_default: bool = True,
+    delivery: WheelDeliveryOverrideConfigAbc | None = None,
+) -> WheelPackageConfigAbc:
+    return WheelPackageConfigAbc(
+        build=WheelBuildConfigAbc(dist_name=dist_name, repo_dir=repo_dir),
+        delivery=delivery or WheelDeliveryOverrideConfigAbc(),
+        dependencies=dependencies,
+        deploy_by_default=deploy_by_default,
+    )
+
+
+def test_config_loads_wheel_packages_and_base_overrides(tmp_path: Path) -> None:
     path = _write_config(
         tmp_path,
         f"""
-[env.base.wheel]
-dependencies = ["{DEPENDENCY_DIST}"]
-
-[env.base.wheel.build]
-dist_name = "{IMAGE_NAME}"
-
 [env.base.wheel.delivery]
 remote_dir = "{REMOTE_DIR}"
+pip_args = ["{WHEEL_FLAG}"]
+remote_python = "{WHEEL_REMOTE_PYTHON}"
+verify_services = ["{WHEEL_VERIFY_ENV}"]
+
+[env.base.wheel.packages.{WHEEL_PACKAGE_MAIN}]
+dependencies = ["{WHEEL_PACKAGE_HELPER}"]
+
+[env.base.wheel.packages.{WHEEL_PACKAGE_MAIN}.build]
+dist_name = "{IMAGE_NAME}"
+repo_dir = "pkg"
+
+[env.base.wheel.packages.{WHEEL_PACKAGE_MAIN}.delivery]
+post_install_commands = ["{WHEEL_POST_MAIN}"]
+
+[env.base.wheel.packages.{WHEEL_PACKAGE_HELPER}.build]
+dist_name = "{DEPENDENCY_DIST}"
+repo_dir = "helper"
+
+[env.dev.wheel.delivery]
+pip_timeout = {UPLOAD_TIMEOUT}
+
+[env.dev.wheel.packages.{WHEEL_PACKAGE_MAIN}.delivery]
+verify_services = ["{WHEEL_SERVICE}"]
 
 [env.dev]
 """,
     )
     project = DeployConfig.from_toml(path, env=DEV_ENV)
-    assert project.wheel.dependencies == (DEPENDENCY_DIST,)
+    assert list(project.wheel.packages) == [WHEEL_PACKAGE_MAIN, WHEEL_PACKAGE_HELPER]
+    main_package = project.wheel.packages[WHEEL_PACKAGE_MAIN]
+    assert main_package.dependencies == (WHEEL_PACKAGE_HELPER,)
+    assert main_package.build.repo_dir == (tmp_path / "pkg").resolve()
+    assert main_package.delivery.post_install_commands == (WHEEL_POST_MAIN,)
+    assert main_package.delivery.verify_services == (WHEEL_SERVICE,)
+    assert main_package.delivery.remote_python is None
+    helper_package = project.wheel.packages[WHEEL_PACKAGE_HELPER]
+    assert helper_package.dependencies == ()
+    assert helper_package.build.repo_dir == (tmp_path / "helper").resolve()
+    assert project.wheel.delivery.remote_dir == REMOTE_DIR
+    assert project.wheel.delivery.pip_args == (WHEEL_FLAG,)
+    assert project.wheel.delivery.pip_timeout == UPLOAD_TIMEOUT
+    resolved = resolve_wheel_config(project.wheel, WHEEL_PACKAGE_MAIN)
+    assert resolved.build.dist_name == IMAGE_NAME
+    assert resolved.delivery.remote_dir == REMOTE_DIR
+    assert resolved.delivery.remote_python == WHEEL_REMOTE_PYTHON
+    assert resolved.delivery.post_install_commands == (WHEEL_POST_MAIN,)
+    assert resolved.delivery.verify_services == (WHEEL_SERVICE,)
+    assert resolved.delivery.pip_timeout == UPLOAD_TIMEOUT
+    helper_resolved = resolve_wheel_config(project.wheel, WHEEL_PACKAGE_HELPER)
+    assert helper_resolved.delivery.post_install_commands == ()
+    assert helper_resolved.delivery.verify_services == (WHEEL_VERIFY_ENV,)
+    with pytest.raises(ConfigError, match=r"wheel\.packages\.missing: unknown package"):
+        resolve_wheel_config(project.wheel, "missing")
 
-    path.write_text(
+
+def test_wheel_delivery_override_preserves_explicit_empty_values(
+    tmp_path: Path,
+) -> None:
+    path = _write_config(
+        tmp_path,
         f"""
-[env.base.wheel]
-dependencies = ["{DEPENDENCY_DIST}"]
+[env.dev.wheel.delivery]
+remote_dir = "{REMOTE_DIR}"
+remote_python = "{WHEEL_REMOTE_PYTHON}"
+pip_args = ["{WHEEL_FLAG}"]
+post_install_commands = ["{WHEEL_POST_MAIN}"]
+verify_services = ["{WHEEL_SERVICE}"]
 
-[env.base.wheel.build]
+[env.dev.wheel.packages.{WHEEL_PACKAGE_MAIN}.build]
 dist_name = "{IMAGE_NAME}"
 
-[env.dev.wheel]
-dependencies = ["{SECOND_DEPENDENCY_DIST}"]
+[env.dev.wheel.packages.{WHEEL_PACKAGE_MAIN}.delivery]
+remote_python = "{WHEEL_OVERRIDE_PYTHON}"
+pip_args = []
+post_install_commands = []
+verify_services = []
+
+[env.dev]
 """,
-        encoding="utf-8",
     )
-    overridden = DeployConfig.from_toml(path, env=DEV_ENV)
-    assert overridden.wheel.dependencies == (SECOND_DEPENDENCY_DIST,)
+    project = DeployConfig.from_toml(path, env=DEV_ENV)
+    resolved = resolve_wheel_config(project.wheel, WHEEL_PACKAGE_MAIN)
+    assert resolved.delivery.remote_dir == REMOTE_DIR
+    assert resolved.delivery.remote_python == WHEEL_OVERRIDE_PYTHON
+    assert resolved.delivery.pip_args == ()
+    assert resolved.delivery.post_install_commands == ()
+    assert resolved.delivery.verify_services == ()
 
 
-@pytest.mark.parametrize(
-    ("content", "expected"),
-    (
+def test_config_rejects_legacy_and_invalid_wheel_settings(tmp_path: Path) -> None:
+    cases = (
         (
-            '[env.dev.wheel]\ndependencies = "x"\n',
+            f'[env.dev.wheel.build]\ndist_name = "{IMAGE_NAME}"\n',
+            r"env\.dev\.wheel\.build",
+        ),
+        (
+            f'[env.dev.wheel]\ndependencies = ["{DEPENDENCY_DIST}"]\n',
             r"env\.dev\.wheel\.dependencies",
         ),
         (
-            '[env.dev.wheel]\ndependencies = [""]\n',
-            r"env\.dev\.wheel\.dependencies\[0\]",
+            f'[env.dev.wheel.packages."{WHEEL_PACKAGE_BAD_NAME}".build]\n'
+            f'dist_name = "{IMAGE_NAME}"\n',
+            r"env\.dev\.wheel\.packages\.",
         ),
         (
-            '[env.dev.wheel]\ndependencies = ["bad name"]\n',
-            r"env\.dev\.wheel\.dependencies\[0\]",
+            f"[env.dev.wheel.packages.{WHEEL_PACKAGE_MAIN}.build]\n",
+            r"env\.dev\.wheel\.packages\.main\.build\.dist_name",
         ),
         (
-            f'[env.dev.wheel]\ndependencies = ["foo-bar", "foo_bar"]\n'
-            f'[env.dev.wheel.build]\ndist_name = "{IMAGE_NAME}"\n',
-            r"env\.dev\.wheel\.dependencies\[1\]",
+            f"[env.dev.wheel.packages.{WHEEL_PACKAGE_MAIN}.build]\n"
+            f'dist_name = "{WHEEL_BAD_DIST}"\n',
+            r"env\.dev\.wheel\.packages\.main\.build\.dist_name",
         ),
         (
-            f'[env.dev.wheel]\ndependencies = ["{IMAGE_NAME}"]\n'
-            f'[env.dev.wheel.build]\ndist_name = "{IMAGE_NAME}"\n',
-            r"env\.dev\.wheel\.dependencies\[0\]",
+            f'[env.dev.wheel.packages.{WHEEL_PACKAGE_MAIN}]\ndependencies = "x"\n'
+            f"[env.dev.wheel.packages.{WHEEL_PACKAGE_MAIN}.build]\n"
+            f'dist_name = "{IMAGE_NAME}"\n',
+            r"env\.dev\.wheel\.packages\.main\.dependencies",
         ),
         (
-            '[env.dev.wheel]\ndependencies = ["copied"]\n',
-            r"wheel\.build\.dist_name",
+            f'[env.dev.wheel.packages.{WHEEL_PACKAGE_MAIN}]\ndependencies = [""]\n'
+            f"[env.dev.wheel.packages.{WHEEL_PACKAGE_MAIN}.build]\n"
+            f'dist_name = "{IMAGE_NAME}"\n',
+            r"env\.dev\.wheel\.packages\.main\.dependencies\[0\]",
         ),
-    ),
-)
-def test_config_rejects_invalid_wheel_dependencies(
-    tmp_path: Path,
-    content: str,
-    expected: str,
-) -> None:
-    path = _write_config(tmp_path, content)
-    with pytest.raises(ConfigError, match=expected):
-        DeployConfig.from_toml(path, env=DEV_ENV)
-
-
-def test_wheel_dependencies_direct_construction_validates() -> None:
-    assert WheelConfigAbc().dependencies == ()
-    config = WheelConfigAbc(
-        build=WheelBuildConfigAbc(dist_name=IMAGE_NAME),
-        dependencies=[DEPENDENCY_DIST],  # type: ignore[arg-type]
+        (
+            f"[env.dev.wheel.packages.{WHEEL_PACKAGE_MAIN}]\n"
+            f'dependencies = ["{WHEEL_PACKAGE_HELPER}", "{WHEEL_PACKAGE_HELPER}"]\n'
+            f"[env.dev.wheel.packages.{WHEEL_PACKAGE_MAIN}.build]\n"
+            f'dist_name = "{IMAGE_NAME}"\n',
+            r"env\.dev\.wheel\.packages\.main\.dependencies\[1\]",
+        ),
+        (
+            f"[env.dev.wheel.packages.{WHEEL_PACKAGE_MAIN}]\n"
+            f'dependencies = ["{WHEEL_PACKAGE_MAIN}"]\n'
+            f"[env.dev.wheel.packages.{WHEEL_PACKAGE_MAIN}.build]\n"
+            f'dist_name = "{IMAGE_NAME}"\n',
+            r"env\.dev\.wheel\.packages\.main\.dependencies\[0\]: self reference",
+        ),
+        (
+            f"[env.dev.wheel.packages.{WHEEL_PACKAGE_MAIN}]\n"
+            f'dependencies = ["missing"]\n'
+            f"[env.dev.wheel.packages.{WHEEL_PACKAGE_MAIN}.build]\n"
+            f'dist_name = "{IMAGE_NAME}"\n',
+            r"env\.dev\.wheel\.packages\.main\.dependencies\[0\]: unknown package",
+        ),
+        (
+            f"[env.dev.wheel.packages.{WHEEL_PACKAGE_MAIN}]\n"
+            f'dependencies = ["{WHEEL_PACKAGE_HELPER}"]\n'
+            f"[env.dev.wheel.packages.{WHEEL_PACKAGE_MAIN}.build]\n"
+            f'dist_name = "{IMAGE_NAME}"\n'
+            f"[env.dev.wheel.packages.{WHEEL_PACKAGE_HELPER}]\n"
+            f'dependencies = ["{WHEEL_PACKAGE_MAIN}"]\n'
+            f"[env.dev.wheel.packages.{WHEEL_PACKAGE_HELPER}.build]\n"
+            f'dist_name = "{DEPENDENCY_DIST}"\n',
+            r"dependency cycle",
+        ),
     )
-    assert config.dependencies == (DEPENDENCY_DIST,)
-    bad_cases = (
-        (WheelBuildConfigAbc(dist_name=IMAGE_NAME), ("",)),
-        (WheelBuildConfigAbc(dist_name=IMAGE_NAME), ("bad name",)),
-        (
-            WheelBuildConfigAbc(dist_name=IMAGE_NAME),
-            ("foo-bar", "foo_bar"),
-        ),
-        (WheelBuildConfigAbc(dist_name="demo-pkg"), ("demo_pkg",)),
-        (WheelBuildConfigAbc(dist_name=""), ("copied",)),
+    for content, pattern in cases:
+        path = _write_config(tmp_path, content)
+        with pytest.raises(ConfigError, match=pattern):
+            DeployConfig.from_toml(path, env=DEV_ENV)
+
+
+def test_wheel_config_direct_construction_validates() -> None:
+    WheelPackagesConfigAbc().validate()
+    with pytest.raises(ConfigError, match=r"wheel\.packages\.delivery\.reinstall"):
+        WheelDeliveryOverrideConfigAbc(reinstall="bad")  # type: ignore[arg-type]
+    with pytest.raises(ConfigError, match=r"wheel\.packages\.delivery\.pip_timeout"):
+        WheelDeliveryOverrideConfigAbc(pip_timeout=0)
+    override = WheelDeliveryOverrideConfigAbc(
+        reinstall=ReinstallMode.ALWAYS.value,  # type: ignore[arg-type]
+        uninstall_failure=UninstallFailurePolicy.WARN.value,  # type: ignore[arg-type]
     )
-    for build, dependencies in bad_cases:
-        with pytest.raises(ConfigError):
-            WheelConfigAbc(build=build, dependencies=dependencies)
+    assert override.reinstall is ReinstallMode.ALWAYS
+    assert override.uninstall_failure is UninstallFailurePolicy.WARN
+    package = WheelPackageConfigAbc(dependencies=[DEPENDENCY_DIST])  # type: ignore[arg-type]
+    assert package.dependencies == (DEPENDENCY_DIST,)
+    bad_dependencies: tuple[object, ...] = (
+        "",
+        "bad name",
+        "bad,name",
+    )
+    for dependency in bad_dependencies:
+        with pytest.raises(ConfigError, match=r"wheel\.packages\.dependencies\[0\]"):
+            WheelPackageConfigAbc(dependencies=(dependency,))  # type: ignore[arg-type]
+    with pytest.raises(ConfigError, match=r"duplicate package name"):
+        WheelPackageConfigAbc(dependencies=(DEPENDENCY_DIST, DEPENDENCY_DIST))
+    with pytest.raises(ConfigError, match=r"build\.dist_name: required"):
+        WheelPackagesConfigAbc(
+            packages={WHEEL_PACKAGE_MAIN: WheelPackageConfigAbc()}
+        ).validate()
+    with pytest.raises(ConfigError, match=r"invalid package name"):
+        WheelPackagesConfigAbc(
+            packages={
+                WHEEL_PACKAGE_BAD_NAME: _wheel_package(IMAGE_NAME),
+            }
+        ).validate()
+    with pytest.raises(ConfigError, match=r"self reference"):
+        WheelPackagesConfigAbc(
+            packages={
+                WHEEL_PACKAGE_MAIN: _wheel_package(
+                    IMAGE_NAME, dependencies=(WHEEL_PACKAGE_MAIN,)
+                )
+            }
+        ).validate()
 
 
-def _plan_wheel_config(
+def test_parse_wheel_packages() -> None:
+    config = WheelPackagesConfigAbc(
+        packages={
+            WHEEL_PACKAGE_MAIN: _wheel_package(IMAGE_NAME),
+            WHEEL_PACKAGE_HIDDEN: _wheel_package(
+                DEPENDENCY_DIST, deploy_by_default=False
+            ),
+        }
+    )
+    assert parse_wheel_packages("", config) is None
+    assert parse_wheel_packages("   ", config) is None
+    assert parse_wheel_packages(
+        f" {WHEEL_PACKAGE_MAIN} , , {WHEEL_PACKAGE_HIDDEN} ", config
+    ) == (WHEEL_PACKAGE_MAIN, WHEEL_PACKAGE_HIDDEN)
+    with pytest.raises(ConfigError) as unknown:
+        parse_wheel_packages("missing", config)
+    message = str(unknown.value)
+    assert "missing" in message
+    assert WHEEL_PACKAGE_MAIN in message and WHEEL_PACKAGE_HIDDEN in message
+
+
+def test_select_wheel_packages_expands_dependencies_and_defaults() -> None:
+    config = WheelPackagesConfigAbc(
+        packages={
+            WHEEL_PACKAGE_MAIN: _wheel_package(
+                IMAGE_NAME, dependencies=(WHEEL_PACKAGE_HIDDEN,)
+            ),
+            WHEEL_PACKAGE_HIDDEN: _wheel_package(
+                DEPENDENCY_DIST, deploy_by_default=False
+            ),
+            WHEEL_PACKAGE_THIRD: _wheel_package(WHEEL_PACKAGE_DIST),
+        }
+    )
+    assert select_wheel_packages(config) == (
+        WHEEL_PACKAGE_HIDDEN,
+        WHEEL_PACKAGE_MAIN,
+        WHEEL_PACKAGE_THIRD,
+    )
+    assert select_wheel_packages(config, []) == (
+        WHEEL_PACKAGE_HIDDEN,
+        WHEEL_PACKAGE_MAIN,
+        WHEEL_PACKAGE_THIRD,
+    )
+    assert select_wheel_packages(config, [WHEEL_PACKAGE_MAIN]) == (
+        WHEEL_PACKAGE_HIDDEN,
+        WHEEL_PACKAGE_MAIN,
+    )
+    assert select_wheel_packages(config, [WHEEL_PACKAGE_HIDDEN]) == (
+        WHEEL_PACKAGE_HIDDEN,
+    )
+    with pytest.raises(ConfigError, match=r"duplicate package"):
+        select_wheel_packages(config, [WHEEL_PACKAGE_MAIN, WHEEL_PACKAGE_MAIN])
+    with pytest.raises(ConfigError, match=r"unknown package.*available"):
+        select_wheel_packages(config, ["missing"])
+    assert resolve_wheel_packages(config, [WHEEL_PACKAGE_MAIN]) == (
+        (WHEEL_PACKAGE_HIDDEN, resolve_wheel_config(config, WHEEL_PACKAGE_HIDDEN)),
+        (WHEEL_PACKAGE_MAIN, resolve_wheel_config(config, WHEEL_PACKAGE_MAIN)),
+    )
+    empty = WheelPackagesConfigAbc()
+    with pytest.raises(ConfigError, match=r"no deployable packages"):
+        select_wheel_packages(empty)
+    with pytest.raises(ConfigError, match=r"wheel\.packages\[0\]: unknown package"):
+        select_wheel_packages(empty, ["missing"])
+    hidden_only = WheelPackagesConfigAbc(
+        packages={
+            WHEEL_PACKAGE_HIDDEN: _wheel_package(
+                DEPENDENCY_DIST, deploy_by_default=False
+            )
+        }
+    )
+    with pytest.raises(ConfigError, match=r"no deployable packages"):
+        select_wheel_packages(hidden_only)
+    assert select_wheel_packages(hidden_only, [WHEEL_PACKAGE_HIDDEN]) == (
+        WHEEL_PACKAGE_HIDDEN,
+    )
+
+
+def test_select_wheel_packages_rejects_duplicate_dist_only_when_selected() -> None:
+    config = WheelPackagesConfigAbc(
+        packages={
+            WHEEL_PACKAGE_MAIN: _wheel_package(WHEEL_PACKAGE_DIST),
+            WHEEL_PACKAGE_ALT: _wheel_package(
+                WHEEL_DUPLICATE_DIST, deploy_by_default=False
+            ),
+        }
+    )
+    assert select_wheel_packages(config) == (WHEEL_PACKAGE_MAIN,)
+    assert select_wheel_packages(config, [WHEEL_PACKAGE_ALT]) == (WHEEL_PACKAGE_ALT,)
+    with pytest.raises(
+        ConfigError,
+        match=r"wheel\.packages\.alt\.build\.dist_name: duplicate distribution name",
+    ):
+        select_wheel_packages(config, [WHEEL_PACKAGE_MAIN, WHEEL_PACKAGE_ALT])
+
+
+def test_select_wheel_packages_rejects_direct_dependency_errors() -> None:
+    unknown = WheelPackagesConfigAbc(
+        packages={
+            WHEEL_PACKAGE_MAIN: _wheel_package(IMAGE_NAME, dependencies=("missing",))
+        }
+    )
+    with pytest.raises(
+        ConfigError, match=r"wheel\.packages\.main\.dependencies\[0\]: unknown package"
+    ):
+        select_wheel_packages(unknown)
+    cycle = WheelPackagesConfigAbc(
+        packages={
+            WHEEL_PACKAGE_MAIN: _wheel_package(
+                IMAGE_NAME, dependencies=(WHEEL_PACKAGE_HELPER,)
+            ),
+            WHEEL_PACKAGE_HELPER: _wheel_package(
+                DEPENDENCY_DIST, dependencies=(WHEEL_PACKAGE_MAIN,)
+            ),
+        }
+    )
+    with pytest.raises(
+        ConfigError, match=r"wheel\.packages\..*\.dependencies: dependency cycle"
+    ):
+        select_wheel_packages(cycle)
+    bad_dist = WheelPackagesConfigAbc(
+        packages={WHEEL_PACKAGE_MAIN: _wheel_package(WHEEL_BAD_DIST)}
+    )
+    with pytest.raises(
+        ConfigError,
+        match=r"wheel\.packages\.main\.build\.dist_name: invalid distribution name",
+    ):
+        select_wheel_packages(bad_dist)
+
+
+def _plan_wheel_packages(
     *,
     repo_dir: Path | None = None,
-    dependencies: tuple[str, ...] = (DEPENDENCY_DIST, SECOND_DEPENDENCY_DIST),
-    delivery: WheelDeliveryConfig | None = None,
-) -> WheelConfig:
-    return WheelConfig(
-        build=WheelBuildConfig(dist_name=IMAGE_NAME, repo_dir=repo_dir),
+    delivery: WheelDeliveryConfigAbc | None = None,
+) -> WheelPackagesConfigAbc:
+    helper_repo = repo_dir / "helper" if repo_dir is not None else None
+    return WheelPackagesConfigAbc(
         delivery=delivery
-        or WheelDeliveryConfig(
+        or WheelDeliveryConfigAbc(
             remote_dir=REMOTE_DIR,
-            pip_command=("python3", "-m", "pip"),
+            pip_command=(WHEEL_REMOTE_PYTHON, "-m", "pip"),
         ),
-        dependencies=dependencies,
+        packages={
+            WHEEL_PACKAGE_MAIN: _wheel_package(
+                IMAGE_NAME,
+                repo_dir=repo_dir,
+                dependencies=(WHEEL_PACKAGE_HELPER,),
+            ),
+            WHEEL_PACKAGE_HELPER: _wheel_package(DEPENDENCY_DIST, repo_dir=helper_repo),
+        },
     )
 
 
-def test_plan_wheels_orders_dependencies_and_selects_latest(
-    tmp_path: Path,
-) -> None:
+def test_plan_wheels_orders_packages_and_selects_latest(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     dist = repo / "dist"
-    dep_old = _write_wheel_file(dist, DEPENDENCY_OLD_WHEEL, 1000)
-    _write_wheel_file(dist, DEPENDENCY_NEW_WHEEL, 2000)
-    dep_tie = _write_wheel_file(dist, DEPENDENCY_TIE_WHEEL, 2000)
-    second = _write_wheel_file(dist, SECOND_DEPENDENCY_WHEEL, 1500)
+    helper_repo = repo / "helper"
+    helper_dist = helper_repo / "dist"
+    dep_old = _write_wheel_file(helper_dist, DEPENDENCY_OLD_WHEEL, 1000)
+    _write_wheel_file(helper_dist, DEPENDENCY_NEW_WHEEL, 2000)
+    helper_tie = _write_wheel_file(helper_dist, DEPENDENCY_TIE_WHEEL, 2000)
     _write_wheel_file(dist, "demo-0.9.0-py3-none-any.whl", 1000)
     primary = _write_wheel_file(dist, WHEEL_NAME, 3000)
     _write_wheel_file(dist, "broken.whl", 9999)
     (dist / "helper-9.9.9-py3-none-any.whl").mkdir()
     (dist / "not-a-wheel.txt").write_text("ignored", encoding="utf-8")
 
-    config = _plan_wheel_config(repo_dir=repo)
+    config = _plan_wheel_packages(repo_dir=repo)
     plan = plan_wheels(config, repo_root=tmp_path)
-    assert [type(item) for item in plan] == [WheelPlanItem] * 3
+    assert [type(item) for item in plan] == [WheelPlanItem] * 2
+    assert [item.package for item in plan] == [
+        WHEEL_PACKAGE_HELPER,
+        WHEEL_PACKAGE_MAIN,
+    ]
     assert [item.config.build.dist_name for item in plan] == [
         DEPENDENCY_DIST,
-        SECOND_DEPENDENCY_DIST,
         IMAGE_NAME,
     ]
-    assert [item.wheel for item in plan] == [dep_tie, second, primary]
+    assert [item.wheel for item in plan] == [helper_tie, primary]
     assert all(item.wheel.is_file() for item in plan)
-    assert all(isinstance(item.config, WheelConfig) for item in plan)
-    assert all(item.config.dependencies == () for item in plan)
-    assert all(item.config.delivery is config.delivery for item in plan)
-    assert all(item.config.build.repo_dir == repo for item in plan)
+    assert all(isinstance(item.config, WheelConfigAbc) for item in plan)
     assert dep_old.exists()
+    explicit = plan_wheels(config, repo_root=tmp_path, packages=[WHEEL_PACKAGE_MAIN])
+    assert [item.package for item in explicit] == [
+        WHEEL_PACKAGE_HELPER,
+        WHEEL_PACKAGE_MAIN,
+    ]
+    helper_only = plan_wheels(
+        config, repo_root=tmp_path, packages=[WHEEL_PACKAGE_HELPER]
+    )
+    assert [item.package for item in helper_only] == [WHEEL_PACKAGE_HELPER]
 
 
 def test_plan_wheels_uses_repo_root_when_repo_dir_missing(tmp_path: Path) -> None:
     dist = tmp_path / "dist"
-    dep = _write_wheel_file(dist, DEPENDENCY_NEW_WHEEL, 1000)
+    helper = _write_wheel_file(dist, DEPENDENCY_NEW_WHEEL, 1000)
     primary = _write_wheel_file(dist, WHEEL_NAME, 2000)
-    config = _plan_wheel_config(dependencies=(DEPENDENCY_DIST,))
+    config = _plan_wheel_packages()
     plan = plan_wheels(config, repo_root=tmp_path)
-    assert [item.wheel for item in plan] == [dep, primary]
+    assert [item.wheel for item in plan] == [helper, primary]
+    assert [item.package for item in plan] == [
+        WHEEL_PACKAGE_HELPER,
+        WHEEL_PACKAGE_MAIN,
+    ]
 
 
 def test_plan_wheels_missing_and_invalid_config_fail_locally(
@@ -3100,50 +3403,37 @@ def test_plan_wheels_missing_and_invalid_config_fail_locally(
     repo = tmp_path / "repo"
     dist = repo / "dist"
     primary = _write_wheel_file(dist, WHEEL_NAME, 1000)
-    config = _plan_wheel_config(repo_dir=repo, dependencies=(DEPENDENCY_DIST,))
+    config = _plan_wheel_packages(repo_dir=repo)
     with pytest.raises(ConfigError) as missing:
         plan_wheels(config, repo_root=tmp_path)
     message = str(missing.value)
-    assert DEPENDENCY_DIST in message and "no wheel matches" in message
+    assert WHEEL_PACKAGE_HELPER in message and "no wheel matches" in message
     assert missing.value.__cause__ is None
 
-    only_primary = _plan_wheel_config(repo_dir=repo, dependencies=())
+    only_primary = WheelPackagesConfigAbc(
+        delivery=WheelDeliveryConfigAbc(
+            remote_dir=REMOTE_DIR, pip_command=(WHEEL_REMOTE_PYTHON, "-m", "pip")
+        ),
+        packages={
+            WHEEL_PACKAGE_MAIN: _wheel_package(IMAGE_NAME, repo_dir=repo),
+        },
+    )
     assert plan_wheels(only_primary, repo_root=tmp_path)[0].wheel == primary
 
-    invalid_delivery = _plan_wheel_config(
+    invalid_delivery = _plan_wheel_packages(
         repo_dir=repo,
-        dependencies=(DEPENDENCY_DIST,),
-        delivery=WheelDeliveryConfig(remote_dir=""),
+        delivery=WheelDeliveryConfigAbc(remote_dir=""),
     )
     with pytest.raises(ConfigError, match=rf"wheel package {DEPENDENCY_DIST}") as bad:
         plan_wheels(invalid_delivery, repo_root=tmp_path)
     assert "remote_dir" in str(bad.value)
 
-    invalid_primary = WheelConfigAbc(
-        build=WheelBuildConfigAbc(dist_name="bad name"),
-        delivery=WheelDeliveryConfig(remote_dir=REMOTE_DIR, pip_command=("pip",)),
+    invalid_dist = WheelPackagesConfigAbc(
+        delivery=WheelDeliveryConfigAbc(remote_dir=REMOTE_DIR),
+        packages={WHEEL_PACKAGE_MAIN: _wheel_package(WHEEL_BAD_DIST, repo_dir=repo)},
     )
     with pytest.raises(ConfigError, match="invalid distribution name"):
-        plan_wheels(invalid_primary, repo_root=tmp_path)
-
-
-def test_deploy_wheel_rejects_unexpanded_dependencies_before_put(
-    tmp_path: Path,
-) -> None:
-    wheel = _write_wheel_file(tmp_path, WHEEL_NAME, 1000)
-    config = WheelConfigAbc(
-        build=WheelBuildConfigAbc(dist_name=IMAGE_NAME),
-        delivery=WheelDeliveryConfig(
-            remote_dir=REMOTE_DIR,
-            pip_command=("python3", "-m", "pip"),
-        ),
-        dependencies=(DEPENDENCY_DIST,),
-    )
-    ssh = FakeSsh()
-    with pytest.raises(ConfigError, match=r"wheel\.dependencies"):
-        deploy_wheel(ssh, wheel, config, executor=CommandExecutor(tmp_path))
-    assert ssh.puts == []
-    assert ssh.runs == []
+        plan_wheels(invalid_dist, repo_root=tmp_path)
 
 
 def test_config_from_toml_calls_validate_hook(tmp_path: Path) -> None:

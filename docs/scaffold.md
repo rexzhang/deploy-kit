@@ -504,7 +504,7 @@ Add capabilities through the existing project modules and kit seams:
 - Registry and image lifecycle: use [containers.md](containers.md) for version tags, pruning, one-shot containers, and delivery modes.
 - Remote host primitives: use [ssh.md](ssh.md) for `Executor`, `SshSession`, path guards, and env files.
 - systemd services: use [systemd.md](systemd.md) for unit installation and service pause/resume.
-- Python package wheel deployment: use [wheel.md](wheel.md) for planning, building, uploading, and installing wheels.
+- Python package wheel deployment: use [wheel.md](wheel.md) for multi-package declarations (`env.<env>.wheel.packages`), selection and dependency helpers, planning, building, uploading, and installing wheels.
 - Database workflows: use [postgres.md](postgres.md) and [clickhouse.md](clickhouse.md) for backup, preflight, restore, and migration boundaries.
 
 A project operation should remain a thin composition of these primitives. Migration state machines, field transformations, prompts, rollback policy, and application-specific SQL belong in the project, not in the scaffold or deploy-kit.
