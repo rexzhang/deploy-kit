@@ -3,6 +3,8 @@
 ## Next
 
 - Breaking change:
+  - refactor(config)!: require DeployEnv values for deploy.toml environments
+    - Restrict [env.*] names and the from_toml env argument to DeployEnv values; invalid names raise ConfigError with the allowed enum values
   - refactor(config)!: replace container_name and instance_suffix with name templates
     - Add DEFAULT_CONTAINER_NAME_TEMPLATE, DEFAULT_REPLICA_CONTAINER_NAME_TEMPLATE, EnvContainerConfigAbc.name_template, and DeployConfigAbc.container_names; remove DeployConfigAbc.container_name and EnvContainerConfigAbc.instance_suffix
     - Validate template syntax, multi-replica {instance} requirement, Docker name characters, and cross-role uniqueness during validation and pipeline spec resolution; {container:<role>} requires a single resolved container
@@ -28,6 +30,9 @@
   - refactor(config)!: replace bind_mounts with structured ContainerMount config
     - Add ContainerMount(source, target, read_only=False) and mounts fields on EnvContainerConfigAbc and ContainerSpec, render :ro, and pass mounts through from_config; existing bind_mounts callers must use mounts=(ContainerMount(...),)
 - Features:
+  - feat(cli): add shared DeployCli and DeployEnvChoice base
+    - Add deploy_kit.cli depending on click and dataclass-click, with fixed chainable group behavior, env subset choice conversion, config loading into ctx.obj, and the shared redacted failure boundary
+    - Document the mandatory consumer CLI contract and environment subset declaration in docs/cli.md, docs/scaffold.md, and CONVENTIONS.md
   - feat(config): add per-role container name templates and default templates
     - Export single- and multi-replica default name templates and allow env.<env>.containers.<role>.name_template overrides with project/env/role/instance placeholders
   - feat(pipeline): add remote file preflight helpers and deploy_env option
@@ -48,6 +53,8 @@
   - fix(config): use explicit base validate calls for slots dataclasses
     - Document and test DeployConfigAbc.validate(self) / EnvConfigAbc.validate(self) because zero-argument super() fails with slots=True dataclasses on Python 3.11/3.12
 - Docs:
+  - docs: add shared CLI guide and mandatory DeployCli usage rules
+    - Add docs/cli.md and update scaffold, index, architecture, README, config, and packaged conventions for the click/dataclass-click CLI base
   - docs: require keeping mutable deployment values in deploy.toml
     - Add configuration ownership policy for deploy.toml values, empty sentinels and required validation, and code-owned behavior/contracts
     - Update config, scaffold, and Django integration guides and packaged conventions

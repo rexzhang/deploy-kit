@@ -10,12 +10,12 @@ The fixed module set is:
 
 ```text
 errors, config, clickhouse, execution, ssh, registry, docker, wheel,
-systemd, pipeline, paths, envfile, postgres
+systemd, pipeline, paths, envfile, postgres, cli
 ```
 
-Do not add new runtime dependencies beyond `asyncssh~=2.24.2` and `dataclass-wizard~=1.0.0`. The library must not import `click`, `dataclass-click`, Django, or consumer project modules.
+Runtime dependencies are fixed to `asyncssh~=2.24.2`, `click~=8.5.1`, `dataclass-click~=1.0.4`, and `dataclass-wizard~=1.0.0`. Only `cli.py` may import `click` and `dataclass-click`; other modules must not import CLI libraries, Django, or consumer project modules.
 
-Keep project-specific behavior out of the kit: CLIs, topology, migration state machines, application SQL, retry policies, prompts, service selection, and rollback instructions stay in consumer repositories. `tests/test_imports.py` enforces the module list, installed-package boundary, `py.typed`, version metadata, and forbidden imports.
+Keep project-specific behavior out of the kit: project commands, topology, migration state machines, application SQL, retry policies, prompts, service selection, and rollback instructions stay in consumer repositories. The shared CLI base in `deploy_kit.cli` owns the common group, `--env` option, config loading, and failure boundary. `tests/test_imports.py` enforces the module list, installed-package boundary, `py.typed`, version metadata, and forbidden imports.
 
 ## Design principle
 
@@ -34,7 +34,7 @@ Write for AI coding agents first:
 - Long-form guides stay in the repository; they are not shipped in the wheel. `src/deploy_kit/CONVENTIONS.md` is packaged and returned by `deploy_kit.read_conventions()`. Keep it limited to mandatory cross-project rules and update the copy when conventions change.
 - When changing public APIs, update docstrings, the related guide, and `CHANGELOG.md` together. Do not write historical change narratives in code comments or guides.
 - Consumer-facing agent guidance must require that every deploy-kit upgrade updates the consumer's `tools/deploy` to use the latest kit features and interfaces, not just the dependency pin. Keep `src/deploy_kit/CONVENTIONS.md`, `docs/index.md`, and `docs/scaffold.md` in sync when changing public APIs or upgrade rules.
-- Consumer project layout recommends `python -m tools.deploy` with `tools/deploy/__main__.py`; do not reintroduce a root `deploy.py` recommendation.
+- Consumer project layout requires `python -m tools.deploy` with `tools/deploy/__main__.py`; do not reintroduce a root `deploy.py` recommendation.
 
 ## Environment and verification
 

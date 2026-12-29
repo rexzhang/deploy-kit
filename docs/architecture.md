@@ -1,6 +1,6 @@
 # Architecture and execution model
 
-`deploy-kit` is a library of deployment primitives, not an application framework. Product repositories keep their CLI, topology, migration logic, prompts, and rollback policies. The kit provides reusable building blocks with explicit injection seams and predictable failure modes.
+`deploy-kit` is a library of deployment primitives, not an application framework. Product repositories keep their project commands, topology, migration logic, prompts, and rollback policies. The kit provides reusable building blocks, a shared CLI base, explicit injection seams, and predictable failure modes.
 
 ## Layers and dependency direction
 
@@ -13,6 +13,8 @@ ssh, envfile, docker, registry
   ^
 wheel, systemd, postgres, clickhouse, pipeline
   ^
+cli (only module importing click / dataclass-click)
+  ^
 consumer project code
 ```
 
@@ -22,9 +24,10 @@ consumer project code
 - `pipeline` orders image build, push, pull, container replacement, and post-deploy commands.
 - `wheel` and `systemd` handle package deployment and service lifecycle.
 - `postgres` and `clickhouse` handle database backup and restore workflows.
+- `cli` wraps the click + dataclass-click deployment CLI base over config, errors, and execution.
 - `__init__.py` exposes only the package version and `read_conventions()`.
 
-Modules must not import CLI libraries, Django, project modules, or concrete database drivers. Optional integration details are injected through protocols or callables.
+Except for `cli`, modules must not import CLI libraries, Django, project modules, or concrete database drivers. Optional integration details are injected through protocols or callables.
 
 ## Shared contracts
 

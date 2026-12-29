@@ -15,6 +15,7 @@ EXPECTED_VERSION = "0.4.0"
 EXPECTED_MODULES = frozenset(
     {
         "__init__.py",
+        "cli.py",
         "clickhouse.py",
         "config.py",
         "docker.py",
@@ -36,14 +37,13 @@ FORBIDDEN_IMPORTS = frozenset(
         "esi_db",
         "eve_map_online",
         "deploy",
-        "click",
-        "dataclass_click",
         "django",
         "django_vises",
         "clickhouse_connect",
         "runner",
     }
 )
+CLI_ONLY_IMPORTS = frozenset({"click", "dataclass_click"})
 
 
 def _installed_package_root() -> Path:
@@ -76,7 +76,10 @@ def test_package_has_no_project_or_cli_imports() -> None:
     assert {path.name for path in modules} == EXPECTED_MODULES
     for path in modules:
         assert path.stat().st_size > 0
-        found = _imported_roots(path) & FORBIDDEN_IMPORTS
+        forbidden = FORBIDDEN_IMPORTS | (
+            frozenset() if path.name == "cli.py" else CLI_ONLY_IMPORTS
+        )
+        found = _imported_roots(path) & forbidden
         if found:
             violations[path.name] = found
     assert violations == {}

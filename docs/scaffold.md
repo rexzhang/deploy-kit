@@ -1,6 +1,6 @@
 # Scaffolding a deployment tool
 
-This guide describes the minimum project-side structure for a deployment CLI built on `deploy-kit`. It is framework-independent. Framework-specific wiring lives in separate documents, such as [frameworks/django.md](frameworks/django.md).
+This guide describes the minimum project-side structure for a deployment CLI built on `deploy-kit`. CLI wiring uses deploy-kit's shared Click base (`deploy_kit.cli.DeployCli`) with click and dataclass-click. Framework-specific wiring lives in separate documents, such as [frameworks/django.md](frameworks/django.md).
 
 The goal is a small, explicit adapter:
 
@@ -9,9 +9,9 @@ The goal is a small, explicit adapter:
 - `tools/deploy/config.py` declares the project's concrete configuration classes.
 - `tools/deploy/containers.py` and `tools/deploy/remote.py` adapt deploy-kit primitives to the project.
 - `tools/deploy/operations.py` composes project operations.
-- `tools/deploy/cli_args.py` and `tools/deploy/cli.py` define CLI arguments and handlers.
+- `tools/deploy/cli_args.py` declares the repo environment subset and subcommand Args; `tools/deploy/cli.py` instantiates `DeployCli` and registers handlers.
 
-Deploy-kit owns reusable primitives and configuration rules. The consumer project owns credentials, service names, container topology, migration strategy, prompts, rollback policy, and project-specific SQL.
+Deploy-kit owns reusable primitives, configuration rules, and the shared CLI base. The consumer project owns credentials, service names, container topology, migration strategy, prompts, rollback policy, and project-specific SQL.
 
 ## Repository layout
 
@@ -345,14 +345,10 @@ from dataclasses import dataclass
 from typing import Annotated
 
 from dataclass_click import argument, option
+from deploy_kit.config import DeployEnv
 
-
-@dataclass
-class GlobalArgs:
-    env: Annotated[
-        str,
-        option(default="dev", show_default=True, help="Environment in deploy.toml."),
-    ] = "dev"
+DEFAULT_ENV = DeployEnv.DEV
+ENV_CHOICES: tuple[DeployEnv, ...] = (DeployEnv.DEV, DeployEnv.TEST)
 
 
 @dataclass
@@ -373,18 +369,19 @@ class EnvSetArgs:
 # tools/deploy/cli.py
 import click
 from dataclass_click import dataclass_click
-from deploy_kit.errors import DeployError
+from deploy_kit.cli import DeployCli
 
 from tools.deploy import operations, runtime
-from tools.deploy.cli_args import EnvSetArgs, GlobalArgs, LogsArgs
+from tools.deploy.cli_args import DEFAULT_ENV, ENV_CHOICES, EnvSetArgs, LogsArgs
 from tools.deploy.config import AppConfig
 
-
-@click.group()
-@dataclass_click(GlobalArgs, kw_name="args")
-@click.pass_context
-def cli(ctx: click.Context, args: GlobalArgs) -> None:
-    ctx.obj = AppConfig.from_toml(runtime.REPO_ROOT / "deploy.toml", env=args.env)
+cli = DeployCli(
+    config_cls=AppConfig,
+    config_path=runtime.REPO_ROOT / "deploy.toml",
+    env_choices=ENV_CHOICES,
+    default_env=DEFAULT_ENV,
+    help="Example deployment tool.",
+)
 
 
 @cli.command("build")
@@ -414,13 +411,23 @@ def env_set(cfg: AppConfig, args: EnvSetArgs) -> None:
 
 
 def main() -> None:
-    try:
-        cli()
-    except DeployError as exc:
-        raise click.ClickException(str(exc)) from exc
+    cli.main()
 ```
 
-All deploy-kit failures derive from `DeployError`, so the CLI has one error boundary. Convert them at the edge; do not catch and retry restore operations whose outcome can be unknown.
+```python
+# tests/deploy/test_cli.py
+from click.testing import CliRunner
+
+from tools.deploy.cli import cli
+
+
+def test_cli_help_lists_repo_env_subset() -> None:
+    result = CliRunner().invoke(cli, ["--help"])
+    assert result.exit_code == 0
+    assert "--env [dev|test]" in result.output
+```
+
+`DeployCli` owns the common `chain=True, invoke_without_command=True` group, the `--env` option restricted to `ENV_CHOICES`, config loading into `ctx.obj`, help-without-config behavior, and the single failure boundary. `--env` help lists only the repository subset declared with `DeployEnv`; top-level `--help` and no-command invocations do not load `deploy.toml`, while subcommand invocations (including subcommand `--help`) load the selected environment. `main()` catches `DeployError`, `RuntimeError`, `OSError`, and `subprocess.CalledProcessError`, prints a redacted `[fail] deploy aborted: <message>` line to stderr, and exits 1; Click usage errors keep exit code 2. Do not catch and retry restore operations whose outcome can be unknown.
 
 ## Minimal tests
 
@@ -517,7 +524,8 @@ Changing only the pinned revision is not a complete upgrade.
 
 Before treating the scaffold as complete:
 
-- `python -m tools.deploy` is the only CLI entry point, run from the repository root with the project interpreter.
+- `python -m tools.deploy` is the only CLI entry point, run from the repository root with the project interpreter; there is no root `deploy.py`.
+- `tools/deploy/cli.py` uses `deploy_kit.cli.DeployCli` with an explicit `DeployEnv` subset (`ENV_CHOICES`, `DEFAULT_ENV`) and does not hand-roll the group callback, `--env` option, or error boundary.
 - `tools/deploy/` contains no credentials, real `deploy.toml`, or `.env` data.
 - Every remote shell fragment is produced by deploy-kit helpers or explicitly validated and quoted by the project.
 - All validation that can run before a side effect does run before the side effect.

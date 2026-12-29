@@ -1532,8 +1532,25 @@ def test_config_display_rendering_and_unknown_env(tmp_path: Path) -> None:
     project = DeployConfig.from_toml(path, env=DEV_ENV)
     assert project.env.name == DEV_ENV
     assert DeployConfig.from_toml(path).env.name == DEV_ENV
-    with pytest.raises(ConfigError, match="env.missing"):
+    with pytest.raises(ConfigError, match="env.missing: invalid env"):
         DeployConfig.from_toml(path, env="missing")
+    with pytest.raises(
+        ConfigError,
+        match=f"env.{PRD_ENV}: unknown env; available: {DEV_ENV}",
+    ):
+        DeployConfig.from_toml(path, env=PRD_ENV)
+
+
+def test_config_rejects_non_enum_environment_name(tmp_path: Path) -> None:
+    path = _write_config(tmp_path, "[env.dev]\n[env.staging]\n")
+    with pytest.raises(ConfigError, match="env.staging: invalid env"):
+        DeployConfig.from_toml(path, env=DEV_ENV)
+
+
+def test_config_accepts_deploy_env_enum_argument(tmp_path: Path) -> None:
+    path = _write_config(tmp_path, "[env.dev]\n")
+    project = DeployConfig.from_toml(path, env=DeployEnv.DEV)
+    assert project.env.name == DEV_ENV
 
 
 def test_config_registry_and_image_ref(tmp_path: Path) -> None:

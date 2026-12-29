@@ -2,7 +2,7 @@
 
 Python 3.11+ 的跨项目部署原语库，发布包名 `deploy-kit`，导入名 `deploy_kit`。它提供可复用的配置模型、SSH 与命令执行边界、容器与镜像交付、systemd、wheel、PostgreSQL 与 ClickHouse 备份恢复原语，供各项目在自己的仓库中组装部署工具。
 
-deploy-kit 不提供项目级 CLI、服务拓扑、数据库迁移策略或回滚流程。消费项目负责项目配置、凭据、服务名称、迁移 SQL、提示与失败处置；deploy-kit 负责通用的验证、引用、执行边界和可复用流程。
+deploy-kit 提供共享 CLI 基座，但不提供项目级命令、服务拓扑、数据库迁移策略或回滚流程。消费项目负责项目配置、凭据、服务名称、迁移 SQL、提示与失败处置；deploy-kit 负责通用的验证、引用、执行边界、CLI 基座和可复用流程。
 
 ## 安装
 
@@ -12,7 +12,7 @@ deploy-kit 不提供项目级 CLI、服务拓扑、数据库迁移策略或回�
 deploy-kit @ git+https://github.com/rexzhang/deploy-kit.git@<commit-sha>
 ```
 
-运行时依赖只有 `asyncssh~=2.24.2` 与 `dataclass-wizard~=1.0.0`。包内不依赖 click、Django、ClickHouse 驱动或任何消费项目模块。
+运行时依赖为 `asyncssh~=2.24.2`、`click~=8.5.1`、`dataclass-click~=1.0.4` 与 `dataclass-wizard~=1.0.0`。仅 `cli` 模块导入 click / dataclass-click；其余模块不依赖 CLI 库、Django、ClickHouse 驱动或任何消费项目模块。
 
 ## 文档地图
 
@@ -20,7 +20,8 @@ deploy-kit @ git+https://github.com/rexzhang/deploy-kit.git@<commit-sha>
 
 - 本 `README.md` 面向人类读者，保持中文。
 - [docs/index.md](docs/index.md)：面向 AI 编码代理的文档路由与阅读协议；除本文件外，仓库文档与公共 API docstring 使用英文。
-- [docs/scaffold.md](docs/scaffold.md)：框架无关的部署工具脚手架，推荐使用 `python -m tools.deploy` 作为入口，不再在项目根目录保留 `deploy.py`。
+- [docs/scaffold.md](docs/scaffold.md)：基于 `DeployCli` 的部署工具脚手架，要求使用 `python -m tools.deploy` 作为入口，不在项目根目录保留 `deploy.py`。
+- [docs/cli.md](docs/cli.md)：共享 CLI 基座、环境子集声明与 CLI 契约。
 - [docs/architecture.md](docs/architecture.md)：模块分层、依赖注入边界、副作用顺序与错误处理。
 - [docs/config.md](docs/config.md)：`deploy.toml` 配置模型、继承规则与派生属性。
 - [docs/containers.md](docs/containers.md)：容器规格、Docker 命令、镜像交付、Registry 与版本 tag。
@@ -39,6 +40,7 @@ deploy-kit @ git+https://github.com/rexzhang/deploy-kit.git@<commit-sha>
 | 模块 | 职责 | 主要文档 |
 | --- | --- | --- |
 | `errors` | 公共异常层级与错误载荷 | [architecture.md](docs/architecture.md) |
+| `cli` | 共享 Click CLI 基座、环境子集选项与统一错误出口 | [cli.md](docs/cli.md) |
 | `config` | `deploy.toml` 配置模型、严格加载、共享默认值与模板渲染 | [config.md](docs/config.md) |
 | `registry` | Registry v2 客户端、版本 tag 解析与清理 | [containers.md](docs/containers.md) |
 | `docker` | 容器规格、Docker 命令、镜像构建/交付、一次性容器与 logs | [containers.md](docs/containers.md) |
@@ -54,7 +56,7 @@ deploy-kit @ git+https://github.com/rexzhang/deploy-kit.git@<commit-sha>
 
 ## 最小接入形状
 
-消费项目的部署工具按 `tools/deploy/` 包组织，通过 `python -m tools.deploy` 调用，不在项目根目录放置 `deploy.py`。配置模型继承 `DeployConfigAbc`，项目运行时集中绑定 `Executor`，具体骨架、可复制代码和测试模式见 [docs/scaffold.md](docs/scaffold.md)。
+消费项目的部署工具按 `tools/deploy/` 包组织，通过 `python -m tools.deploy` 调用，不在项目根目录放置 `deploy.py`。配置模型继承 `DeployConfigAbc`，CLI 使用 `deploy_kit.cli.DeployCli`，项目运行时集中绑定 `Executor`，具体骨架、可复制代码和测试模式见 [docs/scaffold.md](docs/scaffold.md)。
 
 核心约定：
 

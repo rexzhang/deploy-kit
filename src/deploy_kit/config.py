@@ -1590,13 +1590,32 @@ def _read_toml(config_path: Path) -> dict[str, object]:
     return {str(key): value for key, value in decoded.items()}
 
 
+def _valid_env_values() -> str:
+    return ", ".join(member.value for member in DeployEnv)
+
+
+def _validate_env_names(env_table: Mapping[str, object]) -> None:
+    allowed = {member.value for member in DeployEnv}
+    for key in env_table:
+        if key != "base" and key not in allowed:
+            raise ConfigError(
+                f"env.{key}: invalid env; expected one of: {_valid_env_values()}"
+            )
+
+
 def _select_env_name(env_table: Mapping[str, object], env: str | None) -> str:
+    _validate_env_names(env_table)
     env_names = [key for key in env_table if key != "base"]
     available = ", ".join(sorted(env_names)) or "(none)"
     if env is not None:
-        if env == "base" or env not in env_table:
-            raise ConfigError(f"env.{env}: unknown env; available: {available}")
-        return env
+        selected = str(env)
+        if selected not in {member.value for member in DeployEnv}:
+            raise ConfigError(
+                f"env.{selected}: invalid env; expected one of: {_valid_env_values()}"
+            )
+        if selected == "base" or selected not in env_table:
+            raise ConfigError(f"env.{selected}: unknown env; available: {available}")
+        return selected
     if len(env_names) == 1:
         return env_names[0]
     raise ConfigError(

@@ -25,7 +25,8 @@ If a guide and an API docstring appear to disagree, follow the docstring and its
 
 | Task | Required documents |
 | --- | --- |
-| Build or restructure a deployment tool in a product repository | [scaffold.md](scaffold.md), [config.md](config.md), [ssh.md](ssh.md), [containers.md](containers.md) |
+| Build or restructure a deployment tool in a product repository | [scaffold.md](scaffold.md), [cli.md](cli.md), [config.md](config.md), [ssh.md](ssh.md), [containers.md](containers.md) |
+| Build or change the shared deployment CLI | [cli.md](cli.md), [scaffold.md](scaffold.md), [../src/deploy_kit/CONVENTIONS.md](../src/deploy_kit/CONVENTIONS.md) |
 | Upgrade a consumer project to a newer deploy-kit revision | [../CHANGELOG.md](../CHANGELOG.md), [scaffold.md](scaffold.md), [../src/deploy_kit/CONVENTIONS.md](../src/deploy_kit/CONVENTIONS.md), and the guides for changed modules |
 | Define or extend `deploy.toml` models and environment selection | [config.md](config.md), [../src/deploy_kit/CONVENTIONS.md](../src/deploy_kit/CONVENTIONS.md) |
 | Build, push, pull, replace, inspect, or stop containers | [containers.md](containers.md) |
@@ -45,6 +46,7 @@ If a guide and an API docstring appear to disagree, follow the docstring and its
 | --- | --- | --- |
 | `deploy_kit` | Package version and `read_conventions()` entry point | [../README.md](../README.md) |
 | `deploy_kit.errors` | Public exception hierarchy and error payloads | [architecture.md](architecture.md) |
+| `deploy_kit.cli` | Shared Click CLI base, environment choice type, failure boundary | [cli.md](cli.md) |
 | `deploy_kit.config` | `deploy.toml` models, loading, validation, shared constants | [config.md](config.md) |
 | `deploy_kit.registry` | Registry v2 client, version tags, tag pruning | [containers.md](containers.md) |
 | `deploy_kit.docker` | Container specs, Docker commands, image delivery, logs | [containers.md](containers.md), [ssh.md](ssh.md) |
@@ -63,7 +65,7 @@ If a guide and an API docstring appear to disagree, follow the docstring and its
 - Validate configuration and public arguments before the first side effect. Several APIs deliberately validate every item in a batch before touching remote state.
 - Do not duplicate shared defaults, constants, exception classes, version tag rules, or project layouts in consumer projects. Extend the kit or import its values.
 - Do not add backward-compatibility aliases or legacy configuration migrations. Update callers together with the kit.
-- Deployment values that can vary by project, environment, or operator belong in `deploy.toml` and project `*ConfigAbc` fields; do not hardcode project defaults in consumer config subclasses or `tools/deploy`. Environments are defined by `[env.*]` sections, not CLI choice lists. Keep behavior, SQL, safety policies, and application command/protocol contracts in code.
+- Deployment values that can vary by project, environment, or operator belong in `deploy.toml` and project `*ConfigAbc` fields; do not hardcode project defaults in consumer config subclasses or `tools/deploy`. Environment names come from the fixed `DeployEnv` enum; consumers declare the repo-supported subset in `tools/deploy/cli_args.py` and define configured environments in `deploy.toml` `[env.*]` sections. Consumer deployment CLIs use `deploy_kit.cli.DeployCli` and do not hand-roll group callbacks, `--env` options, or error boundaries. Keep behavior, SQL, safety policies, and application command/protocol contracts in code.
 - Every deploy-kit upgrade must review the kit features and interfaces added since the previously pinned revision and update the consumer's `tools/deploy` to use them. Changing the dependency pin alone is not a complete upgrade.
 - Keep secrets out of exceptions, normal logs, repository files, and `repr` output. Use the redaction paths provided by `execution` and the credential-safe models in `postgres`.
 - Treat `RestoreOutcomeUnknownError` as a stop signal. Do not retry automatically; require manual inspection.
