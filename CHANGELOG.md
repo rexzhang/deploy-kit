@@ -3,6 +3,10 @@
 ## Next
 
 - Breaking change:
+  - refactor(config)!: follow role list and deploy flags in default container selection
+    - Default pipeline role selection follows container.roles order filtered by configured containers and deploy_by_default; explicit role selection may include deploy_by_default=false roles
+  - refactor(docker)!: require role membership and command when resolving specs
+    - resolve_container_specs validates role allowlist and non-empty command and expands replicas; resolve_container_spec accepts only one-replica roles
   - refactor(config)!: inherit environment container defaults in role resolution
     - Make EnvContainerConfigAbc env_file/network/platform/restart_policy nullable None defaults resolved from env.container_*, and remove the container name field and table-key backfill
     - Update render_command_template container placeholders to derive deterministic project-env-role names
@@ -19,6 +23,10 @@
   - refactor(config)!: replace bind_mounts with structured ContainerMount config
     - Add ContainerMount(source, target, read_only=False) and mounts fields on EnvContainerConfigAbc and ContainerSpec, render :ro, and pass mounts through from_config; existing bind_mounts callers must use mounts=(ContainerMount(...),)
 - Features:
+  - feat(config): add replica, default-deploy, and role selection helpers
+    - Add EnvContainerConfigAbc replicas, deploy_by_default, publish_port_base, instance_suffix, command/publish instance placeholders, and default_deploy_roles, select_deploy_roles, validate_container_roles
+  - feat(docker): add replica container spec resolution
+    - Add resolve_container_specs expanding replicas into deterministic named specs with templated command/publish and host-port derivation
   - feat(config): expose DeploymentContext.backup_host_path
     - Resolve absolute, ~, or workpath-relative backup host paths for ContainerMount sources
   - feat(postgres): add backup_dir_setup_prelude

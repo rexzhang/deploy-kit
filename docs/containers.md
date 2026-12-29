@@ -6,7 +6,7 @@ This document covers `deploy_kit.docker`, `deploy_kit.registry`, and `deploy_kit
 
 `ContainerSpec` is the pure value object describing a container. Construct one directly, use `ContainerSpec.from_config(container, *, image, name, env_file, network, platform, restart_policy)` to map a role container config with explicitly resolved identity and environment defaults, or use `resolve_container_spec(project, role, *, image=None)` for the standard project role resolution.
 
-`resolve_container_spec(project, role, *, image=None)` rejects missing project name, environment name, or configured role with `ConfigError` key paths. It derives the container name from `project.container_name(role)`, resolves `None` container fields from `project.env.container_env_file`, `container_network`, `container_platform`, and `container_restart_policy` while preserving explicit empty strings, defaults `image` to `project.image_full_name`, and merges labels so `WATCHTOWER_DISABLE_LABEL` is first and duplicates are removed while preserving configured order. It does not require a non-empty `command`.
+`resolve_container_specs(project, role, *, image=None)` rejects missing project/environment names, roles outside the declared allowlist, missing configured roles, and empty commands with `ConfigError` key paths. It resolves `None` container fields from `project.env.container_env_file`, `container_network`, `container_platform`, and `container_restart_policy` while preserving explicit empty strings, defaults `image` to `project.image_full_name`, merges labels so `WATCHTOWER_DISABLE_LABEL` is first and duplicates are removed, and expands `replicas` into deterministic specs: `{project}-{env}-{role}` for one replica (or `-1` when `instance_suffix` is true) or `{project}-{env}-{role}-1`..`-N` for multiple replicas. `command` and `publish` tokens support `{project}`, `{env}`, `{role}`, `{instance}`, and `{host_port}` placeholders; `{host_port}` requires `publish_port_base` and derives `base + instance - 1`, and non-empty `publish` with multiple replicas must contain `{host_port}` or `{instance}`. `resolve_container_spec(project, role, *, image=None)` returns the single spec for a one-replica role and raises `ConfigError` when the role has multiple replicas.
 
 Key fields:
 
@@ -78,7 +78,7 @@ Local image tag maintenance uses `list_local_image_tags(repo, *, executor)` and 
 
 `build_env(project, *, executor, extra_build_args=None, extra_tags=(), on_milestone=None)` derives the project image reference, builds it, optionally emits the `build` milestone, and returns the reference. It does not push or connect.
 
-`recreate_env_containers(project, image, *, executor, conn=None, names=None)` resolves delivery from `project.delivery`, selects all configured containers by default, resolves each selected role through `resolve_container_spec` (deterministic container names and Watchtower default label included), validates every selected spec and rendered command before stopping anything, requires a connection for non-local delivery modes, and recreates containers sequentially. Local-only delivery with `conn=None` uses local replacement.
+`recreate_env_containers(project, image, *, executor, conn=None, names=None)` resolves delivery from `project.delivery`. With `names=None`, it selects `default_deploy_roles(project)` (declared role order filtered by configured containers and `deploy_by_default`); explicit `names` are role keys and may select `deploy_by_default=false` roles but must exist in the selected environment. It expands every selected role through `resolve_container_specs` (deterministic replica names and Watchtower default label included), validates every selected spec and rendered command before stopping anything, requires a connection for non-local delivery modes, and recreates containers sequentially. Local-only delivery with `conn=None` uses local replacement.
 
 `deploy_env(project, image, *, executor, connect=SshConnection, on_milestone=None)` is the composition entry point:
 
@@ -86,7 +86,7 @@ Local image tag maintenance uses `list_local_image_tags(repo, *, executor)` and 
 2. Determine whether remote access is needed: stream delivery, remote pull, or non-local container recreation/restart/post-deploy commands.
 3. For `registry` mode, push the main image; for `stream`, stream it; when configured, pull remote images in registry mode. Delivery options come from `project.delivery` (top-level `container.delivery` defaults with field-level `env.<env>.container.delivery` overrides).
 4. Connect lazily only when remote work is required; close the connection in `finally`.
-5. If `restart_command` is set, run that template and do not recreate containers. Otherwise recreate configured containers in order.
+5. If `restart_command` is set, run that template and do not recreate containers. Otherwise recreate default deploy roles and their replica specs in order.
 6. Run post-deploy commands and emit milestones for completed phases.
 
 Milestone callbacks report stage names but do not change failure semantics. Validation errors occur before side effects; command and SSH failures propagate as their domain exceptions.

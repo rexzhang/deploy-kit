@@ -45,13 +45,17 @@ from deploy_kit.config import (
     WheelConfigAbc,
     WheelDeliveryConfigAbc,
     _load_config,
+    default_deploy_roles,
     parse_roles,
     render_command_template,
+    select_deploy_roles,
+    validate_container_roles,
 )
 from deploy_kit.docker import (
     WATCHTOWER_DISABLE_LABEL,
     ImageRef,
     resolve_container_spec,
+    resolve_container_specs,
 )
 from deploy_kit.errors import (
     CommandError,
@@ -1180,6 +1184,296 @@ def test_deployment_context_backup_host_path() -> None:
         ).backup_host_path
         == "/backups"
     )
+
+
+def test_config_loads_replica_and_default_deploy_fields(tmp_path: Path) -> None:
+    path = _write_config(
+        tmp_path,
+        """
+[container]
+roles = ["web", "ws"]
+
+[env.dev.containers.web]
+command = ["web"]
+replicas = 2
+deploy_by_default = false
+instance_suffix = true
+
+[env.dev.containers.ws]
+command = ["ws", "{{role}}_{{instance}}"]
+publish = "0.0.0.0:{{host_port}}:8080"
+publish_port_base = 8100
+""",
+    )
+    project = DeployConfig.from_toml(path, env=DEV_ENV)
+    web = project.env.containers["web"]
+    assert web.replicas == 2
+    assert web.deploy_by_default is False
+    assert web.instance_suffix is True
+    assert web.publish_port_base is None
+    ws = project.env.containers["ws"]
+    assert ws.replicas == 1
+    assert ws.deploy_by_default is True
+    assert ws.publish_port_base == 8100
+
+
+def test_config_rejects_invalid_replica_fields(tmp_path: Path) -> None:
+    cases = (
+        ("replicas = 0", r"env\.dev\.containers\.web\.replicas"),
+        (
+            'deploy_by_default = "no"',
+            r"env\.dev\.containers\.web\.deploy_by_default",
+        ),
+        (
+            "publish_port_base = 70000",
+            r"env\.dev\.containers\.web\.publish_port_base",
+        ),
+    )
+    for extra, pattern in cases:
+        path = _write_config(
+            tmp_path,
+            f'[env.dev.containers.web]\ncommand = ["web"]\n{extra}\n',
+        )
+        with pytest.raises(ConfigError, match=pattern):
+            DeployConfig.from_toml(path, env=DEV_ENV)
+
+
+def _role_project(
+    containers: dict[str, EnvContainerConfig],
+    *,
+    roles: tuple[str, ...] = CONFIGURED_ROLES,
+) -> DeployConfig:
+    return DeployConfig(
+        name=IMAGE_NAME,
+        container=ContainerConfig(
+            registry=RegistryConfig(REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME),
+            build=BuildConfig(base_image=BASE_IMAGE),
+            delivery=ContainerDeliveryConfig(),
+            roles=roles,
+        ),
+        env=EnvConfig(name=DEV_ENV, containers=containers),
+    )
+
+
+def test_default_and_explicit_deploy_roles_helpers() -> None:
+    containers = {
+        ROLE_WEB: EnvContainerConfig(command=("web",)),
+        ROLE_TASKS: EnvContainerConfig(command=("tasks",), deploy_by_default=False),
+        "extra": EnvContainerConfig(command=("extra",)),
+    }
+    project = _role_project(
+        containers,
+        roles=(ROLE_TASKS, ROLE_WEB, "missing"),
+    )
+    assert default_deploy_roles(project) == (ROLE_WEB,)
+    assert select_deploy_roles(project, (ROLE_TASKS, ROLE_WEB)) == (
+        ROLE_TASKS,
+        ROLE_WEB,
+    )
+    with pytest.raises(ConfigError, match=r"container\.roles: unknown role: extra"):
+        select_deploy_roles(project, ("extra",))
+    with pytest.raises(ConfigError, match=r"env\.dev\.containers\.missing: required"):
+        select_deploy_roles(project, ("missing",))
+    with pytest.raises(ConfigError, match=r"container\.roles: duplicate role: web"):
+        select_deploy_roles(project, (ROLE_WEB, ROLE_WEB))
+    fallback = _role_project(containers, roles=())
+    assert default_deploy_roles(fallback) == (ROLE_WEB, "extra")
+    with pytest.raises(ConfigError, match=r"container\.roles: duplicate role: extra"):
+        select_deploy_roles(fallback, ("extra", "extra"))
+
+
+def test_validate_container_roles_checks_consistency() -> None:
+    valid = _role_project(
+        {
+            ROLE_WEB: EnvContainerConfig(command=("web",)),
+            ROLE_TASKS: EnvContainerConfig(command=("tasks",), deploy_by_default=False),
+        },
+        roles=(ROLE_WEB, ROLE_TASKS),
+    )
+    validate_container_roles(valid)
+    with pytest.raises(ConfigError, match=r"^container\.roles: required$"):
+        validate_container_roles(
+            _role_project({ROLE_WEB: EnvContainerConfig(command=("web",))}, roles=())
+        )
+    with pytest.raises(ConfigError, match=r"container\.roles: duplicate role: web"):
+        validate_container_roles(
+            _role_project(valid.env.containers, roles=(ROLE_WEB, ROLE_WEB))
+        )
+    with pytest.raises(ConfigError, match=r"env\.dev\.containers\.extra: unknown role"):
+        validate_container_roles(
+            _role_project(
+                {
+                    ROLE_WEB: EnvContainerConfig(command=("web",)),
+                    "extra": EnvContainerConfig(command=("extra",)),
+                },
+                roles=(ROLE_WEB,),
+            )
+        )
+    with pytest.raises(
+        ConfigError, match=r"env\.dev\.containers\.web\.command: required"
+    ):
+        validate_container_roles(
+            _role_project({ROLE_WEB: EnvContainerConfig()}, roles=(ROLE_WEB,))
+        )
+    with pytest.raises(ConfigError, match=r"env\.dev\.containers: no deployable roles"):
+        validate_container_roles(
+            _role_project(
+                {
+                    ROLE_WEB: EnvContainerConfig(
+                        command=("web",), deploy_by_default=False
+                    )
+                },
+                roles=(ROLE_WEB,),
+            )
+        )
+
+
+def test_resolve_container_specs_expands_replicas_and_templates() -> None:
+    env = EnvConfig(
+        name=DEV_ENV,
+        container_env_file="custom.env",
+        container_network=NETWORK,
+        container_platform="linux/arm64",
+        container_restart_policy="always",
+        containers={
+            "worker": EnvContainerConfig(
+                command=("worker", "{role}_{instance}", "{project}", "{env}"),
+                publish="0.0.0.0:{host_port}:8080",
+                publish_port_base=8111,
+                replicas=2,
+                labels=("a=1", WATCHTOWER_DISABLE_LABEL, "a=1"),
+            )
+        },
+    )
+    project = DeployConfig(
+        name=IMAGE_NAME,
+        container=ContainerConfig(
+            registry=RegistryConfig(REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME),
+            build=BuildConfig(base_image=BASE_IMAGE),
+            delivery=ContainerDeliveryConfig(),
+            roles=("worker",),
+        ),
+        env=env,
+    )
+    specs = resolve_container_specs(project, "worker")
+    assert len(specs) == 2
+    first, second = specs
+    assert first.name == f"{project.container_name('worker')}-1"
+    assert second.name == f"{project.container_name('worker')}-2"
+    assert first.command == ("worker", "worker_1", IMAGE_NAME, DEV_ENV)
+    assert second.command == ("worker", "worker_2", IMAGE_NAME, DEV_ENV)
+    assert first.publish == "0.0.0.0:8111:8080"
+    assert second.publish == "0.0.0.0:8112:8080"
+    assert first.env_file == "custom.env"
+    assert first.network == NETWORK
+    assert first.platform == "linux/arm64"
+    assert first.restart_policy == "always"
+    assert first.labels == (WATCHTOWER_DISABLE_LABEL, "a=1")
+    with pytest.raises(ConfigError, match="multiple replicas"):
+        resolve_container_spec(project, "worker")
+
+
+def test_resolve_container_specs_single_replica_compatibility() -> None:
+    project = _role_project(
+        {
+            ROLE_WEB: EnvContainerConfig(
+                command=("web", "{role}_{instance}"),
+                publish="0.0.0.0:{host_port}:8080",
+                publish_port_base=8100,
+                labels=("b=2",),
+            )
+        },
+        roles=(ROLE_WEB,),
+    )
+    spec = resolve_container_spec(project, ROLE_WEB)
+    assert spec.name == project.container_name(ROLE_WEB)
+    assert spec.command == ("web", "web_1")
+    assert spec.publish == "0.0.0.0:8100:8080"
+    assert spec.labels == (WATCHTOWER_DISABLE_LABEL, "b=2")
+
+
+def test_resolve_container_specs_single_replica_instance_suffix() -> None:
+    project = _role_project(
+        {
+            "worker": EnvContainerConfig(
+                command=("worker", "worker_{instance}"),
+                replicas=1,
+                instance_suffix=True,
+            )
+        },
+        roles=("worker",),
+    )
+    spec = resolve_container_spec(project, "worker")
+    assert spec.name == f"{project.container_name('worker')}-1"
+    assert spec.command == ("worker", "worker_1")
+
+
+def test_resolve_container_specs_rejects_invalid_replica_settings() -> None:
+    with pytest.raises(ConfigError, match=r"containers\.web\.command: required"):
+        resolve_container_specs(
+            _role_project({ROLE_WEB: EnvContainerConfig()}, roles=(ROLE_WEB,)),
+            ROLE_WEB,
+        )
+    with pytest.raises(ConfigError, match=r"containers\.worker\.replicas"):
+        resolve_container_specs(
+            _role_project(
+                {"worker": EnvContainerConfig(command=("worker",), replicas=0)},
+                roles=("worker",),
+            ),
+            "worker",
+        )
+    with pytest.raises(
+        ConfigError, match=r"containers\.worker\.publish_port_base: required"
+    ):
+        resolve_container_specs(
+            _role_project(
+                {
+                    "worker": EnvContainerConfig(
+                        command=("worker",),
+                        publish="0.0.0.0:{host_port}:8080",
+                    )
+                },
+                roles=("worker",),
+            ),
+            "worker",
+        )
+    with pytest.raises(ConfigError, match=r"containers\.worker\.publish: replicas"):
+        resolve_container_specs(
+            _role_project(
+                {
+                    "worker": EnvContainerConfig(
+                        command=("worker",),
+                        publish="0.0.0.0:8080:8080",
+                        replicas=2,
+                    )
+                },
+                roles=("worker",),
+            ),
+            "worker",
+        )
+    with pytest.raises(ConfigError, match=r"publish_port_base: replica host port"):
+        resolve_container_specs(
+            _role_project(
+                {
+                    "worker": EnvContainerConfig(
+                        command=("worker",),
+                        publish="0.0.0.0:{host_port}:8080",
+                        publish_port_base=65535,
+                        replicas=2,
+                    )
+                },
+                roles=("worker",),
+            ),
+            "worker",
+        )
+    with pytest.raises(ConfigError, match=r"container\.roles: unknown role: worker"):
+        resolve_container_specs(
+            _role_project(
+                {"worker": EnvContainerConfig(command=("worker",))},
+                roles=(ROLE_WEB,),
+            ),
+            "worker",
+        )
 
 
 def test_config_display_rendering_and_unknown_env(tmp_path: Path) -> None:
@@ -2374,6 +2668,68 @@ def test_recreate_env_containers_validates_all_before_stop() -> None:
             names=("first", "missing"),
         )
     assert connection.runs == []
+
+
+def test_pipeline_default_roles_replicas_and_explicit_selection() -> None:
+    env = EnvConfig(
+        name=DEV_ENV,
+        containers={
+            ROLE_WEB: EnvContainerConfig(
+                command=("web",),
+                publish="0.0.0.0:8100:8000",
+            ),
+            "worker": EnvContainerConfig(
+                command=("worker", "worker_{instance}"),
+                publish="0.0.0.0:{host_port}:8080",
+                publish_port_base=8111,
+                replicas=2,
+            ),
+            "manual": EnvContainerConfig(
+                command=("manual",),
+                deploy_by_default=False,
+            ),
+        },
+    )
+    project = DeployConfig(
+        name=IMAGE_NAME,
+        container=ContainerConfig(
+            registry=RegistryConfig(REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME),
+            build=BuildConfig(base_image=BASE_IMAGE),
+            delivery=ContainerDeliveryConfig(mode=DeliveryMode.LOCAL),
+            roles=("worker", "manual", ROLE_WEB, "missing"),
+        ),
+        env=env,
+    )
+    image = ImageRef(REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME, None)
+    executor = SilentExecutor()
+    deploy_env(project, image, executor=executor)
+    run_commands = [
+        str(command)
+        for kind, command in executor.calls
+        if kind == "local" and "docker run" in str(command)
+    ]
+    assert len(run_commands) == 3
+    assert f"--name {project.container_name('worker')}-1" in run_commands[0]
+    assert f"--name {project.container_name('worker')}-2" in run_commands[1]
+    assert f"--name {project.container_name('web')}" in run_commands[2]
+    assert "0.0.0.0:8111:8080" in run_commands[0]
+    assert "0.0.0.0:8112:8080" in run_commands[1]
+    assert "worker_1" in run_commands[0]
+    assert "worker_2" in run_commands[1]
+    explicit_executor = SilentExecutor()
+    recreate_env_containers(
+        project,
+        image,
+        executor=explicit_executor,
+        names=("manual",),
+    )
+    explicit_runs = [
+        str(command)
+        for kind, command in explicit_executor.calls
+        if kind == "local" and "docker run" in str(command)
+    ]
+    assert len(explicit_runs) == 1
+    assert f"--name {project.container_name('manual')}" in explicit_runs[0]
 
 
 def test_pipeline_resolves_environment_delivery_override() -> None:

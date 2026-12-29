@@ -69,8 +69,11 @@ __all__ = [
     "WheelBuildConfigAbc",
     "WheelConfigAbc",
     "WheelDeliveryConfigAbc",
+    "default_deploy_roles",
     "parse_roles",
     "render_command_template",
+    "select_deploy_roles",
+    "validate_container_roles",
 ]
 
 _T = TypeVar("_T")
@@ -593,7 +596,14 @@ class EnvContainerConfigAbc:
     ``env_file``, ``network``, ``platform``, and ``restart_policy`` default to
     ``None`` meaning inherit the environment-level ``container_*`` default; an
     explicit empty string remains an explicit empty value. ``ip`` optionally
-    pins a static IPv4 address on the configured network.
+    pins a static IPv4 address on the configured network. ``replicas`` declares
+    how many deterministic instances the role expands to (``{name}-{env}-{role}``
+    for one replica, suffixed ``-1``..``-N`` for multiple). ``command`` and
+    ``publish`` may use ``{project}``, ``{env}``, ``{role}``, ``{instance}``
+    (1-based), and ``{host_port}`` placeholders; ``{host_port}`` derives from
+    ``publish_port_base + instance - 1``. ``deploy_by_default`` excludes roles
+    that may only be deployed explicitly. ``instance_suffix`` keeps the
+    ``-1`` container name suffix even when ``replicas`` is one.
     """
 
     command: tuple[str, ...] = ()
@@ -609,6 +619,10 @@ class EnvContainerConfigAbc:
     healthcheck_options: str = DEFAULT_HEALTHCHECK_OPTIONS
     restart_policy: str | None = None
     ip: str = ""
+    replicas: int = field(default=1, metadata={"positive": True})
+    deploy_by_default: bool = True
+    publish_port_base: int | None = field(default=None, metadata={"port": True})
+    instance_suffix: bool = False
 
 
 _TContainer = TypeVar("_TContainer", bound=EnvContainerConfigAbc)
@@ -816,6 +830,94 @@ class DeployConfigAbc(Generic[_TEnv]):
         )
 
 
+def _validate_role_list(roles: Sequence[str]) -> tuple[str, ...]:
+    seen: set[str] = set()
+    validated: list[str] = []
+    for role in roles:
+        if not role:
+            raise ConfigError("container.roles: empty role")
+        if role in seen:
+            raise ConfigError(f"container.roles: duplicate role: {role}")
+        seen.add(role)
+        validated.append(role)
+    return tuple(validated)
+
+
+def default_deploy_roles(project: DeployConfigAbc[Any]) -> tuple[str, ...]:
+    """Return ordered default role keys for the selected environment.
+
+    Uses ``project.roles`` order when declared; otherwise falls back to the
+    configured container mapping order. Roles missing from the selected
+    environment and roles whose container has ``deploy_by_default=False`` are
+    omitted. Rejects duplicate or empty declared role names.
+    """
+    roles = (
+        _validate_role_list(project.roles)
+        if project.roles
+        else tuple(project.env.containers)
+    )
+    containers = project.env.containers
+    return tuple(
+        role
+        for role in roles
+        if (container := containers.get(role)) is not None
+        and container.deploy_by_default
+    )
+
+
+def select_deploy_roles(
+    project: DeployConfigAbc[Any],
+    roles: Sequence[str] | None = None,
+) -> tuple[str, ...]:
+    """Select explicit roles or default deployment roles for the environment.
+
+    ``roles=None`` returns :func:`default_deploy_roles`. Explicit roles keep
+    their order, reject empty/duplicate/unknown roles, and must exist in the
+    selected environment; roles with ``deploy_by_default=False`` remain
+    selectable explicitly. When top-level roles are declared, explicit roles
+    must belong to that allowlist.
+    """
+    if roles is None:
+        return default_deploy_roles(project)
+    declared = _validate_role_list(project.roles) if project.roles else ()
+    env = project.env
+    selected: list[str] = []
+    seen: set[str] = set()
+    for role in roles:
+        if not role:
+            raise ConfigError("container.roles: empty role")
+        if role in seen:
+            raise ConfigError(f"container.roles: duplicate role: {role}")
+        seen.add(role)
+        if declared and role not in declared:
+            raise ConfigError(f"container.roles: unknown role: {role}")
+        if role not in env.containers:
+            raise ConfigError(f"env.{env.name}.containers.{role}: required")
+        selected.append(role)
+    return tuple(selected)
+
+
+def validate_container_roles(project: DeployConfigAbc[Any]) -> None:
+    """Validate role and container mapping consistency for the environment.
+
+    Requires a non-empty unique top-level role list, requires every configured
+    container key to belong to that list, requires a non-empty ``command`` for
+    every configured container, and requires at least one default deployable
+    role. Declared roles absent from the selected environment are allowed.
+    """
+    if not project.roles:
+        raise ConfigError("container.roles: required")
+    declared = _validate_role_list(project.roles)
+    env = project.env
+    for role, container in env.containers.items():
+        if role not in declared:
+            raise ConfigError(f"env.{env.name}.containers.{role}: unknown role")
+        if not container.command:
+            raise ConfigError(f"env.{env.name}.containers.{role}.command: required")
+    if not default_deploy_roles(project):
+        raise ConfigError(f"env.{env.name}.containers: no deployable roles")
+
+
 def parse_roles(spec: str, allowed: Sequence[str]) -> tuple[str, ...]:
     """Parse a comma-separated role selection against configured roles.
 
@@ -1011,6 +1113,8 @@ def _validate_scalar(
     if annotation is int:
         if type(value) is not int:
             raise _error(path, "must be an integer")
+        if rules.positive and value <= 0:
+            raise _error(path, "must be a positive integer")
         if rules.non_negative and value < 0:
             raise _error(path, "must be >= 0")
         if rules.port and not (1 <= value <= 65535):

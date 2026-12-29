@@ -31,6 +31,7 @@ from deploy_kit.config import (
     EnvContainerConfigAbc,
     ImageRef,
     PullPolicy,
+    select_deploy_roles,
 )
 from deploy_kit.errors import (
     CommandError,
@@ -70,6 +71,7 @@ __all__ = [
     "remove_local_image_tags",
     "render_run_command",
     "resolve_container_spec",
+    "resolve_container_specs",
     "run_one_shot",
     "stop_containers",
     "stream_image",
@@ -235,43 +237,158 @@ class ContainerSpec:
         _mount_options(self.mounts)
 
 
-def resolve_container_spec(
+_REPLICA_PLACEHOLDER_RE = re.compile(r"\{(project|env|role|instance|host_port)\}")
+
+
+def _render_replica_template(
+    value: str,
+    *,
+    project: str,
+    env: str,
+    role: str,
+    instance: int,
+    publish_port_base: int | None,
+    container_path: str,
+) -> str:
+    values = {
+        "project": project,
+        "env": env,
+        "role": role,
+        "instance": str(instance),
+    }
+    if "{host_port}" in value:
+        if publish_port_base is None:
+            raise ConfigError(
+                f"{container_path}.publish_port_base: required when template uses {{host_port}}"
+            )
+        host_port = publish_port_base + instance - 1
+        if host_port > 65535:
+            raise ConfigError(
+                f"{container_path}.publish_port_base: replica host port exceeds 65535"
+            )
+        values["host_port"] = str(host_port)
+    return _REPLICA_PLACEHOLDER_RE.sub(lambda match: values[match.group(1)], value)
+
+
+def _merged_container_labels(labels: Sequence[str]) -> tuple[str, ...]:
+    merged = [WATCHTOWER_DISABLE_LABEL]
+    for label in labels:
+        if label not in merged:
+            merged.append(label)
+    return tuple(merged)
+
+
+def resolve_container_specs(
     project: DeployConfigAbc[Any],
     role: str,
     *,
     image: str | None = None,
-) -> ContainerSpec:
-    """Resolve one configured role container into a deployment spec.
+) -> tuple[ContainerSpec, ...]:
+    """Resolve all replica specs for one configured role.
 
-    Requires project and environment names and an existing role entry. The
-    container name is ``project.container_name(role)``. ``None`` container
-    fields inherit environment-level ``container_env_file``,
-    ``container_network``, ``container_platform``, and
-    ``container_restart_policy``. Labels include ``WATCHTOWER_DISABLE_LABEL``
-    first and remove duplicates while preserving configured order.
+    Requires project and environment names and an explicitly selectable role
+    entry. ``replicas`` expands to ``{project}-{env}-{role}`` for one replica or
+    indexed names ``-1``..``-N`` for multiple replicas; ``instance_suffix``
+    keeps the ``-1`` suffix for a single replica. ``command`` and ``publish``
+    support ``{project}``, ``{env}``, ``{role}``, ``{instance}``, and
+    ``{host_port}`` placeholders, with ``{host_port}`` requiring
+    ``publish_port_base``. ``None`` container fields inherit environment-level
+    defaults and labels include ``WATCHTOWER_DISABLE_LABEL`` first without
+    duplicates.
     """
     env = project.env
     if not project.name:
         raise ConfigError("name: required")
     if not env.name:
         raise ConfigError("env.name: required")
-    container = env.containers.get(role)
-    if container is None:
-        raise ConfigError(f"env.{env.name}.containers.{role}: required")
-    spec = ContainerSpec.from_config(
-        container,
-        image=project.image_full_name if image is None else image,
-        name=project.container_name(role),
-        env_file=env.container_env_file,
-        network=env.container_network,
-        platform=env.container_platform,
-        restart_policy=env.container_restart_policy,
-    )
-    labels = [WATCHTOWER_DISABLE_LABEL]
-    for label in container.labels:
-        if label not in labels:
-            labels.append(label)
-    return replace(spec, labels=tuple(labels))
+    select_deploy_roles(project, (role,))
+    container = env.containers[role]
+    container_path = f"env.{env.name}.containers.{role}"
+    if not container.command:
+        raise ConfigError(f"{container_path}.command: required")
+    replicas = container.replicas
+    if isinstance(replicas, bool) or not isinstance(replicas, int) or replicas < 1:
+        raise ConfigError(f"{container_path}.replicas: must be a positive integer")
+    base_port = container.publish_port_base
+    if base_port is not None and (
+        isinstance(base_port, bool)
+        or not isinstance(base_port, int)
+        or not 1 <= base_port <= 65535
+    ):
+        raise ConfigError(f"{container_path}.publish_port_base: invalid port")
+    if (
+        replicas > 1
+        and container.publish
+        and "{host_port}" not in container.publish
+        and "{instance}" not in container.publish
+    ):
+        raise ConfigError(
+            f"{container_path}.publish: replicas require {{host_port}} or {{instance}}"
+        )
+    resolved_image = project.image_full_name if image is None else image
+    base_name = project.container_name(role)
+    use_instance_suffix = replicas > 1 or container.instance_suffix
+    specs: list[ContainerSpec] = []
+    for instance in range(1, replicas + 1):
+        spec_name = f"{base_name}-{instance}" if use_instance_suffix else base_name
+        command = tuple(
+            _render_replica_template(
+                token,
+                project=project.name,
+                env=env.name,
+                role=role,
+                instance=instance,
+                publish_port_base=base_port,
+                container_path=container_path,
+            )
+            for token in container.command
+        )
+        publish = _render_replica_template(
+            container.publish,
+            project=project.name,
+            env=env.name,
+            role=role,
+            instance=instance,
+            publish_port_base=base_port,
+            container_path=container_path,
+        )
+        spec = ContainerSpec.from_config(
+            container,
+            image=resolved_image,
+            name=spec_name,
+            env_file=env.container_env_file,
+            network=env.container_network,
+            platform=env.container_platform,
+            restart_policy=env.container_restart_policy,
+        )
+        specs.append(
+            replace(
+                spec,
+                command=command,
+                publish=publish,
+                labels=_merged_container_labels(container.labels),
+            )
+        )
+    return tuple(specs)
+
+
+def resolve_container_spec(
+    project: DeployConfigAbc[Any],
+    role: str,
+    *,
+    image: str | None = None,
+) -> ContainerSpec:
+    """Resolve one configured role container into a single deployment spec.
+
+    Raises ``ConfigError`` when the role expands to multiple replicas; use
+    :func:`resolve_container_specs` for multi-replica roles.
+    """
+    specs = resolve_container_specs(project, role, image=image)
+    if len(specs) != 1:
+        raise ConfigError(
+            f"env.{project.env.name}.containers.{role}.replicas: multiple replicas; use resolve_container_specs"
+        )
+    return specs[0]
 
 
 def _has_control(value: str) -> bool:

@@ -111,10 +111,34 @@ untagged_env = "prd"
 
 Top-level `[container] roles` declares the project-wide ordered allowlist of deployable container roles. Roles are environment-independent; the plural `[env.<env>.containers.<role>]` tables map those roles to container definitions. `DeployConfigAbc.roles` returns the configured tuple, and `parse_roles(spec, allowed)` parses comma-separated CLI selections: an empty or whitespace-only spec selects every allowed role in order, entries are stripped and empty segments are ignored, and unknown roles or an empty configured list raise `ConfigError`.
 
+Role selection helpers:
+
+- `default_deploy_roles(project)` returns declared role keys in order, omitting roles not configured in the selected environment and containers with `deploy_by_default = false`; when top-level roles are empty it falls back to configured container mapping order.
+- `select_deploy_roles(project, roles=None)` returns default roles for `None`; explicit roles preserve order, reject empty/duplicate roles, must exist in the selected environment, must belong to top-level roles when declared, and may include `deploy_by_default = false` roles.
+- `validate_container_roles(project)` checks a non-empty unique role list, container keys belonging to declared roles, non-empty container `command`, and at least one default deployable role.
+
+Role containers support replica expansion and default-deploy flags:
+
 ```toml
 [container]
-roles = ["web", "tasks", "scheduler"]
+roles = ["web", "ws_device_agent", "mock_tob_zkzc"]
+
+[env.base.containers.web]
+command = ["web"]
+publish = "0.0.0.0:8100:8000"
+
+[env.base.containers.ws_device_agent]
+replicas = 2
+command = ["ws_device_agent", "ws_device_agent_{instance}"]
+publish = "0.0.0.0:{host_port}:8080"
+publish_port_base = 8111
+
+[env.base.containers.mock_tob_zkzc]
+command = ["mock_tob_zkzc"]
+deploy_by_default = false
 ```
+
+`replicas` defaults to `1`. One replica keeps the deterministic name `{project}-{env}-{role}` unless `instance_suffix = true`, which keeps the `-1` suffix; multiple replicas use `{project}-{env}-{role}-1` through `-N`. `command` and `publish` support `{project}`, `{env}`, `{role}`, `{instance}` (1-based), and `{host_port}` placeholders; `{host_port}` uses `publish_port_base + instance - 1`, and non-empty `publish` with multiple replicas must contain `{host_port}` or `{instance}`. `deploy_by_default` defaults to `true`.
 
 ## Environment and delivery settings
 
@@ -152,7 +176,7 @@ target = "/etc/app.toml"
 read_only = true
 ```
 
-`workpath` and `backups_dir_name` feed path helpers and backup directory calculations. `container_network` defaults to Docker's built-in `bridge` network; configure a custom network explicitly in `deploy.toml`. `containers.<role>` is keyed by role; the deployment container name is always `{project}-{env}-{role}` and `name` is not a container config field. `containers.<role>` fields `env_file`, `network`, `platform`, and `restart_policy` inherit `[env.<env>]` `container_env_file`, `container_network`, `container_platform`, and `container_restart_policy` when omitted or `None`; explicit empty strings remain empty. `containers.<role>.mounts` declares structured bind mounts with `source`, `target`, and `read_only`; `containers.<role>.ip` optionally pins a static IPv4 address on the configured container network.
+`workpath` and `backups_dir_name` feed path helpers and backup directory calculations. `container_network` defaults to Docker's built-in `bridge` network; configure a custom network explicitly in `deploy.toml`. `containers.<role>` is keyed by role; the deployment container name is `{project}-{env}-{role}` for one replica and `{project}-{env}-{role}-1`..`-N` for multiple replicas, and `name` is not a container config field. `containers.<role>` fields `env_file`, `network`, `platform`, and `restart_policy` inherit `[env.<env>]` `container_env_file`, `container_network`, `container_platform`, and `container_restart_policy` when omitted or `None`; explicit empty strings remain empty. `containers.<role>.mounts` declares structured bind mounts with `source`, `target`, and `read_only`; `containers.<role>.ip` optionally pins a static IPv4 address on the configured container network; `replicas`, `deploy_by_default`, `publish_port_base`, and `command`/`publish` instance placeholders are described under Container roles.
 
 Delivery defaults come from top-level `[container.delivery]`. The singular `[env.<env>.container.delivery]` table supplies field-level overrides, resolved by `DeployConfigAbc.delivery`; fields omitted or set to `None` inherit from the top-level table. It is distinct from the plural `containers` role mapping. `[env.base.container.delivery]` participates in environment inheritance through the regular `env.base` deep merge, so precedence is top-level defaults < `env.base` overrides < selected environment overrides. `mode` selects normal registry delivery, direct image streaming, or local-only operations. `restart_command` is a project-owned command template; when set, pipeline execution uses it instead of automatic container recreation.
 

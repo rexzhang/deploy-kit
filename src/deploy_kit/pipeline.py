@@ -16,6 +16,7 @@ from deploy_kit.config import (
     DeployConfigAbc,
     EnvConfigAbc,
     render_command_template,
+    select_deploy_roles,
 )
 from deploy_kit.docker import (
     ContainerSpec,
@@ -25,7 +26,7 @@ from deploy_kit.docker import (
     push_image,
     recreate_container,
     render_run_command,
-    resolve_container_spec,
+    resolve_container_specs,
     stream_image,
 )
 from deploy_kit.errors import ConfigError
@@ -123,12 +124,13 @@ def build_env(
 def _validated_container_specs(
     project: DeployConfigAbc[Any],
     image: ImageRef,
-    container_names: Sequence[str],
+    selected_roles: Sequence[str],
 ) -> tuple[ContainerSpec, ...]:
     config = project.env
     specs = tuple(
-        resolve_container_spec(project, name, image=image.full_name())
-        for name in container_names
+        spec
+        for role in selected_roles
+        for spec in resolve_container_specs(project, role, image=image.full_name())
     )
     for spec in specs:
         render_run_command(spec, workdir=config.workpath or None)
@@ -143,19 +145,22 @@ def recreate_env_containers(
     conn: SshSession | None = None,
     names: Sequence[str] | None = None,
 ) -> None:
-    """Recreate selected configured containers for an environment.
+    """Recreate selected configured role containers for an environment.
 
-    Defaults to all configured containers. Resolves delivery from
-    ``project.delivery``, requires a connection for non-local delivery, verifies
-    selected names exist, and renders/validates every spec before the first
-    stop. Containers are recreated sequentially through ``recreate_container``.
+    Defaults to :func:`deploy_kit.config.default_deploy_roles` (declared role
+    order filtered by configured containers and ``deploy_by_default``).
+    Explicit ``names`` are role keys and may select ``deploy_by_default=False``
+    roles but must exist in the selected environment. Resolves delivery from
+    ``project.delivery``, requires a connection for non-local delivery, expands
+    replicas, and renders/validates every spec before the first stop.
+    Containers are recreated sequentially through ``recreate_container``.
     """
     config = project.env
-    selected_names = list(names) if names is not None else list(config.containers)
+    selected_roles = select_deploy_roles(project, names)
     behaviour = _delivery_behaviour(project.delivery)
     if not behaviour.is_local and conn is None:
         raise ConfigError("delivery: SSH connection is required for remote containers")
-    specs = _validated_container_specs(project, image, selected_names)
+    specs = _validated_container_specs(project, image, selected_roles)
     for spec in specs:
         recreate_container(
             None if behaviour.is_local else conn,
@@ -189,9 +194,10 @@ def _build_env_plan(
     delivery = project.delivery
     behaviour = _delivery_behaviour(delivery)
     pull = behaviour.pull and delivery.remote_pull
+    selected_roles = select_deploy_roles(project)
     specs = (
-        _validated_container_specs(project, image, list(config.containers))
-        if config.containers
+        _validated_container_specs(project, image, selected_roles)
+        if selected_roles
         else ()
     )
     restart_command = (
