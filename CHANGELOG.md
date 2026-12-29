@@ -3,6 +3,9 @@
 ## Next
 
 - Breaking change:
+  - refactor(config)!: replace container_name and instance_suffix with name templates
+    - Add DEFAULT_CONTAINER_NAME_TEMPLATE, DEFAULT_REPLICA_CONTAINER_NAME_TEMPLATE, EnvContainerConfigAbc.name_template, and DeployConfigAbc.container_names; remove DeployConfigAbc.container_name and EnvContainerConfigAbc.instance_suffix
+    - Validate template syntax, multi-replica {instance} requirement, Docker name characters, and cross-role uniqueness during validation and pipeline spec resolution; {container:<role>} requires a single resolved container
   - refactor(config)!: validate configuration during from_toml
     - Call DeployConfigAbc.validate after mapping; base validate enforces project name and role topology for container configurations and validates environment workpath, so overrides must call super().validate instead of overriding from_toml
   - refactor(config)!: follow role list and deploy flags in default container selection
@@ -25,6 +28,8 @@
   - refactor(config)!: replace bind_mounts with structured ContainerMount config
     - Add ContainerMount(source, target, read_only=False) and mounts fields on EnvContainerConfigAbc and ContainerSpec, render :ro, and pass mounts through from_config; existing bind_mounts callers must use mounts=(ContainerMount(...),)
 - Features:
+  - feat(config): add per-role container name templates and default templates
+    - Export single- and multi-replica default name templates and allow env.<env>.containers.<role>.name_template overrides with project/env/role/instance placeholders
   - feat(pipeline): add remote file preflight helpers and deploy_env option
     - Add required_remote_files and preflight_remote_files deriving env file and mount source checks from default role specs; add preflight_files to deploy_env with connection cleanup on failure
   - feat(config): add configuration validation hook and path helpers

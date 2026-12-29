@@ -37,12 +37,12 @@ Validation failures use `ConfigError` containing a key path and a fixed reason. 
 
 ## Configuration hierarchy
 
-- `DeployConfigAbc`: top-level `env`, `name`, and `container`. Provides derived properties `wheel`, `registry`, `delivery`, `roles`, `image_ref`, `image_full_name`, and `ssh_target`, `container_name(role)`, `deployment_context_for(application_containers=())`, and the post-load `validate()` hook.
+- `DeployConfigAbc`: top-level `env`, `name`, and `container`. Provides derived properties `wheel`, `registry`, `delivery`, `roles`, `image_ref`, `image_full_name`, and `ssh_target`, `container_names(role)`, `deployment_context_for(application_containers=())`, and the post-load `validate()` hook.
 - `ContainerConfigAbc`: top-level `registry`, `build`, `delivery`, and `roles`.
 - `RegistryConfigAbc`: `host`, `namespace`, `image`, `untagged_env` (default `"prd"`). `require_components()` reports missing components.
 - `BuildConfigAbc`: base image, platform, build args, pull/inspect/prune policy, and pre-build commands.
 - `EnvConfigAbc`: environment name, SSH settings, `workpath`, container defaults, container delivery overrides, backup paths, nested PostgreSQL/ClickHouse/systemd configuration, container mapping, wheel configuration, post-deploy commands, optional registry override.
-- `EnvContainerConfigAbc`: one role container definition: command, publish, env file, env vars, labels, volumes, mounts, network, platform, healthcheck, restart policy, IP. `env_file`, `network`, `platform`, and `restart_policy` use `None` to inherit the environment-level `container_*` defaults; explicit empty strings remain empty. The mapping key is the role and the container name is derived from `DeployConfigAbc.container_name(role)`; a `name` key is rejected.
+- `EnvContainerConfigAbc`: one role container definition: command, publish, env file, env vars, labels, volumes, mounts, network, platform, healthcheck, restart policy, IP, replicas, and `name_template`. `env_file`, `network`, `platform`, and `restart_policy` use `None` to inherit the environment-level `container_*` defaults; explicit empty strings remain empty. The mapping key is the role and container names come from `DeployConfigAbc.container_names(role)`; a `name` key is rejected.
 - `EnvSshConfigAbc`: host, port, user, known hosts, jump host, client keys, passwords/passphrase fields, `use_sudo`, and `load_ssh_config`.
 - `ContainerDeliveryConfigAbc`: effective delivery mode, compressor, remote load command, remote pull platform, restart command.
 - `ContainerDeliveryOverrideConfigAbc`: field-level environment delivery overrides; `None` inherits the top-level value.
@@ -143,7 +143,7 @@ command = ["mock_tob_zkzc"]
 deploy_by_default = false
 ```
 
-`replicas` defaults to `1`. One replica keeps the deterministic name `{project}-{env}-{role}` unless `instance_suffix = true`, which keeps the `-1` suffix; multiple replicas use `{project}-{env}-{role}-1` through `-N`. `command` and `publish` support `{project}`, `{env}`, `{role}`, `{instance}` (1-based), and `{host_port}` placeholders; `{host_port}` uses `publish_port_base + instance - 1`, and non-empty `publish` with multiple replicas must contain `{host_port}` or `{instance}`. `deploy_by_default` defaults to `true`.
+`replicas` defaults to `1`. Container names are rendered from `name_template`; an empty template selects `DEFAULT_CONTAINER_NAME_TEMPLATE` (`{project}-{env}-{role}`) for one replica or `DEFAULT_REPLICA_CONTAINER_NAME_TEMPLATE` (`{project}-{env}-{role}-{instance}`) for multiple replicas, so ordinary roles do not declare a template. Explicit templates accept only `{project}`, `{env}`, `{role}`, and `{instance}` (1-based); templates for multiple replicas must contain `{instance}`, and rendered names must match the Docker safe-name subset and be unique across configured containers. `command` and `publish` support `{project}`, `{env}`, `{role}`, `{instance}` (1-based), and `{host_port}` placeholders; `{host_port}` uses `publish_port_base + instance - 1`, and non-empty `publish` with multiple replicas must contain `{host_port}` or `{instance}`. `deploy_by_default` defaults to `true`.
 
 ## Environment and delivery settings
 
@@ -221,15 +221,15 @@ Wheel settings belong only to the selected environment: `[env.<env>.wheel].depen
 - `image_ref` constructs the image reference for the selected environment.
 - `image_full_name` returns `image_ref.full_name()`.
 - `ssh_target` returns `env.to_ssh_target()`, raising `ConfigError` when no SSH host is configured.
-- `container_name(role)` returns the deterministic name `{name}-{env.name}-{role}`.
+- `container_names(role)` returns the resolved replica names for the role in order, honoring `name_template` or the default templates and validating role selection, replicas, template syntax, Docker name characters, and uniqueness. `DeploymentContext.container_name` remains a deterministic helper for synthetic one-shot containers (`psql`, `backup`, `restore`) and does not read role templates.
 - `deployment_context_for(application_containers=())` builds `DeploymentContext`, which separates runtime identity from database configuration: application name, environment name, workpath, network, env file, application containers, backup path settings, and the `backup_host_path` property.
 
 Derived properties validate lazily when accessed. Use properties for zero-argument derived values and methods for parameterized behavior. Keep effective configuration fields non-Optional when they have a cross-project default; project-required fields supplied by `deploy.toml` may use empty string, empty tuple, or `None` sentinels with `ConfigError` validation. Override configuration classes such as `ContainerDeliveryOverrideConfigAbc` deliberately use `None` to mean inherit from the top-level default.
 
 ## Command templates
 
-`render_command_template()` safely expands project command templates. Supported placeholders are `{project}`, `{env}`, `{workpath}`, `{image}`, and `{container:<role>}`; the container placeholder expands to `{project}-{env}-{role}`. Values are shell-quoted by the kit; `${environment_variable}` and other shell parameter expansions are left intact. Unknown placeholders or unknown container roles raise `ConfigError`. Prefer templates for restart and post-deploy commands instead of manually concatenating shell fragments.
+`render_command_template()` safely expands project command templates. Supported placeholders are `{project}`, `{env}`, `{workpath}`, `{image}`, and `{container:<role>}`; the container placeholder expands through that role's resolved container name template and requires the role to resolve to exactly one container (multi-replica roles raise `ConfigError`). Values are shell-quoted by the kit; `${environment_variable}` and other shell parameter expansions are left intact. Unknown placeholders, unknown container roles, or multi-container role references raise `ConfigError`. Prefer templates for restart and post-deploy commands instead of manually concatenating shell fragments.
 
 ## Shared constants
 
-`config` exports `DEFAULT_BASE_IMAGE`, `DEFAULT_PG_IMAGE`, `DEFAULT_CONTAINER_ENV_FILE`, `DEFAULT_CONTAINER_NETWORK`, `DEFAULT_CONTAINER_PLATFORM`, `DEFAULT_CONTAINER_RESTART_POLICY`, and `DEFAULT_HEALTHCHECK_OPTIONS`. `docker` exports `DOCKER_PULL_CMD`, `DOCKER_BUILD_CMD`, `WATCHTOWER_DISABLE_LABEL`, `DOCKER_PS_JSON`, `DOCKER_STATS_JSON`, and `HOST_STATS_CMD`. Consumer projects import these values rather than restating them.
+`config` exports `DEFAULT_BASE_IMAGE`, `DEFAULT_PG_IMAGE`, `DEFAULT_CONTAINER_ENV_FILE`, `DEFAULT_CONTAINER_NETWORK`, `DEFAULT_CONTAINER_PLATFORM`, `DEFAULT_CONTAINER_RESTART_POLICY`, `DEFAULT_CONTAINER_NAME_TEMPLATE`, `DEFAULT_REPLICA_CONTAINER_NAME_TEMPLATE`, `validate_container_name`, and `DEFAULT_HEALTHCHECK_OPTIONS`. `docker` exports `DOCKER_PULL_CMD`, `DOCKER_BUILD_CMD`, `WATCHTOWER_DISABLE_LABEL`, `DOCKER_PS_JSON`, `DOCKER_STATS_JSON`, and `HOST_STATS_CMD`. Consumer projects import these values rather than restating them.

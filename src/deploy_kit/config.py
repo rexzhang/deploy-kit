@@ -46,11 +46,13 @@ __all__ = [
     "Compressor",
     "DEFAULT_BASE_IMAGE",
     "DEFAULT_CONTAINER_ENV_FILE",
+    "DEFAULT_CONTAINER_NAME_TEMPLATE",
     "DEFAULT_CONTAINER_NETWORK",
     "DEFAULT_CONTAINER_PLATFORM",
     "DEFAULT_CONTAINER_RESTART_POLICY",
     "DEFAULT_HEALTHCHECK_OPTIONS",
     "DEFAULT_PG_IMAGE",
+    "DEFAULT_REPLICA_CONTAINER_NAME_TEMPLATE",
     "ContainerConfigAbc",
     "ContainerDeliveryConfigAbc",
     "ContainerDeliveryOverrideConfigAbc",
@@ -78,6 +80,7 @@ __all__ = [
     "render_command_template",
     "require_absolute_path",
     "select_deploy_roles",
+    "validate_container_name",
     "validate_container_roles",
 ]
 
@@ -91,7 +94,21 @@ DEFAULT_CONTAINER_ENV_FILE = "container.env"
 DEFAULT_CONTAINER_NETWORK = "bridge"
 DEFAULT_CONTAINER_PLATFORM = "linux/amd64"
 DEFAULT_CONTAINER_RESTART_POLICY = "unless-stopped"
+DEFAULT_CONTAINER_NAME_TEMPLATE = "{project}-{env}-{role}"
+DEFAULT_REPLICA_CONTAINER_NAME_TEMPLATE = "{project}-{env}-{role}-{instance}"
+_CONTAINER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _TEnum = TypeVar("_TEnum", bound=StrEnum)
+
+
+def validate_container_name(name: str) -> str:
+    """Validate one Docker container name against the kit's safe name subset.
+
+    Requires a non-empty string matching ``^[A-Za-z0-9][A-Za-z0-9_.-]*$``.
+    Returns the validated name or raises ``ValidationError``.
+    """
+    if not isinstance(name, str) or not _CONTAINER_NAME_RE.fullmatch(name):
+        raise ValidationError("invalid container name")
+    return name
 
 
 def require_absolute_path(value: str, field_path: str) -> str:
@@ -607,21 +624,25 @@ class ContainerMount:
 class EnvContainerConfigAbc:
     """One role container definition under ``env.<env>.containers.<role>``.
 
-    The mapping key is the role and ``DeployConfigAbc.container_name(role)``
-    supplies the deployment container name. Command is an argv tuple;
+    The mapping key is the role and ``DeployConfigAbc.container_names(role)``
+    supplies the deployment container names. Command is an argv tuple;
     environment variables are ordered key/value pairs; labels and volumes are
     Docker strings; ``mounts`` are structured ``ContainerMount`` entries.
     ``env_file``, ``network``, ``platform``, and ``restart_policy`` default to
     ``None`` meaning inherit the environment-level ``container_*`` default; an
     explicit empty string remains an explicit empty value. ``ip`` optionally
     pins a static IPv4 address on the configured network. ``replicas`` declares
-    how many deterministic instances the role expands to (``{name}-{env}-{role}``
-    for one replica, suffixed ``-1``..``-N`` for multiple). ``command`` and
-    ``publish`` may use ``{project}``, ``{env}``, ``{role}``, ``{instance}``
-    (1-based), and ``{host_port}`` placeholders; ``{host_port}`` derives from
+    how many deterministic instances the role expands to. ``name_template``
+    overrides the default container name templates
+    (``DEFAULT_CONTAINER_NAME_TEMPLATE`` for one replica and
+    ``DEFAULT_REPLICA_CONTAINER_NAME_TEMPLATE`` for multiple replicas); an
+    empty string selects the matching default template. Templates accept only
+    ``{project}``, ``{env}``, ``{role}``, and ``{instance}`` (1-based); multi
+    replica templates must contain ``{instance}``. ``command`` and ``publish``
+    may use ``{project}``, ``{env}``, ``{role}``, ``{instance}``, and
+    ``{host_port}`` placeholders; ``{host_port}`` derives from
     ``publish_port_base + instance - 1``. ``deploy_by_default`` excludes roles
-    that may only be deployed explicitly. ``instance_suffix`` keeps the
-    ``-1`` container name suffix even when ``replicas`` is one.
+    that may only be deployed explicitly.
     """
 
     command: tuple[str, ...] = ()
@@ -640,10 +661,115 @@ class EnvContainerConfigAbc:
     replicas: int = field(default=1, metadata={"positive": True})
     deploy_by_default: bool = True
     publish_port_base: int | None = field(default=None, metadata={"port": True})
-    instance_suffix: bool = False
+    name_template: str = ""
 
 
 _TContainer = TypeVar("_TContainer", bound=EnvContainerConfigAbc)
+
+_NAME_TEMPLATE_PLACEHOLDERS = frozenset({"project", "env", "role", "instance"})
+
+
+def _parse_container_name_template(
+    template: str, field_path: str
+) -> tuple[tuple[bool, str], ...]:
+    parts: list[tuple[bool, str]] = []
+    literal: list[str] = []
+    index = 0
+    while index < len(template):
+        char = template[index]
+        if char == "}":
+            raise ConfigError(f"{field_path}: invalid placeholder syntax")
+        if char != "{":
+            literal.append(char)
+            index += 1
+            continue
+        end = template.find("}", index + 1)
+        if end < 0:
+            raise ConfigError(f"{field_path}: invalid placeholder syntax")
+        token = template[index + 1 : end]
+        if "{" in token:
+            raise ConfigError(f"{field_path}: invalid placeholder syntax")
+        if token not in _NAME_TEMPLATE_PLACEHOLDERS:
+            raise ConfigError(f"{field_path}: unknown placeholder: {{{token}}}")
+        if literal:
+            parts.append((False, "".join(literal)))
+            literal = []
+        parts.append((True, token))
+        index = end + 1
+    if literal:
+        parts.append((False, "".join(literal)))
+    return tuple(parts)
+
+
+def _render_container_name_template(
+    parts: tuple[tuple[bool, str], ...],
+    *,
+    project: str,
+    env: str,
+    role: str,
+    instance: int,
+) -> str:
+    values = {
+        "project": project,
+        "env": env,
+        "role": role,
+        "instance": str(instance),
+    }
+    return "".join(
+        values[text] if is_placeholder else text for is_placeholder, text in parts
+    )
+
+
+def _resolve_container_names(
+    container: EnvContainerConfigAbc,
+    *,
+    project: str,
+    env: str,
+    role: str,
+    container_path: str,
+) -> tuple[str, ...]:
+    if not project:
+        raise ConfigError("name: required")
+    if not env:
+        raise ConfigError("env.name: required")
+    replicas = container.replicas
+    if isinstance(replicas, bool) or not isinstance(replicas, int) or replicas < 1:
+        raise ConfigError(f"{container_path}.replicas: must be a positive integer")
+    template = container.name_template
+    if not template:
+        template = (
+            DEFAULT_REPLICA_CONTAINER_NAME_TEMPLATE
+            if replicas > 1
+            else DEFAULT_CONTAINER_NAME_TEMPLATE
+        )
+    template_path = f"{container_path}.name_template"
+    parts = _parse_container_name_template(template, template_path)
+    has_instance = any(
+        is_placeholder and text == "instance" for is_placeholder, text in parts
+    )
+    if replicas > 1 and not has_instance:
+        raise ConfigError(f"{template_path}: replicas require {{instance}}")
+    names: list[str] = []
+    seen: set[str] = set()
+    for instance in range(1, replicas + 1):
+        name = _render_container_name_template(
+            parts,
+            project=project,
+            env=env,
+            role=role,
+            instance=instance,
+        )
+        try:
+            validate_container_name(name)
+        except ValidationError:
+            raise ConfigError(f"{template_path}: invalid container name") from None
+        if name in seen:
+            raise ConfigError(
+                f"{template_path}: duplicate container name for instance {instance}"
+            )
+        seen.add(name)
+        names.append(name)
+    return tuple(names)
 
 
 @dataclass(frozen=True, slots=True)
@@ -857,9 +983,22 @@ class DeployConfigAbc(Generic[_TEnv]):
             raise ConfigError(f"env.{self.env.name}.ssh.host: required")
         return target
 
-    def container_name(self, role: str) -> str:
-        """Return ``{name}-{env.name}-{role}`` for deployment containers."""
-        return _deployment_container_name(self.name, self.env.name, role)
+    def container_names(self, role: str) -> tuple[str, ...]:
+        """Return resolved container names for all replicas of ``role``.
+
+        Uses the role's ``name_template`` or the matching default template and
+        returns names in replica order. Validates role selection, replica
+        count, template syntax, and Docker name characters.
+        """
+        select_deploy_roles(self, (role,))
+        container = self.env.containers[role]
+        return _resolve_container_names(
+            container,
+            project=self.name,
+            env=self.env.name,
+            role=role,
+            container_path=f"env.{self.env.name}.containers.{role}",
+        )
 
     def deployment_context_for(
         self, application_containers: Sequence[str] = ()
@@ -955,8 +1094,9 @@ def validate_container_roles(project: DeployConfigAbc[Any]) -> None:
 
     Requires a non-empty unique top-level role list, requires every configured
     container key to belong to that list, requires a non-empty ``command`` for
-    every configured container, and requires at least one default deployable
-    role. Declared roles absent from the selected environment are allowed.
+    every configured container, requires at least one default deployable role,
+    and validates resolved container name templates without cross-role
+    duplicates. Declared roles absent from the selected environment are allowed.
     """
     if not project.roles:
         raise ConfigError("container.roles: required")
@@ -969,6 +1109,24 @@ def validate_container_roles(project: DeployConfigAbc[Any]) -> None:
             raise ConfigError(f"env.{env.name}.containers.{role}.command: required")
     if not default_deploy_roles(project):
         raise ConfigError(f"env.{env.name}.containers: no deployable roles")
+    used: dict[str, str] = {}
+    for role, container in env.containers.items():
+        names = _resolve_container_names(
+            container,
+            project=project.name,
+            env=env.name,
+            role=role,
+            container_path=f"env.{env.name}.containers.{role}",
+        )
+        for name in names:
+            existing_role = used.get(name)
+            if existing_role is not None:
+                raise ConfigError(
+                    f"env.{env.name}.containers.{role}.name_template: "
+                    f"duplicate container name: {name} "
+                    f"(already used by role {existing_role})"
+                )
+            used[name] = role
 
 
 def parse_roles(spec: str, allowed: Sequence[str]) -> tuple[str, ...]:
@@ -1352,8 +1510,10 @@ def render_command_template(
     Supports ``{project}``, ``{env}``, ``{image}``, ``{workpath}``, and
     ``{container:<name>}``. Values are shell-quoted or path-expanded by
     deploy-kit; shell parameter expansions such as ``${HOME}`` are preserved
-    verbatim. Unknown placeholders and unknown container references raise
-    ``ConfigError``.
+    verbatim. ``{container:<name>}`` resolves through the role's container
+    name template and requires a role that resolves to exactly one container.
+    Unknown placeholders, unknown container references, and multi-container
+    roles raise ``ConfigError``.
     """
     result: list[str] = []
     index = 0
@@ -1386,7 +1546,18 @@ def render_command_template(
                 raise ConfigError(
                     f"template.container:{name}: unknown container reference"
                 )
-            result.append(shlex.quote(_deployment_container_name(project, env, name)))
+            names = _resolve_container_names(
+                containers[name],
+                project=project,
+                env=env,
+                role=name,
+                container_path=f"env.{env}.containers.{name}",
+            )
+            if len(names) != 1:
+                raise ConfigError(
+                    f"template.container:{name}: role resolves to multiple containers"
+                )
+            result.append(shlex.quote(names[0]))
         else:
             raise ConfigError(f"template.{token}: unknown placeholder")
         index = match.end()

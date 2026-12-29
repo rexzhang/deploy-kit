@@ -32,6 +32,7 @@ from deploy_kit.config import (
     ImageRef,
     PullPolicy,
     select_deploy_roles,
+    validate_container_name,
 )
 from deploy_kit.errors import (
     CommandError,
@@ -287,14 +288,13 @@ def resolve_container_specs(
     """Resolve all replica specs for one configured role.
 
     Requires project and environment names and an explicitly selectable role
-    entry. ``replicas`` expands to ``{project}-{env}-{role}`` for one replica or
-    indexed names ``-1``..``-N`` for multiple replicas; ``instance_suffix``
-    keeps the ``-1`` suffix for a single replica. ``command`` and ``publish``
-    support ``{project}``, ``{env}``, ``{role}``, ``{instance}``, and
-    ``{host_port}`` placeholders, with ``{host_port}`` requiring
-    ``publish_port_base``. ``None`` container fields inherit environment-level
-    defaults and labels include ``WATCHTOWER_DISABLE_LABEL`` first without
-    duplicates.
+    entry. Names come from :meth:`DeployConfigAbc.container_names`, honoring
+    ``name_template`` and the default single/multi replica templates.
+    ``command`` and ``publish`` support ``{project}``, ``{env}``, ``{role}``,
+    ``{instance}``, and ``{host_port}`` placeholders, with ``{host_port}``
+    requiring ``publish_port_base``. ``None`` container fields inherit
+    environment-level defaults and labels include ``WATCHTOWER_DISABLE_LABEL``
+    first without duplicates.
     """
     env = project.env
     if not project.name:
@@ -326,11 +326,9 @@ def resolve_container_specs(
             f"{container_path}.publish: replicas require {{host_port}} or {{instance}}"
         )
     resolved_image = project.image_full_name if image is None else image
-    base_name = project.container_name(role)
-    use_instance_suffix = replicas > 1 or container.instance_suffix
+    spec_names = project.container_names(role)
     specs: list[ContainerSpec] = []
-    for instance in range(1, replicas + 1):
-        spec_name = f"{base_name}-{instance}" if use_instance_suffix else base_name
+    for instance, spec_name in enumerate(spec_names, start=1):
         command = tuple(
             _render_replica_template(
                 token,
@@ -533,9 +531,6 @@ def run_one_shot(
     )
 
 
-_CONTAINER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
-
-
 def logs_command(
     container: str,
     *,
@@ -550,8 +545,7 @@ def logs_command(
     filter; ``tail`` adds a positive line limit. Stderr is always merged via
     ``2>&1``, and all values are shell-quoted.
     """
-    if not isinstance(container, str) or not _CONTAINER_NAME_RE.fullmatch(container):
-        raise ValidationError("invalid container name")
+    validate_container_name(container)
     for value in (since, grep):
         if not isinstance(value, str) or _has_control(value):
             raise ValidationError("invalid logs option")

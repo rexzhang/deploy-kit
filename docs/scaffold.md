@@ -117,6 +117,8 @@ known_hosts = "~/.ssh/known_hosts"
 
 [env.dev.containers.app]
 command = ["/usr/local/bin/start-app"]
+# Optional per-role override; defaults come from the kit name templates:
+# name_template = "{project}-{role}"
 
 [env.prd]
 workpath = "/srv/example-app/prd"
@@ -130,7 +132,7 @@ known_hosts = "~/.ssh/known_hosts"
 command = ["/usr/local/bin/start-app"]
 ```
 
-Environment names, hosts, paths, and image references above are placeholders. `[container] roles` declares the ordered role allowlist used by the CLI, with container definitions under `[env.<env>.containers.<role>]`; parse `--roles` selections with `deploy_kit.config.parse_roles`. Values that may vary by project, environment, or operator belong in `deploy.toml`; consumer config subclasses keep empty sentinel defaults and validate required values with `ConfigError` key paths. Keep orchestration, SQL, safety policies, and application command/protocol contracts in code. `deploy-kit` validates configuration keys and types but does not store real credentials for the project.
+Environment names, hosts, paths, and image references above are placeholders. `[container] roles` declares the ordered role allowlist used by the CLI, with container definitions under `[env.<env>.containers.<role>]`; parse `--roles` selections with `deploy_kit.config.parse_roles`. Container names default to the kit's single- and multi-replica templates; set `name_template` on a role only when overriding them. Values that may vary by project, environment, or operator belong in `deploy.toml`; consumer config subclasses keep empty sentinel defaults and validate required values with `ConfigError` key paths. Keep orchestration, SQL, safety policies, and application command/protocol contracts in code. `deploy-kit` validates configuration keys and types but does not store real credentials for the project.
 
 ## Module entry point and runtime
 
@@ -250,7 +252,7 @@ def logs_command_for(
     grep: str = "",
     tail: int | None = None,
 ) -> str:
-    container = cfg.container_name(role)
+    container = cfg.container_names(role)[0]
     return logs_command(container, since=since, grep=grep, tail=tail)
 
 

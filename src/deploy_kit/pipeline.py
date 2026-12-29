@@ -204,14 +204,22 @@ def _validated_container_specs(
     selected_roles: Sequence[str],
 ) -> tuple[ContainerSpec, ...]:
     config = project.env
-    specs = tuple(
-        spec
-        for role in selected_roles
-        for spec in resolve_container_specs(project, role, image=image.full_name())
-    )
+    specs: list[ContainerSpec] = []
+    seen: dict[str, str] = {}
+    for role in selected_roles:
+        for spec in resolve_container_specs(project, role, image=image.full_name()):
+            existing_role = seen.get(spec.name)
+            if existing_role is not None:
+                raise ConfigError(
+                    f"env.{config.name}.containers.{role}.name_template: "
+                    f"duplicate container name: {spec.name} "
+                    f"(already used by role {existing_role})"
+                )
+            seen[spec.name] = role
+            specs.append(spec)
     for spec in specs:
         render_run_command(spec, workdir=config.workpath or None)
-    return specs
+    return tuple(specs)
 
 
 def recreate_env_containers(
