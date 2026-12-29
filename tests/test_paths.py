@@ -7,6 +7,7 @@ from deploy_kit.paths import (
     path_expr,
     static_backup_prelude,
     validate_absolute_path,
+    validate_home_or_absolute_path,
     validate_path_segment,
     validate_static_backup_host_dir,
     work_prelude,
@@ -27,6 +28,15 @@ PATH_SEGMENT = "emo-dev-20261228-1200.tar.gz"
 INVALID_PATH_SEGMENTS = ("", ".", "..", "a/b", "a\\b", "a\nb")
 INVALID_ABSOLUTE_PATHS = ("", "relative/path", "/srv//app", "/srv/../etc", "/srv\napp")
 INVALID_WORKPATHS = ("relative/path", "/")
+INVALID_HOME_OR_ABSOLUTE_PATHS = (
+    "",
+    "relative/path",
+    "~/",
+    "~/../escape",
+    "~/apps//app",
+    "~other/app",
+    "/srv\napp",
+)
 
 
 def test_path_expr() -> None:
@@ -62,6 +72,15 @@ def test_validate_absolute_path_and_segment() -> None:
     for bad in INVALID_PATH_SEGMENTS:
         with pytest.raises(ValidationError, match="path segment"):
             validate_path_segment(bad)
+
+
+def test_validate_home_or_absolute_path() -> None:
+    assert validate_home_or_absolute_path("/srv/app/") == REMOTE_APP_PATH
+    assert validate_home_or_absolute_path("~") == "~"
+    assert validate_home_or_absolute_path("~/apps/app/") == "~/apps/app"
+    for bad in INVALID_HOME_OR_ABSOLUTE_PATHS:
+        with pytest.raises(ValidationError):
+            validate_home_or_absolute_path(bad)
 
 
 def test_static_backup_prelude_guards_directory_identity() -> None:

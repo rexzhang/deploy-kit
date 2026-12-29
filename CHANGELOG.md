@@ -3,6 +3,8 @@
 ## Next
 
 - Breaking change:
+  - refactor(config)!: validate configuration during from_toml
+    - Call DeployConfigAbc.validate after mapping; base validate enforces project name and role topology for container configurations and validates environment workpath, so overrides must call super().validate instead of overriding from_toml
   - refactor(config)!: follow role list and deploy flags in default container selection
     - Default pipeline role selection follows container.roles order filtered by configured containers and deploy_by_default; explicit role selection may include deploy_by_default=false roles
   - refactor(docker)!: require role membership and command when resolving specs
@@ -23,6 +25,10 @@
   - refactor(config)!: replace bind_mounts with structured ContainerMount config
     - Add ContainerMount(source, target, read_only=False) and mounts fields on EnvContainerConfigAbc and ContainerSpec, render :ro, and pass mounts through from_config; existing bind_mounts callers must use mounts=(ContainerMount(...),)
 - Features:
+  - feat(pipeline): add remote file preflight helpers and deploy_env option
+    - Add required_remote_files and preflight_remote_files deriving env file and mount source checks from default role specs; add preflight_files to deploy_env with connection cleanup on failure
+  - feat(config): add configuration validation hook and path helpers
+    - Add DeployConfigAbc.validate, EnvConfigAbc.validate, require_absolute_path, and validate_home_or_absolute_path; from_toml invokes validate automatically
   - feat(config): add replica, default-deploy, and role selection helpers
     - Add EnvContainerConfigAbc replicas, deploy_by_default, publish_port_base, instance_suffix, command/publish instance placeholders, and default_deploy_roles, select_deploy_roles, validate_container_roles
   - feat(docker): add replica container spec resolution

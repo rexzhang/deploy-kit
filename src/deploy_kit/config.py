@@ -33,7 +33,11 @@ from typing import (
 from dataclass_wizard import fromdict
 
 from deploy_kit.errors import ConfigError, ValidationError
-from deploy_kit.paths import path_expr
+from deploy_kit.paths import (
+    path_expr,
+    validate_absolute_path,
+    validate_home_or_absolute_path,
+)
 from deploy_kit.ssh import SshTarget, parse_ssh_jump
 
 __all__ = [
@@ -72,6 +76,7 @@ __all__ = [
     "default_deploy_roles",
     "parse_roles",
     "render_command_template",
+    "require_absolute_path",
     "select_deploy_roles",
     "validate_container_roles",
 ]
@@ -87,6 +92,19 @@ DEFAULT_CONTAINER_NETWORK = "bridge"
 DEFAULT_CONTAINER_PLATFORM = "linux/amd64"
 DEFAULT_CONTAINER_RESTART_POLICY = "unless-stopped"
 _TEnum = TypeVar("_TEnum", bound=StrEnum)
+
+
+def require_absolute_path(value: str, field_path: str) -> str:
+    """Validate a normalized POSIX absolute path for one configuration field.
+
+    Uses `validate_absolute_path` and converts `ValidationError` into
+    `ConfigError` with `field_path` and a fixed reason. Returns the normalized
+    path.
+    """
+    try:
+        return validate_absolute_path(value)
+    except ValidationError:
+        raise ConfigError(f"{field_path}: must be a POSIX absolute path") from None
 
 
 def _coerce_enum(value: object, enum_cls: type[_TEnum], path: str) -> _TEnum:
@@ -659,6 +677,22 @@ class EnvConfigAbc(Generic[_TContainer]):
     post_deploy_commands: tuple[str, ...] = ()
     registry: RegistryConfigAbc | None = None
 
+    def validate(self) -> None:
+        """Validate configured environment-level path fields.
+
+        A non-empty ``workpath`` must be an absolute or home-relative
+        (`~`, `~/...`) path. Subclasses with additional fields should override
+        and call ``super().validate()``.
+        """
+        if self.workpath:
+            try:
+                validate_home_or_absolute_path(self.workpath)
+            except ValidationError:
+                raise ConfigError(
+                    f"env.{self.name}.workpath: "
+                    "must be an absolute or home-relative path"
+                ) from None
+
     def to_ssh_target(self) -> SshTarget | None:
         """Build an ``SshTarget``, or return ``None`` when no SSH host is set.
 
@@ -743,10 +777,29 @@ class DeployConfigAbc(Generic[_TEnv]):
         Selects ``env`` explicitly when provided; otherwise requires exactly one
         non-``base`` environment. ``[env.base]`` is deep-merged into the selected
         environment. Unknown keys, wrong types, and invalid values raise
-        secret-safe ``ConfigError`` messages. ``env`` is keyword-only; ``name``
-        cannot override the environment selection.
+        secret-safe ``ConfigError`` messages. After mapping, calls
+        :meth:`validate` so subclasses can enforce required project values.
+        ``env`` is keyword-only; ``name`` cannot override the environment
+        selection.
         """
-        return _load_config(cls, path, env=env)
+        config = _load_config(cls, path, env=env)
+        config.validate()
+        return config
+
+    def validate(self) -> None:
+        """Validate project and environment configuration after loading.
+
+        Container configurations (declared roles or configured containers)
+        require a non-empty project ``name`` and a valid role topology through
+        :func:`validate_container_roles`. Then validates the selected
+        environment through :meth:`EnvConfigAbc.validate`. Subclasses with
+        additional fields should override and call ``super().validate()``.
+        """
+        if self.container.roles or self.env.containers:
+            if not self.name:
+                raise ConfigError("name: required")
+            validate_container_roles(self)
+        self.env.validate()
 
     @property
     def wheel(self) -> WheelConfigAbc:

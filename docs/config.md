@@ -27,7 +27,9 @@ class AppConfig(DeployConfigAbc[AppEnvConfig]):
 
 Supply the project name through the top-level `name = "example-app"` TOML key rather than as a subclass default. Project deployment values belong in `deploy.toml`; keep subclass declarations for schema structure or cross-project defaults only.
 
-`from_toml(path, env=...)` reads a TOML file, applies strict key/type validation, selects one environment, and maps it with `dataclass-wizard`. `env` is keyword-only. If omitted and exactly one non-`base` environment exists, that environment is selected; otherwise the error lists available environments. Only the selected environment is validated and normalized.
+`from_toml(path, env=...)` reads a TOML file, applies strict key/type validation, selects one environment, maps it with `dataclass-wizard`, and then calls `validate()` on the loaded configuration. `env` is keyword-only. If omitted and exactly one non-`base` environment exists, that environment is selected; otherwise the error lists available environments. Only the selected environment is validated and normalized.
+
+`DeployConfigAbc.validate()` validates shared configuration invariants after loading: container configurations (declared `container.roles` or configured containers) require a non-empty project `name` and a valid role topology through `validate_container_roles()`, then `EnvConfigAbc.validate()` checks a non-empty `workpath` is absolute or home-relative (`~`, `~/...`). Project subclasses with additional fields override `validate()`, call `super().validate()`, and must not override `from_toml()` solely to trigger validation. Use `require_absolute_path(value, field_path)` when a project field must be strictly absolute; it converts path validation into a `ConfigError` keyed by `field_path`.
 
 `[env.base]` is merged recursively into the selected environment table before validation. Nested tables such as SSH, containers, postgres, and wheel are deep-merged, with the selected environment winning on conflicting keys. Top-level registry settings are not merged field-by-field with a per-environment registry override.
 
@@ -35,7 +37,7 @@ Validation failures use `ConfigError` containing a key path and a fixed reason. 
 
 ## Configuration hierarchy
 
-- `DeployConfigAbc`: top-level `env`, `name`, and `container`. Provides derived properties `wheel`, `registry`, `delivery`, `roles`, `image_ref`, `image_full_name`, and `ssh_target`, plus `container_name(role)` and `deployment_context_for(application_containers=())`.
+- `DeployConfigAbc`: top-level `env`, `name`, and `container`. Provides derived properties `wheel`, `registry`, `delivery`, `roles`, `image_ref`, `image_full_name`, and `ssh_target`, `container_name(role)`, `deployment_context_for(application_containers=())`, and the post-load `validate()` hook.
 - `ContainerConfigAbc`: top-level `registry`, `build`, `delivery`, and `roles`.
 - `RegistryConfigAbc`: `host`, `namespace`, `image`, `untagged_env` (default `"prd"`). `require_components()` reports missing components.
 - `BuildConfigAbc`: base image, platform, build args, pull/inspect/prune policy, and pre-build commands.
@@ -78,7 +80,7 @@ Fields not re-declared keep the base annotation and base instance type. If a nes
 
 ## Configuration values and defaults
 
-Deployment values that can vary by project, environment, or operator belong in `deploy.toml`, not in consumer `*ConfigAbc` subclass defaults. Declare project-specific fields with empty string, empty tuple, or `None` sentinels and validate required values with a full-path `ConfigError` during loading or before use:
+Deployment values that can vary by project, environment, or operator belong in `deploy.toml`, not in consumer `*ConfigAbc` subclass defaults. Declare project-specific fields with empty string, empty tuple, or `None` sentinels and validate required values with a full-path `ConfigError` in `validate()`, which `from_toml()` calls after loading:
 
 ```python
 @dataclass(frozen=True, slots=True)
@@ -87,9 +89,12 @@ class AppEnvConfig(EnvConfigAbc[EnvContainerConfigAbc]):
     static_dir: str = ""
 
     def validate(self) -> None:
+        super().validate()
         if not self.static_dir:
             raise ConfigError("env.static_dir: required")
 ```
+
+Project-level `DeployConfigAbc` subclasses override `validate()`, call `super().validate()`, and add project checks; they do not need to override `from_toml()`. For required absolute paths use `require_absolute_path(value, field_path)`, which reports `ConfigError` with the field path and a fixed reason.
 
 Only cross-project shared constants exported by deploy-kit may serve as defaults. Environments are defined by `[env.*]` sections in `deploy.toml`; do not duplicate environment name lists in consumer CLIs. Keep behavior and contracts in code: orchestration order, SQL, shell/argv quoting, validation and safety policies, application management command argv and protocol markers, application environment variable contracts, and per-invocation CLI defaults. Commit only placeholder or non-secret values in `deploy.toml.example`; keep secrets in private `deploy.toml`.
 

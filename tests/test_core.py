@@ -48,6 +48,7 @@ from deploy_kit.config import (
     default_deploy_roles,
     parse_roles,
     render_command_template,
+    require_absolute_path,
     select_deploy_roles,
     validate_container_roles,
 )
@@ -73,7 +74,12 @@ from deploy_kit.execution import (
     run_local_warn,
     run_warn,
 )
-from deploy_kit.pipeline import deploy_env, recreate_env_containers
+from deploy_kit.pipeline import (
+    deploy_env,
+    preflight_remote_files,
+    recreate_env_containers,
+    required_remote_files,
+)
 from deploy_kit.registry import (
     VersionTag,
     VersionTagPolicy,
@@ -115,6 +121,16 @@ STATIC_IP = "172.20.0.122"
 MOUNT_SOURCE = "/srv/app/config.toml"
 MOUNT_TARGET = "/etc/app.toml"
 WORKPATH = "~/app"
+REMOTE_WORKPATH = "/srv/app"
+VALIDATED_TOKEN = "ready"
+INVALID_WORKPATHS = (
+    "relative/path",
+    "~/",
+    "~/../escape",
+    "~/apps//app",
+    "~other/app",
+)
+VALID_WORKPATHS = (REMOTE_WORKPATH + "/", WORKPATH, "~")
 NETWORK = "app-network"
 REMOTE_DIR = "/tmp/deploy"
 PIP_TIMEOUT = 35.0
@@ -228,6 +244,18 @@ class DeployConfig(DeployConfigAbc[EnvConfig]):
     env: EnvConfig = field(default_factory=EnvConfig)
 
 
+@dataclass(frozen=True, slots=True)
+class ValidatedConfig(DeployConfigAbc[EnvConfig]):
+    container: ContainerConfig = field(default_factory=ContainerConfig)
+    env: EnvConfig = field(default_factory=EnvConfig)
+    required_token: str = ""
+
+    def validate(self) -> None:
+        super().validate()
+        if not self.required_token:
+            raise ConfigError("required_token: required")
+
+
 def _write_config(tmp_path: Path, content: str) -> Path:
     path = tmp_path / DEPLOY_CONFIG_NAME
     path.write_text(content, encoding="utf-8")
@@ -244,6 +272,8 @@ def test_config_loads_nested_tables_and_defaults(tmp_path: Path) -> None:
     path = _write_config(
         tmp_path,
         f"""
+name = "{IMAGE_NAME}"
+
 [container]
 roles = ["web", "tasks", "scheduler"]
 
@@ -307,7 +337,7 @@ pip_timeout = {UPLOAD_TIMEOUT}
 """,
     )
     project = DeployConfig.from_toml(path, env=DEV_ENV)
-    assert project.name == ""
+    assert project.name == IMAGE_NAME
     assert project.container.registry is not None
     assert project.container.registry.host == REGISTRY_HOST
     assert project.container.build is not None
@@ -950,6 +980,11 @@ def test_config_base_merge_and_env_override(tmp_path: Path) -> None:
     path = _write_config(
         tmp_path,
         f"""
+name = "{IMAGE_NAME}"
+
+[container]
+roles = ["web"]
+
 [env.base.ssh]
 host = "{SSH_HOST}"
 user = "{SSH_USER}"
@@ -1015,7 +1050,11 @@ def test_config_empty_client_keys_uses_default_ssh_config(tmp_path: Path) -> Non
 
 
 def test_config_template_rendering_and_unknown_placeholder(tmp_path: Path) -> None:
-    path = _write_config(tmp_path, '[env.dev.containers.web]\ncommand = ["web"]\n')
+    path = _write_config(
+        tmp_path,
+        f'name = "{IMAGE_NAME}"\n[container]\nroles = ["web"]\n'
+        '[env.dev.containers.web]\ncommand = ["web"]\n',
+    )
     project = DeployConfig.from_toml(path, env=DEV_ENV)
     env = project.env
     rendered = render_command_template(
@@ -1189,7 +1228,9 @@ def test_deployment_context_backup_host_path() -> None:
 def test_config_loads_replica_and_default_deploy_fields(tmp_path: Path) -> None:
     path = _write_config(
         tmp_path,
-        """
+        f"""
+name = "{IMAGE_NAME}"
+
 [container]
 roles = ["web", "ws"]
 
@@ -3076,3 +3117,271 @@ def test_deploy_wheel_rejects_unexpanded_dependencies_before_put(
         deploy_wheel(ssh, wheel, config, executor=CommandExecutor(tmp_path))
     assert ssh.puts == []
     assert ssh.runs == []
+
+
+def test_config_from_toml_calls_validate_hook(tmp_path: Path) -> None:
+    path = _write_config(
+        tmp_path,
+        f'name = "{IMAGE_NAME}"\nrequired_token = "{VALIDATED_TOKEN}"\n[env.dev]\n',
+    )
+    project = ValidatedConfig.from_toml(path, env=DEV_ENV)
+    assert project.required_token == VALIDATED_TOKEN
+    path.write_text("[env.dev]\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="required_token: required"):
+        ValidatedConfig.from_toml(path, env=DEV_ENV)
+
+
+@pytest.mark.parametrize(
+    ("content", "pattern"),
+    [
+        (
+            '[container]\nroles = ["web"]\n[env.dev.containers.web]\ncommand = ["web"]\n',
+            r"^name: required$",
+        ),
+        (
+            f'name = "{IMAGE_NAME}"\n[env.dev.containers.web]\ncommand = ["web"]\n',
+            r"container\.roles: required",
+        ),
+        (
+            f'name = "{IMAGE_NAME}"\n[container]\nroles = ["web"]\n'
+            '[env.dev.containers.other]\ncommand = ["web"]\n',
+            r"containers\.other: unknown role",
+        ),
+        (
+            f'name = "{IMAGE_NAME}"\n[container]\nroles = ["web"]\n'
+            "[env.dev.containers.web]\n",
+            r"containers\.web\.command: required",
+        ),
+    ],
+)
+def test_config_from_toml_validates_container_projects(
+    tmp_path: Path, content: str, pattern: str
+) -> None:
+    path = _write_config(tmp_path, content)
+    with pytest.raises(ConfigError, match=pattern):
+        DeployConfig.from_toml(path, env=DEV_ENV)
+
+
+@pytest.mark.parametrize("workpath", VALID_WORKPATHS)
+def test_config_accepts_absolute_and_home_relative_workpath(
+    tmp_path: Path, workpath: str
+) -> None:
+    path = _write_config(tmp_path, f'[env.dev]\nworkpath = "{workpath}"\n')
+    project = DeployConfig.from_toml(path, env=DEV_ENV)
+    assert project.env.workpath == workpath
+
+
+@pytest.mark.parametrize("workpath", INVALID_WORKPATHS)
+def test_config_rejects_invalid_workpath(tmp_path: Path, workpath: str) -> None:
+    path = _write_config(tmp_path, f'[env.dev]\nworkpath = "{workpath}"\n')
+    with pytest.raises(ConfigError, match=r"env\.dev\.workpath"):
+        DeployConfig.from_toml(path, env=DEV_ENV)
+
+
+def test_require_absolute_path_reports_field_path() -> None:
+    assert require_absolute_path("/srv/app/", "env.dev.workpath") == REMOTE_WORKPATH
+    with pytest.raises(
+        ConfigError, match=r"env\.dev\.workpath: must be a POSIX absolute path"
+    ) as caught:
+        require_absolute_path("relative/path", "env.dev.workpath")
+    assert caught.value.__cause__ is None
+
+
+def test_required_remote_files_resolves_env_files_and_mount_sources() -> None:
+    env = EnvConfig(
+        name=PRD_ENV,
+        workpath=REMOTE_WORKPATH,
+        containers={
+            "web": EnvContainerConfig(
+                command=("web",),
+                env_file=DEFAULT_CONTAINER_ENV_FILE,
+                mounts=(ContainerMount(MOUNT_SOURCE, MOUNT_TARGET),),
+            ),
+            "worker": EnvContainerConfig(
+                command=("worker",),
+                env_file="/etc/worker.env",
+                mounts=(ContainerMount(MOUNT_SOURCE, MOUNT_TARGET),),
+            ),
+        },
+    )
+    project = _project_with(env)
+    assert required_remote_files(project) == (
+        f"{REMOTE_WORKPATH}/{DEFAULT_CONTAINER_ENV_FILE}",
+        MOUNT_SOURCE,
+        "/etc/worker.env",
+    )
+    empty = _project_with(EnvConfig(name=PRD_ENV))
+    assert required_remote_files(empty) == ()
+
+
+def test_required_remote_files_rejects_relative_env_file_without_workpath() -> None:
+    env = EnvConfig(
+        name=PRD_ENV,
+        containers={"app": EnvContainerConfig(command=("app",))},
+    )
+    with pytest.raises(
+        ConfigError,
+        match=r"env\.prd\.workpath: required for relative container env_file",
+    ):
+        required_remote_files(_project_with(env))
+
+
+def test_required_remote_files_validates_mount_sources() -> None:
+    env = EnvConfig(
+        name=PRD_ENV,
+        workpath=REMOTE_WORKPATH,
+        containers={
+            "app": EnvContainerConfig(
+                command=("app",),
+                mounts=(ContainerMount("relative/path", MOUNT_TARGET),),
+            )
+        },
+    )
+    with pytest.raises(ValidationError, match="invalid container mount source"):
+        required_remote_files(_project_with(env))
+
+
+def test_preflight_remote_files_runs_checked_test_chain() -> None:
+    env = EnvConfig(
+        name=PRD_ENV,
+        workpath=REMOTE_WORKPATH,
+        containers={
+            "app": EnvContainerConfig(
+                command=("app",),
+                mounts=(ContainerMount(MOUNT_SOURCE, MOUNT_TARGET),),
+            )
+        },
+    )
+    executor = SilentExecutor()
+    connection = FakeConnection()
+    preflight_remote_files(connection, _project_with(env), executor=executor)
+    assert executor.calls == [
+        (
+            "remote",
+            f"test -f {REMOTE_WORKPATH}/{DEFAULT_CONTAINER_ENV_FILE} "
+            f"&& test -f {MOUNT_SOURCE}",
+        )
+    ]
+    empty_executor = SilentExecutor()
+    preflight_remote_files(
+        FakeConnection(),
+        _project_with(EnvConfig(name=PRD_ENV)),
+        executor=empty_executor,
+    )
+    assert empty_executor.calls == []
+
+
+def test_pipeline_preflights_remote_files_before_pull() -> None:
+    env = EnvConfig(
+        name=PRD_ENV,
+        ssh=EnvSshConfig(host=SSH_HOST, user=SSH_USER),
+        workpath=REMOTE_WORKPATH,
+        containers={
+            "app": EnvContainerConfig(
+                command=("app",),
+                mounts=(ContainerMount(MOUNT_SOURCE, MOUNT_TARGET),),
+            )
+        },
+    )
+    project = _project_with(
+        env,
+        delivery=ContainerDeliveryConfig(mode=DeliveryMode.REGISTRY, remote_pull=True),
+    )
+    image = ImageRef(REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME, None)
+    executor = SilentExecutor()
+    created: list[FakeConnection] = []
+
+    def connect(_target: object) -> FakeConnection:
+        created.append(FakeConnection())
+        return created[-1]
+
+    deploy_env(
+        project,
+        image,
+        executor=executor,
+        connect=connect,
+        preflight_files=True,
+    )
+    assert len(created) == 1 and created[0].closed
+    assert executor.calls[0] == (
+        "local",
+        ("docker", "push", image.full_name()),
+    )
+    remote_commands = [
+        str(command) for kind, command in executor.calls if kind == "remote"
+    ]
+    assert remote_commands[:2] == [
+        f"test -f {REMOTE_WORKPATH}/{DEFAULT_CONTAINER_ENV_FILE} "
+        f"&& test -f {MOUNT_SOURCE}",
+        f"docker pull --platform={DEFAULT_CONTAINER_PLATFORM} {image.full_name()}",
+    ]
+
+
+def test_pipeline_skips_remote_file_preflight_by_default() -> None:
+    env = EnvConfig(
+        name=PRD_ENV,
+        ssh=EnvSshConfig(host=SSH_HOST, user=SSH_USER),
+        workpath=REMOTE_WORKPATH,
+        containers={
+            "app": EnvContainerConfig(
+                command=("app",),
+                mounts=(ContainerMount(MOUNT_SOURCE, MOUNT_TARGET),),
+            )
+        },
+    )
+    project = _project_with(
+        env,
+        delivery=ContainerDeliveryConfig(mode=DeliveryMode.REGISTRY, remote_pull=True),
+    )
+    image = ImageRef(REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME, None)
+    executor = SilentExecutor()
+    deploy_env(
+        project,
+        image,
+        executor=executor,
+        connect=lambda _target: FakeConnection(),
+    )
+    assert all("test -f" not in str(command) for kind, command in executor.calls)
+
+
+def test_pipeline_preflight_failure_closes_connection_before_pull() -> None:
+    class _FailingPreflightExecutor(SilentExecutor):
+        def remote(
+            self,
+            conn: object,
+            command: str,
+            *,
+            timeout: object = 30.0,
+            check: bool = True,
+            quiet: bool = False,
+            sudo: bool = False,
+        ) -> RunResult:
+            del conn, timeout, check, quiet, sudo
+            self.calls.append(("remote", command))
+            raise CommandError(command, 1)
+
+    env = EnvConfig(
+        name=PRD_ENV,
+        ssh=EnvSshConfig(host=SSH_HOST, user=SSH_USER),
+        workpath=REMOTE_WORKPATH,
+        containers={"app": EnvContainerConfig(command=("app",))},
+    )
+    project = _project_with(
+        env,
+        delivery=ContainerDeliveryConfig(mode=DeliveryMode.REGISTRY, remote_pull=True),
+    )
+    image = ImageRef(REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME, None)
+    executor = _FailingPreflightExecutor()
+    connection = FakeConnection()
+    with pytest.raises(CommandError):
+        deploy_env(
+            project,
+            image,
+            executor=executor,
+            connect=lambda _target: connection,
+            preflight_files=True,
+        )
+    assert connection.closed
+    remote_commands = [command for kind, command in executor.calls if kind == "remote"]
+    assert len(remote_commands) == 1
+    assert str(remote_commands[0]).startswith("test -f ")

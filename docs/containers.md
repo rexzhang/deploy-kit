@@ -80,14 +80,16 @@ Local image tag maintenance uses `list_local_image_tags(repo, *, executor)` and 
 
 `recreate_env_containers(project, image, *, executor, conn=None, names=None)` resolves delivery from `project.delivery`. With `names=None`, it selects `default_deploy_roles(project)` (declared role order filtered by configured containers and `deploy_by_default`); explicit `names` are role keys and may select `deploy_by_default=false` roles but must exist in the selected environment. It expands every selected role through `resolve_container_specs` (deterministic replica names and Watchtower default label included), validates every selected spec and rendered command before stopping anything, requires a connection for non-local delivery modes, and recreates containers sequentially. Local-only delivery with `conn=None` uses local replacement.
 
-`deploy_env(project, image, *, executor, connect=SshConnection, on_milestone=None)` is the composition entry point:
+`deploy_env(project, image, *, executor, connect=SshConnection, preflight_files=False, on_milestone=None)` is the composition entry point:
 
 1. Build a plan and validate delivery mode, every container spec, and every command template before any push or connection.
 2. Determine whether remote access is needed: stream delivery, remote pull, or non-local container recreation/restart/post-deploy commands.
 3. For `registry` mode, push the main image; for `stream`, stream it; when configured, pull remote images in registry mode. Delivery options come from `project.delivery` (top-level `container.delivery` defaults with field-level `env.<env>.container.delivery` overrides).
-4. Connect lazily only when remote work is required; close the connection in `finally`.
+4. Connect lazily only when remote work is required; close the connection in `finally`. When `preflight_files=True` and a connection exists, run `preflight_remote_files(connection, project, executor=executor)` before remote delivery or container changes; a failed preflight closes the connection and propagates `CommandError`.
 5. If `restart_command` is set, run that template and do not recreate containers. Otherwise recreate default deploy roles and their replica specs in order.
 6. Run post-deploy commands and emit milestones for completed phases.
+
+`required_remote_files(project)` returns deduplicated first-seen paths required by default deploy role specs: each non-empty `env_file` (relative paths resolved under the validated environment `workpath`, requiring `workpath` when relative) followed by each mount source. `preflight_remote_files(conn, project, *, executor, timeout=30.0, quiet=True, sudo=False)` renders one quoted `test -f` chain with `path_expr` and runs it through checked remote execution; it skips the command when no files are required and never closes `conn`. Consumers should use these helpers instead of rebuilding preflight shell fragments.
 
 Milestone callbacks report stage names but do not change failure semantics. Validation errors occur before side effects; command and SSH failures propagate as their domain exceptions.
 

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from deploy_kit.config import (
@@ -29,15 +29,21 @@ from deploy_kit.docker import (
     resolve_container_specs,
     stream_image,
 )
-from deploy_kit.errors import ConfigError
-from deploy_kit.execution import Executor
-from deploy_kit.paths import path_expr
+from deploy_kit.errors import ConfigError, ValidationError
+from deploy_kit.execution import Executor, run_checked
+from deploy_kit.paths import (
+    path_expr,
+    validate_absolute_path,
+    validate_home_or_absolute_path,
+)
 from deploy_kit.ssh import SshConnection, SshSession, SshTarget
 
 __all__ = [
     "build_env",
     "deploy_env",
+    "preflight_remote_files",
     "recreate_env_containers",
+    "required_remote_files",
 ]
 
 Milestone = Callable[[str], None]
@@ -119,6 +125,77 @@ def build_env(
     )
     _emit(on_milestone, "build")
     return image
+
+
+def required_remote_files(project: DeployConfigAbc[Any]) -> tuple[str, ...]:
+    """Return remote files required before deploying default role containers.
+
+    Resolves default deploy roles and their replica specs, then collects each
+    non-empty container ``env_file`` (relative paths resolve under the
+    validated environment ``workpath``) followed by each mount source,
+    preserving first-seen order without duplicates. Raises ``ConfigError`` when
+    a relative ``env_file`` lacks ``workpath`` and path validation failures for
+    invalid paths.
+    """
+    config = project.env
+    files: list[str] = []
+    workpath: str | None = None
+    for role in select_deploy_roles(project):
+        for spec in resolve_container_specs(project, role):
+            if spec.env_file:
+                if spec.env_file.startswith("/"):
+                    env_path = validate_absolute_path(spec.env_file)
+                else:
+                    if workpath is None:
+                        if not config.workpath:
+                            raise ConfigError(
+                                f"env.{config.name}.workpath: required for "
+                                "relative container env_file"
+                            )
+                        workpath = validate_absolute_path(config.workpath)
+                    env_path = validate_absolute_path(
+                        str(PurePosixPath(workpath) / spec.env_file)
+                    )
+                if env_path not in files:
+                    files.append(env_path)
+            for mount in spec.mounts:
+                try:
+                    source = validate_home_or_absolute_path(mount.source)
+                except ValidationError:
+                    raise ValidationError("invalid container mount source") from None
+                if source not in files:
+                    files.append(source)
+    return tuple(files)
+
+
+def preflight_remote_files(
+    conn: SshSession,
+    project: DeployConfigAbc[Any],
+    *,
+    executor: Executor,
+    timeout: float | None = 30.0,
+    quiet: bool = True,
+    sudo: bool = False,
+) -> None:
+    """Check remote env files and mount sources exist before deployment.
+
+    Builds one ``test -f`` chain from :func:`required_remote_files` using
+    ``path_expr`` quoting and runs it through checked remote execution. Raises
+    ``CommandError`` when any file is missing and propagates SSH failures. Does
+    not close ``conn``; no command runs when no files are required.
+    """
+    files = required_remote_files(project)
+    if not files:
+        return
+    checks = " && ".join(f"test -f {path_expr(path)}" for path in files)
+    run_checked(
+        conn,
+        checks,
+        executor=executor,
+        timeout=timeout,
+        quiet=quiet,
+        sudo=sudo,
+    )
 
 
 def _validated_container_specs(
@@ -262,6 +339,7 @@ def deploy_env(
     *,
     executor: Executor,
     connect: Callable[[SshTarget], SshSession] = SshConnection,
+    preflight_files: bool = False,
     on_milestone: Milestone | None = None,
 ) -> None:
     """Deliver and deploy an image according to the environment plan.
@@ -270,8 +348,11 @@ def deploy_env(
     mode, container specs/renderability, restart template, and post-deploy
     commands. Registry mode pushes; stream mode streams; registry delivery
     pulls remotely only when enabled. The SSH connection is opened lazily and
-    closed in ``finally``. A configured ``restart_command`` runs instead of
-    recreating containers; otherwise configured containers are recreated.
+    closed in ``finally``. When ``preflight_files`` is true and a remote
+    connection is opened, :func:`preflight_remote_files` checks required env
+    files and mount sources before remote delivery or container changes. A
+    configured ``restart_command`` runs instead of recreating containers;
+    otherwise configured containers are recreated.
 
     Milestones passed to ``on_milestone`` are ``push``, ``stream``, ``pull``,
     ``deploy`` (restart command), ``recreate``, and ``post`` as applicable.
@@ -286,6 +367,8 @@ def deploy_env(
     if plan.target is not None:
         connection = connect(plan.target)
     try:
+        if preflight_files and connection is not None:
+            preflight_remote_files(connection, project, executor=executor)
         if plan.behaviour.stream and connection is not None:
             stream_image(
                 connection,

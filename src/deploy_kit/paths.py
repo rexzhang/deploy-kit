@@ -12,6 +12,7 @@ __all__ = [
     "path_expr",
     "static_backup_prelude",
     "validate_absolute_path",
+    "validate_home_or_absolute_path",
     "validate_path_segment",
     "validate_static_backup_host_dir",
     "work_prelude",
@@ -45,6 +46,33 @@ def validate_absolute_path(raw: str) -> str:
     if ".." in value.split("/"):
         raise ValidationError("path cannot contain '..'")
     return str(PurePosixPath(value))
+
+
+def validate_home_or_absolute_path(raw: str) -> str:
+    """Validate a POSIX absolute or home-relative (`~`, `~/...`) path.
+
+    Applies the single-line/text rules of `_validate_path_text`; `~` alone is
+    allowed, `~/` prefixes a normalized relative path without empty or `..`
+    segments, and absolute paths follow `validate_absolute_path`. Returns the
+    normalized path or raises `ValidationError`.
+    """
+    value = _validate_path_text(raw, name="path")
+    if value == "~":
+        return value
+    if value.startswith("~/"):
+        suffix = value[2:]
+        if (
+            not suffix
+            or suffix.startswith("/")
+            or "//" in suffix
+            or ".." in suffix.split("/")
+        ):
+            raise ValidationError("invalid home-relative path")
+        normalized = str(PurePosixPath(suffix))
+        if normalized == ".":
+            raise ValidationError("invalid home-relative path")
+        return f"~/{normalized}"
+    return validate_absolute_path(value)
 
 
 def validate_path_segment(raw: str) -> str:
