@@ -48,7 +48,11 @@ from deploy_kit.config import (
     parse_roles,
     render_command_template,
 )
-from deploy_kit.docker import ImageRef
+from deploy_kit.docker import (
+    WATCHTOWER_DISABLE_LABEL,
+    ImageRef,
+    resolve_container_spec,
+)
 from deploy_kit.errors import (
     CommandError,
     ConfigError,
@@ -315,7 +319,10 @@ pip_timeout = {UPLOAD_TIMEOUT}
     assert env.ssh.user == SSH_USER
     assert env.web_publish == "0.0.0.0:20101"
     assert project.delivery.mode is DeliveryMode.REGISTRY
-    assert env.containers[CONTAINER_KEY].name == CONTAINER_KEY
+    assert env.containers[CONTAINER_KEY].env_file is None
+    assert env.containers[CONTAINER_KEY].network is None
+    assert env.containers[CONTAINER_KEY].platform is None
+    assert env.containers[CONTAINER_KEY].restart_policy is None
     assert isinstance(env.containers[CONTAINER_KEY], EnvContainerConfig)
     assert env.containers[CONTAINER_KEY].env_vars == (("FOO", "1"),)
     assert env.containers[CONTAINER_KEY].ip == STATIC_IP
@@ -944,20 +951,20 @@ host = "{SSH_HOST}"
 user = "{SSH_USER}"
 
 [env.base.containers.web]
-name = "base-web"
+command = ["base"]
 
 [env.dev.ssh]
 port = 2222
 
 [env.dev.containers.web]
-name = "dev-web"
+command = ["dev"]
 """,
     )
     env = DeployConfig.from_toml(path, env=DEV_ENV).env
     assert env.ssh.host == SSH_HOST
     assert env.ssh.port == 2222
     assert env.ssh.user == SSH_USER
-    assert env.containers[CONTAINER_KEY].name == "dev-web"
+    assert env.containers[CONTAINER_KEY].command == ("dev",)
     target = env.to_ssh_target()
     assert target is not None
     assert (target.host, target.port, target.user) == (SSH_HOST, 2222, SSH_USER)
@@ -1004,7 +1011,7 @@ def test_config_empty_client_keys_uses_default_ssh_config(tmp_path: Path) -> Non
 
 
 def test_config_template_rendering_and_unknown_placeholder(tmp_path: Path) -> None:
-    path = _write_config(tmp_path, '[env.dev.containers.web]\nname = "demo-dev-web"\n')
+    path = _write_config(tmp_path, '[env.dev.containers.web]\ncommand = ["web"]\n')
     project = DeployConfig.from_toml(path, env=DEV_ENV)
     env = project.env
     rendered = render_command_template(
@@ -1025,6 +1032,154 @@ def test_config_template_rendering_and_unknown_placeholder(tmp_path: Path) -> No
             image="i",
             containers={},
         )
+
+
+def test_config_rejects_container_name_field(tmp_path: Path) -> None:
+    path = _write_config(
+        tmp_path,
+        '[env.dev.containers.web]\nname = "custom"\ncommand = ["web"]\n',
+    )
+    with pytest.raises(ConfigError, match=r"env\.dev\.containers\.web\.name"):
+        DeployConfig.from_toml(path, env=DEV_ENV)
+
+
+def test_resolve_container_spec_inherits_env_defaults_and_merges_labels() -> None:
+    env = EnvConfig(
+        name=DEV_ENV,
+        workpath=WORKPATH,
+        container_env_file="custom.env",
+        container_network=NETWORK,
+        container_platform="linux/arm64",
+        container_restart_policy="always",
+        containers={
+            "web": EnvContainerConfig(
+                command=("web",),
+                labels=("a=1", WATCHTOWER_DISABLE_LABEL, "a=1", "b=2"),
+                mounts=(ContainerMount(MOUNT_SOURCE, MOUNT_TARGET, True),),
+            )
+        },
+    )
+    project = DeployConfig(
+        name=IMAGE_NAME,
+        container=ContainerConfig(
+            registry=RegistryConfig(REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME),
+            build=BuildConfig(base_image=BASE_IMAGE),
+            delivery=ContainerDeliveryConfig(),
+        ),
+        env=env,
+    )
+    spec = resolve_container_spec(project, "web")
+    assert spec.image == project.image_full_name
+    assert spec.name == project.container_name("web")
+    assert spec.env_file == "custom.env"
+    assert spec.network == NETWORK
+    assert spec.platform == "linux/arm64"
+    assert spec.restart_policy == "always"
+    assert spec.labels == (WATCHTOWER_DISABLE_LABEL, "a=1", "b=2")
+    assert spec.mounts == (ContainerMount(MOUNT_SOURCE, MOUNT_TARGET, True),)
+
+
+def test_resolve_container_spec_preserves_explicit_empty_fields() -> None:
+    env = EnvConfig(
+        name=DEV_ENV,
+        container_env_file="custom.env",
+        container_network=NETWORK,
+        container_platform="linux/arm64",
+        container_restart_policy="always",
+        containers={
+            "web": EnvContainerConfig(
+                command=("web",),
+                env_file="",
+                network="",
+                platform="",
+                restart_policy="",
+            )
+        },
+    )
+    project = DeployConfig(
+        name=IMAGE_NAME,
+        container=ContainerConfig(
+            registry=RegistryConfig(REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME)
+        ),
+        env=env,
+    )
+    spec = resolve_container_spec(project, "web", image="custom/image:tag")
+    assert spec.image == "custom/image:tag"
+    assert spec.env_file == ""
+    assert spec.network == ""
+    assert spec.platform == ""
+    assert spec.restart_policy == ""
+
+
+def test_resolve_container_spec_rejects_missing_inputs() -> None:
+    env = EnvConfig(
+        name=DEV_ENV,
+        containers={"web": EnvContainerConfig(command=("web",))},
+    )
+    project = DeployConfig(
+        name=IMAGE_NAME,
+        container=ContainerConfig(
+            registry=RegistryConfig(REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME)
+        ),
+        env=env,
+    )
+    with pytest.raises(ConfigError, match=r"env\.dev\.containers\.missing: required"):
+        resolve_container_spec(project, "missing")
+    unnamed = DeployConfig(container=project.container, env=env)
+    with pytest.raises(ConfigError, match=r"^name: required$"):
+        resolve_container_spec(unnamed, "web")
+    unnamed_env = DeployConfig(
+        name=IMAGE_NAME,
+        container=project.container,
+        env=EnvConfig(name="", containers=env.containers),
+    )
+    with pytest.raises(ConfigError, match=r"^env\.name: required$"):
+        resolve_container_spec(unnamed_env, "web")
+
+
+def test_deployment_context_backup_host_path() -> None:
+    assert (
+        DeploymentContext(
+            app_name=IMAGE_NAME, env_name=DEV_ENV, workpath="/srv/app"
+        ).backup_host_path
+        == "/srv/app/backups"
+    )
+    assert (
+        DeploymentContext(
+            app_name=IMAGE_NAME,
+            env_name=DEV_ENV,
+            workpath="~/apps/app/",
+            backups_path="snapshots/pg",
+        ).backup_host_path
+        == "~/apps/app/snapshots/pg"
+    )
+    assert (
+        DeploymentContext(
+            app_name=IMAGE_NAME,
+            env_name=DEV_ENV,
+            workpath="/srv/app",
+            backups_path="/backup/dir",
+        ).backup_host_path
+        == "/backup/dir"
+    )
+    assert (
+        DeploymentContext(
+            app_name=IMAGE_NAME,
+            env_name=DEV_ENV,
+            workpath="/srv/app",
+            backups_path="~/backup",
+        ).backup_host_path
+        == "~/backup"
+    )
+    assert (
+        DeploymentContext(
+            app_name=IMAGE_NAME,
+            env_name=DEV_ENV,
+            workpath="",
+            backups_dir_name="",
+        ).backup_host_path
+        == "/backups"
+    )
 
 
 def test_config_display_rendering_and_unknown_env(tmp_path: Path) -> None:
@@ -2204,21 +2359,19 @@ def test_recreate_env_containers_validates_all_before_stop() -> None:
     connection = FakeConnection()
     env = EnvConfig(
         name=PRD_ENV,
-        containers={
-            "first": EnvContainerConfig(name=CONTAINER_NAME),
-            "second": EnvContainerConfig(name=""),
-        },
+        containers={"first": EnvContainerConfig(command=("web",))},
     )
     project = _project_with(
         env, delivery=ContainerDeliveryConfig(mode=DeliveryMode.REGISTRY)
     )
     image = ImageRef(REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME, None)
-    with pytest.raises(ConfigError, match="container.name"):
+    with pytest.raises(ConfigError, match=r"env\.prd\.containers\.missing: required"):
         recreate_env_containers(
             project,
             image,
             executor=executor,
             conn=connection,
+            names=("first", "missing"),
         )
     assert connection.runs == []
 
@@ -2229,7 +2382,7 @@ def test_pipeline_resolves_environment_delivery_override() -> None:
         container=EnvContainerOverridesConfigAbc(
             delivery=ContainerDeliveryOverrideConfigAbc(mode=DeliveryMode.LOCAL)
         ),
-        containers={"web": EnvContainerConfig(name=CONTAINER_NAME, command=("web",))},
+        containers={"web": EnvContainerConfig(command=("web",))},
     )
     project = _project_with(
         env, delivery=ContainerDeliveryConfig(mode=DeliveryMode.REGISTRY)
@@ -2253,6 +2406,12 @@ def test_pipeline_resolves_environment_delivery_override() -> None:
     assert any(
         kind == "local" and "docker run" in str(command)
         for kind, command in recreate_executor.calls
+    )
+    assert any(
+        kind == "local"
+        and f"--name {project.container_name('web')}" in str(command)
+        and f"--label {WATCHTOWER_DISABLE_LABEL}" in str(command)
+        for kind, command in executor.calls
     )
 
 

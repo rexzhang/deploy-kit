@@ -38,6 +38,7 @@ from deploy_kit.postgres import (
     _env_file_expr,
     _verify_restored_database,
     backup_dir_prelude,
+    backup_dir_setup_prelude,
     backup_prune_cmd,
     download_remote_backup,
     load_remote_backup,
@@ -209,6 +210,16 @@ def test_backup_dir_prelude_uses_configured_path() -> None:
     assert 'backup_dir="$work"/snapshots/pg' in backup_dir_prelude(relative)
     default = _deployment()
     assert f'backup_dir="$work"/{BACKUPS_DIR_NAME}' in backup_dir_prelude(default)
+    assert 'mkdir -p "$backup_dir"' not in backup_dir_prelude(default)
+    assert 'cd "$work"' not in backup_dir_prelude(default)
+
+
+def test_backup_dir_setup_prelude_creates_directory_and_chdirs() -> None:
+    deployment = _deployment(backups_path=CUSTOM_BACKUP_PATH)
+    prelude = backup_dir_setup_prelude(deployment)
+    assert prelude.startswith(backup_dir_prelude(deployment))
+    assert prelude.endswith('mkdir -p "$backup_dir"\ncd "$work"\n')
+    assert deployment.backup_host_path == CUSTOM_BACKUP_PATH
 
 
 def test_psql_query_command_uses_context() -> None:

@@ -23,6 +23,7 @@ from deploy_kit.config import (
     BuildConfigAbc,
     Compressor,
     ContainerMount,
+    EnvConfigAbc,
     EnvContainerConfigAbc,
     RegistryConfigAbc,
 )
@@ -449,9 +450,7 @@ def test_build_image_keeps_quiet_and_check_independent() -> None:
 
 def test_healthcheck_default_has_one_source() -> None:
     assert DEFAULT_HEALTHCHECK_OPTIONS == CONFIG_DEFAULT_HEALTHCHECK_OPTIONS
-    assert EnvContainerConfigAbc(name=CONTAINER_NAME).healthcheck_options == (
-        DEFAULT_HEALTHCHECK_OPTIONS
-    )
+    assert EnvContainerConfigAbc().healthcheck_options == (DEFAULT_HEALTHCHECK_OPTIONS)
     assert ContainerSpec(image=IMAGE).healthcheck_options == (
         DEFAULT_HEALTHCHECK_OPTIONS
     )
@@ -459,7 +458,6 @@ def test_healthcheck_default_has_one_source() -> None:
 
 def test_container_spec_from_config_maps_all_runtime_fields() -> None:
     container = EnvContainerConfigAbc(
-        name=CONTAINER_NAME,
         command=("web", "instance"),
         publish=PUBLISH,
         env_file=".env.custom",
@@ -474,7 +472,15 @@ def test_container_spec_from_config_maps_all_runtime_fields() -> None:
         ip=STATIC_IP,
         mounts=(ContainerMount(BIND_SOURCE, BIND_TARGET, True),),
     )
-    spec = ContainerSpec.from_config(container, image=IMAGE)
+    spec = ContainerSpec.from_config(
+        container,
+        image=IMAGE,
+        name=CONTAINER_NAME,
+        env_file=DEFAULT_CONTAINER_ENV_FILE,
+        network=DEFAULT_CONTAINER_NETWORK,
+        platform=DEFAULT_CONTAINER_PLATFORM,
+        restart_policy=DEFAULT_CONTAINER_RESTART_POLICY,
+    )
     assert spec == ContainerSpec(
         image=IMAGE,
         name=CONTAINER_NAME,
@@ -492,6 +498,43 @@ def test_container_spec_from_config_maps_all_runtime_fields() -> None:
         restart_policy="always",
         ip=STATIC_IP,
     )
+
+
+def test_container_spec_from_config_inherits_defaults_and_preserves_empty() -> None:
+    env_defaults = {
+        "image": IMAGE,
+        "name": CONTAINER_NAME,
+        "env_file": ".env.environment",
+        "network": NETWORK,
+        "platform": CUSTOM_PLATFORM,
+        "restart_policy": "always",
+    }
+    inherited = ContainerSpec.from_config(
+        EnvContainerConfigAbc(command=("web",)), **env_defaults
+    )
+    assert inherited == ContainerSpec(
+        image=IMAGE,
+        name=CONTAINER_NAME,
+        command=("web",),
+        env_file=".env.environment",
+        network=NETWORK,
+        platform=CUSTOM_PLATFORM,
+        restart_policy="always",
+    )
+    explicit_empty = ContainerSpec.from_config(
+        EnvContainerConfigAbc(
+            command=("web",),
+            env_file="",
+            network="",
+            platform="",
+            restart_policy="",
+        ),
+        **env_defaults,
+    )
+    assert explicit_empty.env_file == ""
+    assert explicit_empty.network == ""
+    assert explicit_empty.platform == ""
+    assert explicit_empty.restart_policy == ""
 
 
 def test_container_mount_read_only_and_validation() -> None:
@@ -841,10 +884,15 @@ def test_shared_container_defaults_and_docker_constants() -> None:
     )
     assert WATCHTOWER_DISABLE_LABEL == ("com.centurylinklabs.watchtower.enable=false")
     container = EnvContainerConfigAbc()
-    assert container.env_file == DEFAULT_CONTAINER_ENV_FILE
-    assert container.network == DEFAULT_CONTAINER_NETWORK
-    assert container.platform == DEFAULT_CONTAINER_PLATFORM
-    assert container.restart_policy == DEFAULT_CONTAINER_RESTART_POLICY
+    assert container.env_file is None
+    assert container.network is None
+    assert container.platform is None
+    assert container.restart_policy is None
+    env = EnvConfigAbc()
+    assert env.container_env_file == DEFAULT_CONTAINER_ENV_FILE
+    assert env.container_network == DEFAULT_CONTAINER_NETWORK
+    assert env.container_platform == DEFAULT_CONTAINER_PLATFORM
+    assert env.container_restart_policy == DEFAULT_CONTAINER_RESTART_POLICY
     spec = ContainerSpec(image=IMAGE)
     assert spec.name == ""
     assert spec.network == DEFAULT_CONTAINER_NETWORK
@@ -854,7 +902,13 @@ def test_shared_container_defaults_and_docker_constants() -> None:
     assert spec.healthcheck_cmd == ""
     assert spec.restart_policy == DEFAULT_CONTAINER_RESTART_POLICY
     mapped = ContainerSpec.from_config(
-        EnvContainerConfigAbc(name=CONTAINER_NAME), image=IMAGE
+        EnvContainerConfigAbc(),
+        image=IMAGE,
+        name=CONTAINER_NAME,
+        env_file=DEFAULT_CONTAINER_ENV_FILE,
+        network=DEFAULT_CONTAINER_NETWORK,
+        platform=DEFAULT_CONTAINER_PLATFORM,
+        restart_policy=DEFAULT_CONTAINER_RESTART_POLICY,
     )
     assert mapped == ContainerSpec(image=IMAGE, name=CONTAINER_NAME)
 

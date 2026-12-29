@@ -4,7 +4,9 @@ This document covers `deploy_kit.docker`, `deploy_kit.registry`, and `deploy_kit
 
 ## Container specifications
 
-`ContainerSpec` is the pure value object describing a container. Use `ContainerSpec.from_config(container, image=...)` to copy a configured `EnvContainerConfigAbc` into an immutable spec, or construct one directly.
+`ContainerSpec` is the pure value object describing a container. Construct one directly, use `ContainerSpec.from_config(container, *, image, name, env_file, network, platform, restart_policy)` to map a role container config with explicitly resolved identity and environment defaults, or use `resolve_container_spec(project, role, *, image=None)` for the standard project role resolution.
+
+`resolve_container_spec(project, role, *, image=None)` rejects missing project name, environment name, or configured role with `ConfigError` key paths. It derives the container name from `project.container_name(role)`, resolves `None` container fields from `project.env.container_env_file`, `container_network`, `container_platform`, and `container_restart_policy` while preserving explicit empty strings, defaults `image` to `project.image_full_name`, and merges labels so `WATCHTOWER_DISABLE_LABEL` is first and duplicates are removed while preserving configured order. It does not require a non-empty `command`.
 
 Key fields:
 
@@ -76,7 +78,7 @@ Local image tag maintenance uses `list_local_image_tags(repo, *, executor)` and 
 
 `build_env(project, *, executor, extra_build_args=None, extra_tags=(), on_milestone=None)` derives the project image reference, builds it, optionally emits the `build` milestone, and returns the reference. It does not push or connect.
 
-`recreate_env_containers(project, image, *, executor, conn=None, names=None)` resolves delivery from `project.delivery`, selects all configured containers by default, validates every selected spec and rendered command before stopping anything, requires a connection for non-local delivery modes, and recreates containers sequentially. Local-only delivery with `conn=None` uses local replacement.
+`recreate_env_containers(project, image, *, executor, conn=None, names=None)` resolves delivery from `project.delivery`, selects all configured containers by default, resolves each selected role through `resolve_container_spec` (deterministic container names and Watchtower default label included), validates every selected spec and rendered command before stopping anything, requires a connection for non-local delivery modes, and recreates containers sequentially. Local-only delivery with `conn=None` uses local replacement.
 
 `deploy_env(project, image, *, executor, connect=SshConnection, on_milestone=None)` is the composition entry point:
 

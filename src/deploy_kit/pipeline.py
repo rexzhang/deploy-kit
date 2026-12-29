@@ -25,6 +25,7 @@ from deploy_kit.docker import (
     push_image,
     recreate_container,
     render_run_command,
+    resolve_container_spec,
     stream_image,
 )
 from deploy_kit.errors import ConfigError
@@ -119,26 +120,17 @@ def build_env(
     return image
 
 
-def _container_spec(
-    config: EnvConfigAbc[Any], image: ImageRef, container_name: str
-) -> ContainerSpec:
-    return ContainerSpec.from_config(
-        config.containers[container_name], image=image.full_name()
-    )
-
-
 def _validated_container_specs(
-    config: EnvConfigAbc[Any],
+    project: DeployConfigAbc[Any],
     image: ImageRef,
     container_names: Sequence[str],
 ) -> tuple[ContainerSpec, ...]:
-    missing = [name for name in container_names if name not in config.containers]
-    if missing:
-        raise ConfigError(f"containers.{missing[0]}: unknown container")
-    specs = tuple(_container_spec(config, image, name) for name in container_names)
+    config = project.env
+    specs = tuple(
+        resolve_container_spec(project, name, image=image.full_name())
+        for name in container_names
+    )
     for spec in specs:
-        if not spec.name:
-            raise ConfigError("container.name: required")
         render_run_command(spec, workdir=config.workpath or None)
     return specs
 
@@ -163,7 +155,7 @@ def recreate_env_containers(
     behaviour = _delivery_behaviour(project.delivery)
     if not behaviour.is_local and conn is None:
         raise ConfigError("delivery: SSH connection is required for remote containers")
-    specs = _validated_container_specs(config, image, selected_names)
+    specs = _validated_container_specs(project, image, selected_names)
     for spec in specs:
         recreate_container(
             None if behaviour.is_local else conn,
@@ -198,7 +190,7 @@ def _build_env_plan(
     behaviour = _delivery_behaviour(delivery)
     pull = behaviour.pull and delivery.remote_pull
     specs = (
-        _validated_container_specs(config, image, list(config.containers))
+        _validated_container_specs(project, image, list(config.containers))
         if config.containers
         else ()
     )

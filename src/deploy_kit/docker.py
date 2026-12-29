@@ -14,9 +14,9 @@ import subprocess
 import threading
 from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import BinaryIO, cast
+from typing import Any, BinaryIO, cast
 
 from deploy_kit.config import (
     DEFAULT_CONTAINER_ENV_FILE,
@@ -27,6 +27,7 @@ from deploy_kit.config import (
     BuildConfigAbc,
     Compressor,
     ContainerMount,
+    DeployConfigAbc,
     EnvContainerConfigAbc,
     ImageRef,
     PullPolicy,
@@ -68,6 +69,7 @@ __all__ = [
     "recreate_container",
     "remove_local_image_tags",
     "render_run_command",
+    "resolve_container_spec",
     "run_one_shot",
     "stop_containers",
     "stream_image",
@@ -176,24 +178,42 @@ class ContainerSpec:
 
     @classmethod
     def from_config(
-        cls, container: EnvContainerConfigAbc, *, image: str
+        cls,
+        container: EnvContainerConfigAbc,
+        *,
+        image: str,
+        name: str,
+        env_file: str,
+        network: str,
+        platform: str,
+        restart_policy: str,
     ) -> ContainerSpec:
-        """Build a spec from environment container config and an image name."""
+        """Build a spec from role container config and resolved defaults.
+
+        ``image`` and ``name`` are the resolved spec identity. ``env_file``,
+        ``network``, ``platform``, and ``restart_policy`` are the environment
+        defaults used when the matching container fields are ``None``; explicit
+        empty strings remain empty. Other fields are copied verbatim.
+        """
         return cls(
             image=image,
-            name=container.name,
+            name=name,
             command=container.command or (),
-            network=container.network,
-            platform=container.platform,
+            network=network if container.network is None else container.network,
+            platform=platform if container.platform is None else container.platform,
             publish=container.publish,
-            env_file=container.env_file,
+            env_file=env_file if container.env_file is None else container.env_file,
             env_vars=container.env_vars,
             labels=container.labels,
             volumes=container.volumes,
             mounts=container.mounts,
             healthcheck_cmd=container.healthcheck_cmd,
             healthcheck_options=container.healthcheck_options,
-            restart_policy=container.restart_policy,
+            restart_policy=(
+                restart_policy
+                if container.restart_policy is None
+                else container.restart_policy
+            ),
             ip=container.ip,
         )
 
@@ -213,6 +233,45 @@ class ContainerSpec:
             except ValueError:
                 raise ValidationError("invalid container ip") from None
         _mount_options(self.mounts)
+
+
+def resolve_container_spec(
+    project: DeployConfigAbc[Any],
+    role: str,
+    *,
+    image: str | None = None,
+) -> ContainerSpec:
+    """Resolve one configured role container into a deployment spec.
+
+    Requires project and environment names and an existing role entry. The
+    container name is ``project.container_name(role)``. ``None`` container
+    fields inherit environment-level ``container_env_file``,
+    ``container_network``, ``container_platform``, and
+    ``container_restart_policy``. Labels include ``WATCHTOWER_DISABLE_LABEL``
+    first and remove duplicates while preserving configured order.
+    """
+    env = project.env
+    if not project.name:
+        raise ConfigError("name: required")
+    if not env.name:
+        raise ConfigError("env.name: required")
+    container = env.containers.get(role)
+    if container is None:
+        raise ConfigError(f"env.{env.name}.containers.{role}: required")
+    spec = ContainerSpec.from_config(
+        container,
+        image=project.image_full_name if image is None else image,
+        name=project.container_name(role),
+        env_file=env.container_env_file,
+        network=env.container_network,
+        platform=env.container_platform,
+        restart_policy=env.container_restart_policy,
+    )
+    labels = [WATCHTOWER_DISABLE_LABEL]
+    for label in container.labels:
+        if label not in labels:
+            labels.append(label)
+    return replace(spec, labels=tuple(labels))
 
 
 def _has_control(value: str) -> bool:

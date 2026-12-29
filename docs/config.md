@@ -40,7 +40,7 @@ Validation failures use `ConfigError` containing a key path and a fixed reason. 
 - `RegistryConfigAbc`: `host`, `namespace`, `image`, `untagged_env` (default `"prd"`). `require_components()` reports missing components.
 - `BuildConfigAbc`: base image, platform, build args, pull/inspect/prune policy, and pre-build commands.
 - `EnvConfigAbc`: environment name, SSH settings, `workpath`, container defaults, container delivery overrides, backup paths, nested PostgreSQL/ClickHouse/systemd configuration, container mapping, wheel configuration, post-deploy commands, optional registry override.
-- `EnvContainerConfigAbc`: one container definition: name, command, publish, env file, env vars, labels, volumes, mounts, network, platform, healthcheck, restart policy, IP.
+- `EnvContainerConfigAbc`: one role container definition: command, publish, env file, env vars, labels, volumes, mounts, network, platform, healthcheck, restart policy, IP. `env_file`, `network`, `platform`, and `restart_policy` use `None` to inherit the environment-level `container_*` defaults; explicit empty strings remain empty. The mapping key is the role and the container name is derived from `DeployConfigAbc.container_name(role)`; a `name` key is rejected.
 - `EnvSshConfigAbc`: host, port, user, known hosts, jump host, client keys, passwords/passphrase fields, `use_sudo`, and `load_ssh_config`.
 - `ContainerDeliveryConfigAbc`: effective delivery mode, compressor, remote load command, remote pull platform, restart command.
 - `ContainerDeliveryOverrideConfigAbc`: field-level environment delivery overrides; `None` inherits the top-level value.
@@ -152,7 +152,7 @@ target = "/etc/app.toml"
 read_only = true
 ```
 
-`workpath` and `backups_dir_name` feed path helpers and backup directory calculations. `container_network` defaults to Docker's built-in `bridge` network; configure a custom network explicitly in `deploy.toml`. `containers.<name>` fills `name` from the table key when omitted. `containers.<name>.mounts` declares structured bind mounts with `source`, `target`, and `read_only`; `containers.<name>.ip` optionally pins a static IPv4 address on the configured container network.
+`workpath` and `backups_dir_name` feed path helpers and backup directory calculations. `container_network` defaults to Docker's built-in `bridge` network; configure a custom network explicitly in `deploy.toml`. `containers.<role>` is keyed by role; the deployment container name is always `{project}-{env}-{role}` and `name` is not a container config field. `containers.<role>` fields `env_file`, `network`, `platform`, and `restart_policy` inherit `[env.<env>]` `container_env_file`, `container_network`, `container_platform`, and `container_restart_policy` when omitted or `None`; explicit empty strings remain empty. `containers.<role>.mounts` declares structured bind mounts with `source`, `target`, and `read_only`; `containers.<role>.ip` optionally pins a static IPv4 address on the configured container network.
 
 Delivery defaults come from top-level `[container.delivery]`. The singular `[env.<env>.container.delivery]` table supplies field-level overrides, resolved by `DeployConfigAbc.delivery`; fields omitted or set to `None` inherit from the top-level table. It is distinct from the plural `containers` role mapping. `[env.base.container.delivery]` participates in environment inheritance through the regular `env.base` deep merge, so precedence is top-level defaults < `env.base` overrides < selected environment overrides. `mode` selects normal registry delivery, direct image streaming, or local-only operations. `restart_command` is a project-owned command template; when set, pipeline execution uses it instead of automatic container recreation.
 
@@ -193,13 +193,13 @@ Wheel settings belong only to the selected environment: `[env.<env>.wheel].depen
 - `image_full_name` returns `image_ref.full_name()`.
 - `ssh_target` returns `env.to_ssh_target()`, raising `ConfigError` when no SSH host is configured.
 - `container_name(role)` returns the deterministic name `{name}-{env.name}-{role}`.
-- `deployment_context_for(application_containers=())` builds `DeploymentContext`, which separates runtime identity from database configuration: application name, environment name, workpath, network, env file, application containers, and backup path settings.
+- `deployment_context_for(application_containers=())` builds `DeploymentContext`, which separates runtime identity from database configuration: application name, environment name, workpath, network, env file, application containers, backup path settings, and the `backup_host_path` property.
 
 Derived properties validate lazily when accessed. Use properties for zero-argument derived values and methods for parameterized behavior. Keep effective configuration fields non-Optional when they have a cross-project default; project-required fields supplied by `deploy.toml` may use empty string, empty tuple, or `None` sentinels with `ConfigError` validation. Override configuration classes such as `ContainerDeliveryOverrideConfigAbc` deliberately use `None` to mean inherit from the top-level default.
 
 ## Command templates
 
-`render_command_template()` safely expands project command templates. Supported placeholders are `{project}`, `{env}`, `{workpath}`, `{image}`, and `{container:<name>}`. Values are shell-quoted by the kit; `${environment_variable}` and other shell parameter expansions are left intact. Unknown placeholders or unknown container names raise `ConfigError`. Prefer templates for restart and post-deploy commands instead of manually concatenating shell fragments.
+`render_command_template()` safely expands project command templates. Supported placeholders are `{project}`, `{env}`, `{workpath}`, `{image}`, and `{container:<role>}`; the container placeholder expands to `{project}-{env}-{role}`. Values are shell-quoted by the kit; `${environment_variable}` and other shell parameter expansions are left intact. Unknown placeholders or unknown container roles raise `ConfigError`. Prefer templates for restart and post-deploy commands instead of manually concatenating shell fragments.
 
 ## Shared constants
 

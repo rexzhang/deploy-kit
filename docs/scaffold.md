@@ -247,7 +247,7 @@ def logs_command_for(
     grep: str = "",
     tail: int | None = None,
 ) -> str:
-    container = cfg.env.containers[role].name
+    container = cfg.container_name(role)
     return logs_command(container, since=since, grep=grep, tail=tail)
 
 

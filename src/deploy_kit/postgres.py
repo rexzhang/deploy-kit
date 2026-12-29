@@ -42,6 +42,7 @@ __all__ = [
     "RestoreMode",
     "RestorePreflight",
     "backup_dir_prelude",
+    "backup_dir_setup_prelude",
     "backup_prune_cmd",
     "download_remote_backup",
     "load_remote_backup",
@@ -321,8 +322,10 @@ def _env_file_expr(deployment: DeploymentContext) -> str:
 
 
 def _backup_dir_expr(deployment: DeploymentContext) -> str:
-    raw = deployment.backups_path or deployment.backups_dir_name
-    return _remote_work_path(raw, default="backups")
+    raw = deployment.backups_path or deployment.backups_dir_name or "backups"
+    if raw.startswith(("/", "~")):
+        return path_expr(deployment.backup_host_path)
+    return f'"$work"/{shlex.quote(raw)}'
 
 
 def backup_dir_prelude(deployment: DeploymentContext) -> str:
@@ -338,6 +341,16 @@ def backup_dir_prelude(deployment: DeploymentContext) -> str:
         f"work=$(cd {path_expr(deployment.workpath)} && pwd -P)\n"
         f"backup_dir={_backup_dir_expr(deployment)}\n"
     )
+
+
+def backup_dir_setup_prelude(deployment: DeploymentContext) -> str:
+    """Return backup_dir_prelude plus directory creation and workdir change.
+
+    Defines ``work`` and ``backup_dir``, runs ``mkdir -p "$backup_dir"``, and
+    changes to the resolved ``$work`` directory. Use when a one-shot operation
+    needs an existing backup directory and workpath-relative commands.
+    """
+    return backup_dir_prelude(deployment) + 'mkdir -p "$backup_dir"\n' + 'cd "$work"\n'
 
 
 def require_admin_database_uri(config: PostgresConfigAbc) -> DatabaseCredentials:
@@ -891,7 +904,7 @@ sync
 rm -f -- "$dtmp" "$mtmp"
 trap - EXIT
 """
-    prelude = backup_dir_prelude(deployment) + 'mkdir -p "$backup_dir"\n'
+    prelude = backup_dir_setup_prelude(deployment)
     pgpassword = shlex.quote(f"PGPASSWORD={admin_creds.password}")
     docker = (
         f"docker run --rm --network {deployment.network}"

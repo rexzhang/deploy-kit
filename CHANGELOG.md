@@ -3,6 +3,11 @@
 ## Next
 
 - Breaking change:
+  - refactor(config)!: inherit environment container defaults in role resolution
+    - Make EnvContainerConfigAbc env_file/network/platform/restart_policy nullable None defaults resolved from env.container_*, and remove the container name field and table-key backfill
+    - Update render_command_template container placeholders to derive deterministic project-env-role names
+  - refactor(docker)!: resolve role container specs with deterministic names and default labels
+    - Require explicit identity and environment defaults in ContainerSpec.from_config, add resolve_container_spec(project, role, *, image=None), and use it in pipeline resolution with deterministic names and first-position Watchtower disable label
   - refactor(config)!: promote container roles and role selection to kit
     - Add ContainerConfigAbc.roles, DeployConfigAbc.roles, and parse_roles(spec, allowed); declare roles at top-level container.roles instead of the TOML root
     - Move comma-separated role selection parsing and validation out of consumer tools.deploy
@@ -14,6 +19,10 @@
   - refactor(config)!: replace bind_mounts with structured ContainerMount config
     - Add ContainerMount(source, target, read_only=False) and mounts fields on EnvContainerConfigAbc and ContainerSpec, render :ro, and pass mounts through from_config; existing bind_mounts callers must use mounts=(ContainerMount(...),)
 - Features:
+  - feat(config): expose DeploymentContext.backup_host_path
+    - Resolve absolute, ~, or workpath-relative backup host paths for ContainerMount sources
+  - feat(postgres): add backup_dir_setup_prelude
+    - Provide prepared backup directory shell setup with mkdir and workdir change; reuse it in run_backup_container
   - feat(docker): support static container IP in ContainerSpec and container config
     - Add ContainerSpec.ip and EnvContainerConfigAbc.ip validated as IPv4 on a configured network and rendered as --ip
 - Docs:

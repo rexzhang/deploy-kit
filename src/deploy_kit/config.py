@@ -358,6 +358,21 @@ class DeploymentContext:
         """Return the deterministic container name ``{app_name}-{env_name}-{role}``."""
         return _deployment_container_name(self.app_name, self.env_name, role)
 
+    @property
+    def backup_host_path(self) -> str:
+        """Return the backup directory host path for ``ContainerMount.source``.
+
+        An absolute or ``~`` prefixed ``backups_path`` is returned as
+        configured; otherwise ``backups_path or backups_dir_name or
+        "backups"`` is joined under the deployment workpath, returning
+        ``/{raw}`` when the workpath is empty.
+        """
+        raw = self.backups_path or self.backups_dir_name or "backups"
+        if raw.startswith(("/", "~")):
+            return raw
+        work = self.workpath.rstrip("/")
+        return f"{work}/{raw}" if work else f"/{raw}"
+
 
 @dataclass(frozen=True, slots=True)
 class EnvSshConfigAbc:
@@ -569,29 +584,30 @@ class ContainerMount:
 
 @dataclass(frozen=True, slots=True)
 class EnvContainerConfigAbc:
-    """One container definition under ``env.<env>.containers.<key>``.
+    """One role container definition under ``env.<env>.containers.<role>``.
 
-    The container name defaults to the TOML table key if omitted. Command is an
-    argv tuple; environment variables are ordered key/value pairs; labels and
-    volumes are Docker strings; ``mounts`` are structured ``ContainerMount``
-    entries. Network, platform, healthcheck, and restart defaults come from
-    shared deploy-kit constants. ``ip`` optionally pins a static IPv4 address
-    on the configured network.
+    The mapping key is the role and ``DeployConfigAbc.container_name(role)``
+    supplies the deployment container name. Command is an argv tuple;
+    environment variables are ordered key/value pairs; labels and volumes are
+    Docker strings; ``mounts`` are structured ``ContainerMount`` entries.
+    ``env_file``, ``network``, ``platform``, and ``restart_policy`` default to
+    ``None`` meaning inherit the environment-level ``container_*`` default; an
+    explicit empty string remains an explicit empty value. ``ip`` optionally
+    pins a static IPv4 address on the configured network.
     """
 
-    name: str = ""
     command: tuple[str, ...] = ()
     publish: str = ""
-    env_file: str = DEFAULT_CONTAINER_ENV_FILE
+    env_file: str | None = None
     env_vars: tuple[tuple[str, str], ...] = ()
     labels: tuple[str, ...] = ()
     volumes: tuple[str, ...] = ()
     mounts: tuple[ContainerMount, ...] = ()
-    network: str = DEFAULT_CONTAINER_NETWORK
-    platform: str = DEFAULT_CONTAINER_PLATFORM
+    network: str | None = None
+    platform: str | None = None
     healthcheck_cmd: str = ""
     healthcheck_options: str = DEFAULT_HEALTHCHECK_OPTIONS
-    restart_policy: str = DEFAULT_CONTAINER_RESTART_POLICY
+    restart_policy: str | None = None
     ip: str = ""
 
 
@@ -877,12 +893,8 @@ def _normalize_build(raw: object, path: str) -> dict[str, object]:
     return data
 
 
-def _normalize_container(name: str, raw: object, path: str) -> dict[str, object]:
+def _normalize_container(raw: object, path: str) -> dict[str, object]:
     data = _as_table(raw, path)
-    if "name" not in data:
-        data["name"] = name
-    elif not isinstance(data["name"], str):
-        raise _error(f"{path}.name", "must be a string")
     if "env_vars" in data:
         data["env_vars"] = _normalize_pairs(data["env_vars"], f"{path}.env_vars")
     return data
@@ -1217,7 +1229,7 @@ def render_command_template(
                 raise ConfigError(
                     f"template.container:{name}: unknown container reference"
                 )
-            result.append(shlex.quote(containers[name].name))
+            result.append(shlex.quote(_deployment_container_name(project, env, name)))
         else:
             raise ConfigError(f"template.{token}: unknown placeholder")
         index = match.end()
@@ -1295,7 +1307,6 @@ def _normalize_env_section(
         containers_raw = _as_table(merged["containers"], f"{env_path}.containers")
         merged["containers"] = {
             container_name: _normalize_container(
-                container_name,
                 raw_container,
                 f"{env_path}.containers.{container_name}",
             )
