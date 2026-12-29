@@ -1,7 +1,3 @@
-[build-system]
-requires = ["setuptools>=64", "wheel"]
-build-backend = "setuptools.build_meta"
-
 [project]
 name = "deploy-kit"
 version = "0.4.0"
@@ -19,17 +15,9 @@ dependencies = [
 Documentation = "https://github.com/rexzhang/deploy-kit/blob/main/docs/index.md"
 Repository = "https://github.com/rexzhang/deploy-kit"
 
-[tool.setuptools.packages.find]
-where = ["src"]
-
-[tool.setuptools.package-data]
-deploy_kit = ["py.typed", "CONVENTIONS.md"]
-
-[tool.pytest.ini_options]
-testpaths = ["tests"]
-markers = [
-  "integration: requires Docker and a reachable temporary PostgreSQL cluster",
-]
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
 
 [tool.isort]
 profile = "black"
@@ -38,3 +26,15 @@ profile = "black"
 strict = true
 python_version = "3.11"
 files = ["src"]
+
+[tool.pytest.ini_options]
+markers = [
+  "integration: requires Docker and a reachable temporary PostgreSQL cluster",
+]
+testpaths = ["tests"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+deploy_kit = ["py.typed", "CONVENTIONS.md"]
