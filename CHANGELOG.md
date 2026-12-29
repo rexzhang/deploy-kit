@@ -3,6 +3,9 @@
 ## Next
 
 - Breaking change:
+  - refactor(config)!: promote container roles and role selection to kit
+    - Add ContainerConfigAbc.roles, DeployConfigAbc.roles, and parse_roles(spec, allowed); declare roles at top-level container.roles instead of the TOML root
+    - Move comma-separated role selection parsing and validation out of consumer tools.deploy
   - refactor(config)!: layer container delivery defaults and environment overrides
     - Move delivery defaults to container.delivery, add field-level env.<env>.container.delivery overrides resolved through DeployConfigAbc.delivery, and remove EnvContainerDeliveryConfigAbc and env.container_delivery
     - Change recreate_env_containers to accept DeployConfigAbc and resolve delivery from project.delivery

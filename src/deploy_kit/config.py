@@ -69,6 +69,7 @@ __all__ = [
     "WheelBuildConfigAbc",
     "WheelConfigAbc",
     "WheelDeliveryConfigAbc",
+    "parse_roles",
     "render_command_template",
 ]
 
@@ -668,8 +669,11 @@ class EnvConfigAbc(Generic[_TContainer]):
 class ContainerConfigAbc:
     """Top-level container settings at ``container``.
 
-    Nests the default registry configuration, image build settings, and default
-    container delivery settings.
+    Nests the default registry configuration, image build settings, default
+    container delivery settings, and the ordered container role allowlist.
+    ``roles`` is project-wide and environment-independent; role container
+    definitions live under ``env.<env>.containers.<role>``. An empty tuple
+    means roles are not configured.
     """
 
     registry: RegistryConfigAbc = field(default_factory=RegistryConfigAbc)
@@ -677,6 +681,7 @@ class ContainerConfigAbc:
     delivery: ContainerDeliveryConfigAbc = field(
         default_factory=ContainerDeliveryConfigAbc
     )
+    roles: tuple[str, ...] = ()
 
 
 _TEnv = TypeVar("_TEnv", bound=EnvConfigAbc[Any])
@@ -747,6 +752,11 @@ class DeployConfigAbc(Generic[_TEnv]):
         )
 
     @property
+    def roles(self) -> tuple[str, ...]:
+        """Return the top-level container role allowlist in order."""
+        return self.container.roles
+
+    @property
     def image_ref(self) -> ImageRef:
         """Return the image reference derived from registry and environment."""
         return ImageRef.for_env(self.registry, self.env.name)
@@ -788,6 +798,29 @@ class DeployConfigAbc(Generic[_TEnv]):
             backups_path=env.backups_path,
             backups_dir_name=env.backups_dir_name,
         )
+
+
+def parse_roles(spec: str, allowed: Sequence[str]) -> tuple[str, ...]:
+    """Parse a comma-separated role selection against configured roles.
+
+    An empty or whitespace-only ``spec`` selects every allowed role in order.
+    Otherwise entries are stripped, empty segments are ignored, and every
+    selected role must appear in ``allowed``. Raises ``ConfigError`` when
+    ``allowed`` is empty or a selected role is unknown.
+    """
+    roles = tuple(allowed)
+    if not roles:
+        raise ConfigError("container.roles: required")
+    selected = tuple(item.strip() for item in spec.split(",") if item.strip())
+    if not selected:
+        return roles
+    unknown = [item for item in selected if item not in roles]
+    if unknown:
+        raise ConfigError(
+            f"container.roles: unknown roles: {', '.join(unknown)}; "
+            f"valid: {', '.join(roles)}"
+        )
+    return selected
 
 
 def _error(path: str, reason: str) -> ConfigError:

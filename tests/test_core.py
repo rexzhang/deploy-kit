@@ -45,6 +45,7 @@ from deploy_kit.config import (
     WheelConfigAbc,
     WheelDeliveryConfigAbc,
     _load_config,
+    parse_roles,
     render_command_template,
 )
 from deploy_kit.docker import ImageRef
@@ -136,6 +137,12 @@ WHEEL_NAME = "demo-1.2.0-py3-none-any.whl"
 WHEEL_VERSION = "1.2.0"
 CONTAINER_KEY = "web"
 CONTAINER_NAME = "demo-dev-web"
+ROLE_WEB = "web"
+ROLE_TASKS = "tasks"
+ROLE_SCHEDULER = "scheduler"
+UNKNOWN_ROLE = "worker"
+CONFIGURED_ROLES = (ROLE_WEB, ROLE_TASKS, ROLE_SCHEDULER)
+ROLE_SELECTION = f" {ROLE_WEB} , {ROLE_SCHEDULER} "
 STAGING_ONE = "one"
 STAGING_TWO = "two"
 PRD_ENV = DeployEnv.PRD.value
@@ -229,6 +236,9 @@ def test_config_loads_nested_tables_and_defaults(tmp_path: Path) -> None:
     path = _write_config(
         tmp_path,
         f"""
+[container]
+roles = ["web", "tasks", "scheduler"]
+
 [container.registry]
 host = "{REGISTRY_HOST}"
 namespace = "{REGISTRY_NAMESPACE}"
@@ -294,6 +304,8 @@ pip_timeout = {UPLOAD_TIMEOUT}
     assert project.container.registry.host == REGISTRY_HOST
     assert project.container.build is not None
     assert project.container.build.build_args == (("FOO", "bar"),)
+    assert project.container.roles == CONFIGURED_ROLES
+    assert project.roles == CONFIGURED_ROLES
     assert project.wheel.build.repo_dir == (tmp_path / "pkg").resolve()
     assert project.wheel.delivery.remote_dir == REMOTE_DIR
     env = project.env
@@ -446,7 +458,9 @@ def test_config_defaults_allow_missing_optional_sections(tmp_path: Path) -> None
     assert env.backups_path == ""
     assert env.backups_dir_name == "backups"
     assert project.container.delivery.mode is DeliveryMode.REGISTRY
+    assert project.container.roles == ()
     assert project.delivery.mode is DeliveryMode.REGISTRY
+    assert project.roles == ()
     assert env.container.delivery.mode is None
     assert env.wheel.build.dist_name == ""
     assert env.wheel.delivery.remote_dir == ""
@@ -457,6 +471,39 @@ def test_config_defaults_allow_missing_optional_sections(tmp_path: Path) -> None
         _ = project.image_ref
     with pytest.raises(ConfigError, match=REGISTRY_PATH_PATTERN):
         _ = project.image_full_name
+
+
+def test_config_roles_reject_old_and_invalid_shapes(tmp_path: Path) -> None:
+    cases = (
+        ('roles = ["web"]\n[env.dev]\n', r"deploy\.roles"),
+        ('[container]\nroles = "web"\n[env.dev]\n', r"container\.roles"),
+        ("[container]\nroles = [1]\n[env.dev]\n", r"container\.roles"),
+    )
+    for content, pattern in cases:
+        path = _write_config(tmp_path, content)
+        with pytest.raises(ConfigError, match=pattern):
+            DeployConfig.from_toml(path, env=DEV_ENV)
+
+
+def test_parse_roles_selects_configured_roles() -> None:
+    assert parse_roles("", CONFIGURED_ROLES) == CONFIGURED_ROLES
+    assert parse_roles("  ,  ", CONFIGURED_ROLES) == CONFIGURED_ROLES
+    assert parse_roles(ROLE_SELECTION, CONFIGURED_ROLES) == (
+        ROLE_WEB,
+        ROLE_SCHEDULER,
+    )
+    with pytest.raises(ConfigError, match=r"container\.roles: required"):
+        parse_roles("", ())
+    with pytest.raises(ConfigError, match=r"container\.roles: unknown roles"):
+        parse_roles(UNKNOWN_ROLE, CONFIGURED_ROLES)
+
+
+def test_config_roles_property_reads_programmatic_container_config() -> None:
+    project = DeployConfig(
+        container=ContainerConfig(roles=CONFIGURED_ROLES),
+        env=EnvConfig(name=DEV_ENV),
+    )
+    assert project.roles == CONFIGURED_ROLES
 
 
 def test_config_from_toml_defaults_to_current_directory(

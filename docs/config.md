@@ -36,8 +36,8 @@ Validation failures use `ConfigError` containing a key path and a fixed reason. 
 
 ## Configuration hierarchy
 
-- `DeployConfigAbc`: top-level `env`, `name`, and `container`. Provides derived properties `wheel`, `registry`, `delivery`, `image_ref`, `image_full_name`, and `ssh_target`, plus `container_name(role)` and `deployment_context_for(application_containers=())`.
-- `ContainerConfigAbc`: top-level `registry`, `build`, and `delivery`.
+- `DeployConfigAbc`: top-level `env`, `name`, and `container`. Provides derived properties `wheel`, `registry`, `delivery`, `roles`, `image_ref`, `image_full_name`, and `ssh_target`, plus `container_name(role)` and `deployment_context_for(application_containers=())`.
+- `ContainerConfigAbc`: top-level `registry`, `build`, `delivery`, and `roles`.
 - `RegistryConfigAbc`: `host`, `namespace`, `image`, `untagged_env` (default `"prd"`). `require_components()` reports missing components.
 - `BuildConfigAbc`: base image, platform, build args, pull/inspect/prune policy, and pre-build commands.
 - `EnvConfigAbc`: environment name, SSH settings, `workpath`, container defaults, container delivery overrides, backup paths, nested PostgreSQL/ClickHouse/systemd configuration, container mapping, wheel configuration, post-deploy commands, optional registry override.
@@ -89,6 +89,15 @@ host = "registry.example.test"
 namespace = "example-team"
 image = "example-app"
 untagged_env = "prd"
+```
+
+## Container roles
+
+Top-level `[container] roles` declares the project-wide ordered allowlist of deployable container roles. Roles are environment-independent; the plural `[env.<env>.containers.<role>]` tables map those roles to container definitions. `DeployConfigAbc.roles` returns the configured tuple, and `parse_roles(spec, allowed)` parses comma-separated CLI selections: an empty or whitespace-only spec selects every allowed role in order, entries are stripped and empty segments are ignored, and unknown roles or an empty configured list raise `ConfigError`.
+
+```toml
+[container]
+roles = ["web", "tasks", "scheduler"]
 ```
 
 ## Environment and delivery settings
@@ -163,6 +172,7 @@ Wheel settings belong only to the selected environment: `[env.<env>.wheel].depen
 - `wheel` returns the selected environment's wheel configuration.
 - `registry` validates and returns the selected environment's registry override, or the top-level registry.
 - `delivery` returns effective delivery settings by applying non-None `env.<env>.container.delivery` fields over `container.delivery` defaults.
+- `roles` returns the top-level `container.roles` tuple in order.
 - `image_ref` constructs the image reference for the selected environment.
 - `image_full_name` returns `image_ref.full_name()`.
 - `ssh_target` returns `env.to_ssh_target()`, raising `ConfigError` when no SSH host is configured.

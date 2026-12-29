@@ -88,6 +88,9 @@ If the project needs extra fields, declare them on a concrete subclass as descri
 ```toml
 name = "example-app"
 
+[container]
+roles = ["app"]
+
 [container.registry]
 host = "registry.example.test"
 namespace = "example-team"
@@ -120,7 +123,7 @@ known_hosts = "~/.ssh/known_hosts"
 command = ["/usr/local/bin/start-app"]
 ```
 
-Environment names, hosts, paths, and image references above are placeholders. `deploy-kit` validates configuration keys and types but does not store real credentials for the project.
+Environment names, hosts, paths, and image references above are placeholders. `[container] roles` declares the ordered role allowlist used by the CLI, with container definitions under `[env.<env>.containers.<role>]`; parse `--roles` selections with `deploy_kit.config.parse_roles`. `deploy-kit` validates configuration keys and types but does not store real credentials for the project.
 
 ## Module entry point and runtime
 
