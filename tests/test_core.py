@@ -22,7 +22,10 @@ from deploy_kit.config import (
     DEFAULT_PG_IMAGE,
     BuildConfigAbc,
     ClickHouseConfigAbc,
+    Compressor,
     ContainerConfigAbc,
+    ContainerDeliveryConfigAbc,
+    ContainerDeliveryOverrideConfigAbc,
     ContainerMount,
     DeliveryMode,
     DeployConfigAbc,
@@ -30,7 +33,7 @@ from deploy_kit.config import (
     DeploymentContext,
     EnvConfigAbc,
     EnvContainerConfigAbc,
-    EnvContainerDeliveryConfigAbc,
+    EnvContainerOverridesConfigAbc,
     EnvSshConfigAbc,
     PostgresConfigAbc,
     PullPolicy,
@@ -87,6 +90,10 @@ URI = f"postgresql://user:{SECRET}@db.example/app"
 REGISTRY_HOST = "registry.example.com"
 REGISTRY_NAMESPACE = "example"
 IMAGE_NAME = "demo"
+DELIVERY_TOP_LOAD_COMMAND = "gunzip -c | docker load"
+DELIVERY_TOP_RESTART_COMMAND = "restart-top"
+DELIVERY_OVERRIDE_LOAD_COMMAND = "custom-load"
+DELIVERY_OVERRIDE_PLATFORM = "linux/arm64"
 ENV_REGISTRY_HOST = "env-registry.example.com"
 ENV_REGISTRY_NAMESPACE = "env-example"
 ENV_REGISTRY_IMAGE = "env-demo"
@@ -154,9 +161,15 @@ class BuildConfig(BuildConfigAbc):
 
 
 @dataclass(frozen=True, slots=True)
+class ContainerDeliveryConfig(ContainerDeliveryConfigAbc):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
 class ContainerConfig(ContainerConfigAbc):
     registry: RegistryConfig = field(default_factory=RegistryConfig)
     build: BuildConfig = field(default_factory=BuildConfig)
+    delivery: ContainerDeliveryConfig = field(default_factory=ContainerDeliveryConfig)
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,11 +194,6 @@ class EnvSshConfig(EnvSshConfigAbc):
 
 
 @dataclass(frozen=True, slots=True)
-class EnvContainerDeliveryConfig(EnvContainerDeliveryConfigAbc):
-    pass
-
-
-@dataclass(frozen=True, slots=True)
 class EnvContainerConfig(EnvContainerConfigAbc):
     pass
 
@@ -193,9 +201,6 @@ class EnvContainerConfig(EnvContainerConfigAbc):
 @dataclass(frozen=True, slots=True)
 class EnvConfig(EnvConfigAbc[EnvContainerConfig]):
     ssh: EnvSshConfig = field(default_factory=EnvSshConfig)
-    container_delivery: EnvContainerDeliveryConfig = field(
-        default_factory=EnvContainerDeliveryConfig
-    )
     containers: dict[str, EnvContainerConfig] = field(default_factory=dict)
     wheel: WheelConfig = field(default_factory=WheelConfig)
     web_publish: str = ""
@@ -236,6 +241,10 @@ pull_base = "check"
 [container.build.build_args]
 FOO = "bar"
 
+[container.delivery]
+mode = "registry"
+compressor = "zstd"
+
 [env.base]
 workpath = "{WORKPATH}"
 container_env_file = "container.env"
@@ -255,10 +264,6 @@ pip_timeout = {PIP_TIMEOUT}
 host = "{SSH_HOST}"
 user = "{SSH_USER}"
 port = 22
-
-[env.base.container_delivery]
-mode = "registry"
-compressor = "zstd"
 
 [env.base.containers.web]
 command = ["web"]
@@ -297,7 +302,7 @@ pip_timeout = {UPLOAD_TIMEOUT}
     assert env.ssh.host == "dev.example.com"
     assert env.ssh.user == SSH_USER
     assert env.web_publish == "0.0.0.0:20101"
-    assert env.container_delivery.mode is DeliveryMode.REGISTRY
+    assert project.delivery.mode is DeliveryMode.REGISTRY
     assert env.containers[CONTAINER_KEY].name == CONTAINER_KEY
     assert isinstance(env.containers[CONTAINER_KEY], EnvContainerConfig)
     assert env.containers[CONTAINER_KEY].env_vars == (("FOO", "1"),)
@@ -440,7 +445,9 @@ def test_config_defaults_allow_missing_optional_sections(tmp_path: Path) -> None
     assert env.container_restart_policy == DEFAULT_CONTAINER_RESTART_POLICY
     assert env.backups_path == ""
     assert env.backups_dir_name == "backups"
-    assert env.container_delivery.mode is DeliveryMode.REGISTRY
+    assert project.container.delivery.mode is DeliveryMode.REGISTRY
+    assert project.delivery.mode is DeliveryMode.REGISTRY
+    assert env.container.delivery.mode is None
     assert env.wheel.build.dist_name == ""
     assert env.wheel.delivery.remote_dir == ""
     assert env.containers == {}
@@ -536,8 +543,12 @@ def test_config_policy_error_paths_use_nested_keys(tmp_path: Path) -> None:
         ),
         ('[container.build]\nprune = "bad"\n[env.dev]\n', r"container\.build\.prune"),
         (
-            '[env.dev.container_delivery]\ncompressor = "bad"\n',
-            r"env\.dev\.container_delivery\.compressor",
+            '[container.delivery]\nmode = "bad"\n[env.dev]\n',
+            r"container\.delivery\.mode",
+        ),
+        (
+            '[env.dev.container.delivery]\ncompressor = "bad"\n',
+            r"env\.dev\.container\.delivery\.compressor",
         ),
         (
             '[env.dev.wheel.delivery]\nreinstall = "bad"\n',
@@ -574,8 +585,10 @@ def test_config_programmatic_policy_errors_use_nested_paths() -> None:
         BuildConfig(pull_base="bad")  # type: ignore[arg-type]
     with pytest.raises(ConfigError, match=r"wheel\.delivery\.reinstall"):
         WheelDeliveryConfig(reinstall="bad")  # type: ignore[arg-type]
-    with pytest.raises(ConfigError, match=r"container_delivery\.compressor"):
-        EnvContainerDeliveryConfig(compressor="bad")  # type: ignore[arg-type]
+    with pytest.raises(ConfigError, match=r"container\.delivery\.compressor"):
+        ContainerDeliveryConfig(compressor="bad")  # type: ignore[arg-type]
+    with pytest.raises(ConfigError, match=r"env\.container\.delivery\.compressor"):
+        ContainerDeliveryOverrideConfigAbc(compressor="bad")  # type: ignore[arg-type]
 
 
 def test_config_policy_enums_coerce_strings_and_keep_defaults() -> None:
@@ -594,6 +607,141 @@ def test_config_policy_enums_coerce_strings_and_keep_defaults() -> None:
     assert BuildConfig().prune is PullPolicy.SKIP
     assert WheelDeliveryConfig().reinstall is ReinstallMode.SAME_VERSION
     assert WheelDeliveryConfig().uninstall_failure is UninstallFailurePolicy.ABORT
+    delivery = ContainerDeliveryConfig(
+        mode=DeliveryMode.STREAM.value,  # type: ignore[arg-type]
+        compressor=Compressor.GZIP.value,  # type: ignore[arg-type]
+    )
+    assert delivery.mode is DeliveryMode.STREAM
+    assert delivery.compressor is Compressor.GZIP
+    override = ContainerDeliveryOverrideConfigAbc(
+        mode=DeliveryMode.STREAM.value,  # type: ignore[arg-type]
+        compressor=Compressor.GZIP.value,  # type: ignore[arg-type]
+    )
+    assert override.mode is DeliveryMode.STREAM
+    assert override.compressor is Compressor.GZIP
+    assert ContainerDeliveryOverrideConfigAbc().mode is None
+
+
+def test_config_delivery_merges_top_level_and_env_override(tmp_path: Path) -> None:
+    path = _write_config(
+        tmp_path,
+        f"""
+[container.delivery]
+mode = "registry"
+compressor = "{Compressor.GZIP.value}"
+remote_load_command = "{DELIVERY_TOP_LOAD_COMMAND}"
+remote_pull = true
+remote_pull_platform = "{DEFAULT_CONTAINER_PLATFORM}"
+restart_command = "{DELIVERY_TOP_RESTART_COMMAND}"
+
+[env.dev]
+[env.dev.container.delivery]
+mode = "stream"
+remote_load_command = ""
+remote_pull = false
+remote_pull_platform = "{DELIVERY_OVERRIDE_PLATFORM}"
+restart_command = ""
+""",
+    )
+    project = DeployConfig.from_toml(path, env=DEV_ENV)
+    delivery = project.delivery
+    assert delivery.mode is DeliveryMode.STREAM
+    assert delivery.compressor is Compressor.GZIP
+    assert delivery.remote_load_command == ""
+    assert delivery.remote_pull is False
+    assert delivery.remote_pull_platform == DELIVERY_OVERRIDE_PLATFORM
+    assert delivery.restart_command == ""
+    assert project.container.delivery.remote_load_command == DELIVERY_TOP_LOAD_COMMAND
+    assert project.env.container.delivery.compressor is None
+
+
+def test_config_delivery_env_base_precedence(tmp_path: Path) -> None:
+    path = _write_config(
+        tmp_path,
+        f"""
+[container.delivery]
+mode = "registry"
+compressor = "zstd"
+remote_pull_platform = "{DEFAULT_CONTAINER_PLATFORM}"
+
+[env.base.container.delivery]
+compressor = "{Compressor.GZIP.value}"
+remote_pull = false
+
+[env.dev]
+[env.dev.container.delivery]
+mode = "stream"
+
+[env.prd]
+""",
+    )
+    dev = DeployConfig.from_toml(path, env=DEV_ENV).delivery
+    assert dev.mode is DeliveryMode.STREAM
+    assert dev.compressor is Compressor.GZIP
+    assert dev.remote_pull is False
+    assert dev.remote_pull_platform == DEFAULT_CONTAINER_PLATFORM
+    prd = DeployConfig.from_toml(path, env=PRD_ENV).delivery
+    assert prd.mode is DeliveryMode.REGISTRY
+    assert prd.compressor is Compressor.GZIP
+    assert prd.remote_pull is False
+
+
+def test_config_delivery_rejects_old_and_invalid_shapes(tmp_path: Path) -> None:
+    cases = (
+        (
+            '[env.dev.container_delivery]\nmode = "stream"\n',
+            r"env\.dev\.container_delivery",
+        ),
+        ('[env.dev.container]\nunknown = "x"\n', r"env\.dev\.container\.unknown"),
+        (
+            '[env.dev.container]\ndelivery = "x"\n',
+            r"env\.dev\.container\.delivery",
+        ),
+        (
+            '[env.dev.container.delivery]\nunknown = "x"\n',
+            r"env\.dev\.container\.delivery\.unknown",
+        ),
+        ("[env.dev]\ncontainer = []\n", r"env\.dev\.container"),
+    )
+    for content, pattern in cases:
+        path = _write_config(tmp_path, content)
+        with pytest.raises(ConfigError, match=pattern):
+            DeployConfig.from_toml(path, env=DEV_ENV)
+
+
+def test_config_delivery_property_merges_programmatic_config() -> None:
+    project = DeployConfig(
+        name=IMAGE_NAME,
+        container=ContainerConfig(
+            registry=RegistryConfig(REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME),
+            build=BuildConfig(base_image=BASE_IMAGE),
+            delivery=ContainerDeliveryConfig(
+                mode=DeliveryMode.REGISTRY,
+                compressor=Compressor.GZIP,
+                remote_load_command=DELIVERY_TOP_LOAD_COMMAND,
+                remote_pull=True,
+                remote_pull_platform=DEFAULT_CONTAINER_PLATFORM,
+                restart_command=DELIVERY_TOP_RESTART_COMMAND,
+            ),
+        ),
+        env=EnvConfig(
+            name=DEV_ENV,
+            container=EnvContainerOverridesConfigAbc(
+                delivery=ContainerDeliveryOverrideConfigAbc(
+                    mode=DeliveryMode.STREAM,
+                    remote_pull=False,
+                    remote_load_command="",
+                )
+            ),
+        ),
+    )
+    delivery = project.delivery
+    assert delivery.mode is DeliveryMode.STREAM
+    assert delivery.compressor is Compressor.GZIP
+    assert delivery.remote_load_command == ""
+    assert delivery.remote_pull is False
+    assert delivery.remote_pull_platform == DEFAULT_CONTAINER_PLATFORM
+    assert delivery.restart_command == DELIVERY_TOP_RESTART_COMMAND
 
 
 def test_config_registry_requires_top_level_components(tmp_path: Path) -> None:
@@ -1896,12 +2044,15 @@ class SilentExecutor:
         return ""
 
 
-def _project_with(env: EnvConfig) -> DeployConfig:
+def _project_with(
+    env: EnvConfig, *, delivery: ContainerDeliveryConfig | None = None
+) -> DeployConfig:
     return DeployConfig(
         name=IMAGE_NAME,
         container=ContainerConfig(
             registry=RegistryConfig(REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME),
             build=BuildConfig(base_image=BASE_IMAGE),
+            delivery=delivery or ContainerDeliveryConfig(),
         ),
         env=env,
     )
@@ -1909,13 +2060,11 @@ def _project_with(env: EnvConfig) -> DeployConfig:
 
 def test_pipeline_connects_lazily_only_after_successful_push() -> None:
     executor = SilentExecutor()
-    env = EnvConfig(
-        name=PRD_ENV,
-        container_delivery=EnvContainerDeliveryConfig(
-            mode=DeliveryMode.REGISTRY, remote_pull=False
-        ),
+    env = EnvConfig(name=PRD_ENV)
+    project = _project_with(
+        env,
+        delivery=ContainerDeliveryConfig(mode=DeliveryMode.REGISTRY, remote_pull=False),
     )
-    project = _project_with(env)
     image = ImageRef(REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME, None)
     created: list[FakeConnection] = []
 
@@ -1929,11 +2078,11 @@ def test_pipeline_connects_lazily_only_after_successful_push() -> None:
     env = EnvConfig(
         name=PRD_ENV,
         ssh=EnvSshConfig(host=SSH_HOST, user=SSH_USER),
-        container_delivery=EnvContainerDeliveryConfig(
-            mode=DeliveryMode.REGISTRY, remote_pull=True
-        ),
     )
-    project = _project_with(env)
+    project = _project_with(
+        env,
+        delivery=ContainerDeliveryConfig(mode=DeliveryMode.REGISTRY, remote_pull=True),
+    )
     deploy_env(project, image, executor=executor, connect=connect)
     assert len(created) == 1 and created[0].closed
     assert (
@@ -1948,9 +2097,6 @@ def test_pipeline_validates_commands_before_push_or_connect() -> None:
     env = EnvConfig(
         name=PRD_ENV,
         ssh=EnvSshConfig(host=SSH_HOST, user=SSH_USER),
-        container_delivery=EnvContainerDeliveryConfig(
-            mode=DeliveryMode.REGISTRY, remote_pull=True
-        ),
         post_deploy_commands=("{missing}",),
     )
     image = ImageRef(REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME, None)
@@ -1962,7 +2108,12 @@ def test_pipeline_validates_commands_before_push_or_connect() -> None:
 
     with pytest.raises(ConfigError, match="unknown placeholder"):
         deploy_env(
-            _project_with(env),
+            _project_with(
+                env,
+                delivery=ContainerDeliveryConfig(
+                    mode=DeliveryMode.REGISTRY, remote_pull=True
+                ),
+            ),
             image,
             executor=executor,
             connect=connect,
@@ -1977,9 +2128,6 @@ def test_pipeline_push_failure_never_connects() -> None:
     env = EnvConfig(
         name=PRD_ENV,
         ssh=EnvSshConfig(host=SSH_HOST, user=SSH_USER),
-        container_delivery=EnvContainerDeliveryConfig(
-            mode=DeliveryMode.REGISTRY, remote_pull=True
-        ),
         post_deploy_commands=("echo done",),
     )
     image = ImageRef(REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME, None)
@@ -1991,7 +2139,12 @@ def test_pipeline_push_failure_never_connects() -> None:
 
     with pytest.raises(CommandError, match="push failed"):
         deploy_env(
-            _project_with(env),
+            _project_with(
+                env,
+                delivery=ContainerDeliveryConfig(
+                    mode=DeliveryMode.REGISTRY, remote_pull=True
+                ),
+            ),
             image,
             executor=executor,
             connect=connect,
@@ -2004,16 +2157,18 @@ def test_recreate_env_containers_validates_all_before_stop() -> None:
     connection = FakeConnection()
     env = EnvConfig(
         name=PRD_ENV,
-        container_delivery=EnvContainerDeliveryConfig(mode=DeliveryMode.REGISTRY),
         containers={
             "first": EnvContainerConfig(name=CONTAINER_NAME),
             "second": EnvContainerConfig(name=""),
         },
     )
+    project = _project_with(
+        env, delivery=ContainerDeliveryConfig(mode=DeliveryMode.REGISTRY)
+    )
     image = ImageRef(REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME, None)
     with pytest.raises(ConfigError, match="container.name"):
         recreate_env_containers(
-            env,
+            project,
             image,
             executor=executor,
             conn=connection,
@@ -2021,8 +2176,41 @@ def test_recreate_env_containers_validates_all_before_stop() -> None:
     assert connection.runs == []
 
 
+def test_pipeline_resolves_environment_delivery_override() -> None:
+    env = EnvConfig(
+        name=DEV_ENV,
+        container=EnvContainerOverridesConfigAbc(
+            delivery=ContainerDeliveryOverrideConfigAbc(mode=DeliveryMode.LOCAL)
+        ),
+        containers={"web": EnvContainerConfig(name=CONTAINER_NAME, command=("web",))},
+    )
+    project = _project_with(
+        env, delivery=ContainerDeliveryConfig(mode=DeliveryMode.REGISTRY)
+    )
+    image = ImageRef(REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME, None)
+    executor = SilentExecutor()
+    deploy_env(
+        project,
+        image,
+        executor=executor,
+        connect=lambda _target: (_ for _ in ()).throw(
+            AssertionError("local delivery must not connect")
+        ),
+    )
+    assert any(
+        kind == "local" and "docker run" in str(command)
+        for kind, command in executor.calls
+    )
+    recreate_executor = SilentExecutor()
+    recreate_env_containers(project, image, executor=recreate_executor)
+    assert any(
+        kind == "local" and "docker run" in str(command)
+        for kind, command in recreate_executor.calls
+    )
+
+
 def test_container_delivery_defaults_use_shared_values() -> None:
-    delivery = EnvContainerDeliveryConfigAbc()
+    delivery = ContainerDeliveryConfigAbc()
     assert delivery.remote_load_command == ""
     assert delivery.remote_pull_platform == DEFAULT_CONTAINER_PLATFORM
 
@@ -2041,13 +2229,15 @@ def test_pipeline_pull_platform_can_be_disabled() -> None:
     env = EnvConfig(
         name=PRD_ENV,
         ssh=EnvSshConfig(host=SSH_HOST, user=SSH_USER),
-        container_delivery=EnvContainerDeliveryConfig(
+    )
+    project = _project_with(
+        env,
+        delivery=ContainerDeliveryConfig(
             mode=DeliveryMode.REGISTRY,
             remote_pull=True,
             remote_pull_platform="",
         ),
     )
-    project = _project_with(env)
     image = ImageRef(REGISTRY_HOST, REGISTRY_NAMESPACE, IMAGE_NAME, None)
     deploy_env(
         project,

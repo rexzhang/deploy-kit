@@ -488,6 +488,17 @@ Add capabilities through the existing project modules and kit seams:
 
 A project operation should remain a thin composition of these primitives. Migration state machines, field transformations, prompts, rollback policy, and application-specific SQL belong in the project, not in the scaffold or deploy-kit.
 
+## Upgrading deploy-kit
+
+When updating the pinned deploy-kit revision in `requirements.d/deploy.txt`:
+
+- Read `CHANGELOG.md`, the guides for changed modules, module docstrings, and `deploy_kit.read_conventions()` since the previous revision.
+- Review `tools/deploy/config.py`, `containers.py`, `remote.py`, `operations.py`, and `cli.py` and migrate them to the latest kit features and interfaces, not merely the breaking changes required to run.
+- Remove local helpers or duplicated behavior that a newer kit primitive supersedes; do not keep compatibility branches.
+- Run the project tests, strict mypy, and pre-commit after the migration.
+
+Changing only the pinned revision is not a complete upgrade.
+
 ## Done criteria
 
 Before treating the scaffold as complete:
@@ -498,3 +509,4 @@ Before treating the scaffold as complete:
 - All validation that can run before a side effect does run before the side effect.
 - Tests use temporary configuration files and protocol fakes; no test connects to production or local Docker daemons.
 - `mypy` covers `tools/deploy`, and `.dockerignore` excludes deployment tooling from application images.
+- After a deploy-kit upgrade, `tools/deploy` uses the latest relevant kit features and interfaces rather than only fixing breakage.

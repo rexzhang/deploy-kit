@@ -31,6 +31,7 @@ Write for AI coding agents first:
 - Public modules expose behavior in English docstrings with complete parameter, return, exception, and ordering contracts. Module docstrings link to the relevant repository guide using the canonical URL prefix `https://github.com/rexzhang/deploy-kit/blob/main/`.
 - Long-form guides stay in the repository; they are not shipped in the wheel. `src/deploy_kit/CONVENTIONS.md` is packaged and returned by `deploy_kit.read_conventions()`. Keep it limited to mandatory cross-project rules and update the copy when conventions change.
 - When changing public APIs, update docstrings, the related guide, and `CHANGELOG.md` together. Do not write historical change narratives in code comments or guides.
+- Consumer-facing agent guidance must require that every deploy-kit upgrade updates the consumer's `tools/deploy` to use the latest kit features and interfaces, not just the dependency pin. Keep `src/deploy_kit/CONVENTIONS.md`, `docs/index.md`, and `docs/scaffold.md` in sync when changing public APIs or upgrade rules.
 - Consumer project layout recommends `python -m tools.deploy` with `tools/deploy/__main__.py`; do not reintroduce a root `deploy.py` recommendation.
 
 ## Environment and verification

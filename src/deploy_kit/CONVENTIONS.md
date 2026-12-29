@@ -12,6 +12,10 @@ This file ships with the `deploy-kit` package and is returned by `deploy_kit.rea
 
 Redesign configuration models, class names, TOML keys, and public interfaces directly. Do not keep compatibility aliases, old key mappings, migration layers, or legacy exception names. Update consumers together with the kit.
 
+## Updating deploy-kit
+
+When upgrading the pinned deploy-kit revision in a consumer project, review `CHANGELOG.md`, the relevant repository guides, module docstrings, and `deploy_kit.read_conventions()` changes since the previously pinned revision. Update `tools/deploy` (configuration models, container specs, remote operations, and CLI) to adopt the latest kit features and interfaces, not only to fix breaking changes that prevent it from running. Remove local helpers superseded by newer kit primitives and do not keep compatibility branches. Changing the dependency pin alone is not a complete upgrade.
+
 ## Public exceptions
 
 All public exceptions live in `deploy_kit.errors` and inherit `DeployError`. Import exception classes from that module only; do not re-export aliases from other modules.
@@ -42,10 +46,11 @@ When re-declaring a field that carries metadata (`port`, `positive`, `non_negati
 Configuration ownership:
 
 - Registry defaults come from top-level `[container.registry]`. An environment may provide a complete `[env.<env>.registry]` override (optionally assembled with `[env.base.registry]`). Environment overrides do not merge field-by-field with top-level registry settings.
+- Container delivery defaults come from top-level `[container.delivery]`. The singular `[env.<env>.container.delivery]` table provides field-level overrides resolved by `DeployConfigAbc.delivery`; it is distinct from the plural `[env.<env>.containers.<role>]` mapping. `[env.base.container.delivery]` participates through `env.base` deep merging, giving precedence top-level defaults < `env.base` overrides < selected environment overrides. Override fields use `None` to mean inherit and merging must test `is not None`, not truthiness; effective `ContainerDeliveryConfigAbc` fields are non-Optional defaults.
 - Wheel settings exist only on the selected environment: `[env.<env>.wheel]`, `[env.<env>.wheel.build]`, and `[env.<env>.wheel.delivery]`. Access them through the read-only `DeployConfigAbc.wheel` property.
 - Systemd settings live at `[env.<env>.systemd]`.
 - Strategy values are strings in TOML corresponding to enums (`PullPolicy`, `ReinstallMode`, `UninstallFailurePolicy`, `DeliveryMode`, `Compressor`, and others). Invalid values are configuration errors.
-- Use non-Optional defaults when a field has a clear default; reserve `None` for real runtime absence. Keep derived zero-argument values as lazily validated properties and parameterized behavior as methods.
+- Use non-Optional defaults when a field has a clear default; reserve `None` for real runtime absence or for explicit inheritance in override configuration classes. Keep derived zero-argument values as lazily validated properties and parameterized behavior as methods.
 
 ## Project-side deployment layout
 

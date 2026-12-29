@@ -3,6 +3,9 @@
 ## Next
 
 - Breaking change:
+  - refactor(config)!: layer container delivery defaults and environment overrides
+    - Move delivery defaults to container.delivery, add field-level env.<env>.container.delivery overrides resolved through DeployConfigAbc.delivery, and remove EnvContainerDeliveryConfigAbc and env.container_delivery
+    - Change recreate_env_containers to accept DeployConfigAbc and resolve delivery from project.delivery
   - refactor(config)!: change default container network to bridge
     - Set DEFAULT_CONTAINER_NETWORK to Docker's built-in bridge network; configure custom container_network in deploy.toml
   - refactor(config)!: replace bind_mounts with structured ContainerMount config
@@ -10,6 +13,9 @@
 - Features:
   - feat(docker): support static container IP in ContainerSpec and container config
     - Add ContainerSpec.ip and EnvContainerConfigAbc.ip validated as IPv4 on a configured network and rendered as --ip
+- Docs:
+  - docs: require updating tools.deploy to latest kit interfaces on upgrade
+    - State the mandatory upgrade rule in AGENTS.md, CONVENTIONS.md, docs/index.md, and docs/scaffold.md
 
 ## 0.4.0 - 20261228
 

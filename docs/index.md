@@ -26,6 +26,7 @@ If a guide and an API docstring appear to disagree, follow the docstring and its
 | Task | Required documents |
 | --- | --- |
 | Build or restructure a deployment tool in a product repository | [scaffold.md](scaffold.md), [config.md](config.md), [ssh.md](ssh.md), [containers.md](containers.md) |
+| Upgrade a consumer project to a newer deploy-kit revision | [../CHANGELOG.md](../CHANGELOG.md), [scaffold.md](scaffold.md), [../src/deploy_kit/CONVENTIONS.md](../src/deploy_kit/CONVENTIONS.md), and the guides for changed modules |
 | Define or extend `deploy.toml` models and environment selection | [config.md](config.md), [../src/deploy_kit/CONVENTIONS.md](../src/deploy_kit/CONVENTIONS.md) |
 | Build, push, pull, replace, inspect, or stop containers | [containers.md](containers.md) |
 | Manage image tags, version tag parsing, or registry cleanup | [containers.md](containers.md), [../src/deploy_kit/CONVENTIONS.md](../src/deploy_kit/CONVENTIONS.md) |
@@ -62,6 +63,7 @@ If a guide and an API docstring appear to disagree, follow the docstring and its
 - Validate configuration and public arguments before the first side effect. Several APIs deliberately validate every item in a batch before touching remote state.
 - Do not duplicate shared defaults, constants, exception classes, version tag rules, or project layouts in consumer projects. Extend the kit or import its values.
 - Do not add backward-compatibility aliases or legacy configuration migrations. Update callers together with the kit.
+- Every deploy-kit upgrade must review the kit features and interfaces added since the previously pinned revision and update the consumer's `tools/deploy` to use them. Changing the dependency pin alone is not a complete upgrade.
 - Keep secrets out of exceptions, normal logs, repository files, and `repr` output. Use the redaction paths provided by `execution` and the credential-safe models in `postgres`.
 - Treat `RestoreOutcomeUnknownError` as a stop signal. Do not retry automatically; require manual inspection.
 - Version tags use the current local-time-plus-offset format. Legacy tags without an offset are ignored by selection and pruning and require manual cleanup or rebuilds.

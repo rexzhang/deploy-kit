@@ -76,13 +76,13 @@ Local image tag maintenance uses `list_local_image_tags(repo, *, executor)` and 
 
 `build_env(project, *, executor, extra_build_args=None, extra_tags=(), on_milestone=None)` derives the project image reference, builds it, optionally emits the `build` milestone, and returns the reference. It does not push or connect.
 
-`recreate_env_containers(config, image, *, executor, conn=None, names=None)` selects all configured containers by default, validates every selected spec and rendered command before stopping anything, requires a connection for non-local delivery modes, and recreates containers sequentially. Local-only delivery with `conn=None` uses local replacement.
+`recreate_env_containers(project, image, *, executor, conn=None, names=None)` resolves delivery from `project.delivery`, selects all configured containers by default, validates every selected spec and rendered command before stopping anything, requires a connection for non-local delivery modes, and recreates containers sequentially. Local-only delivery with `conn=None` uses local replacement.
 
 `deploy_env(project, image, *, executor, connect=SshConnection, on_milestone=None)` is the composition entry point:
 
 1. Build a plan and validate delivery mode, every container spec, and every command template before any push or connection.
 2. Determine whether remote access is needed: stream delivery, remote pull, or non-local container recreation/restart/post-deploy commands.
-3. For `registry` mode, push the main image; for `stream`, stream it; when configured, pull remote images in registry mode.
+3. For `registry` mode, push the main image; for `stream`, stream it; when configured, pull remote images in registry mode. Delivery options come from `project.delivery` (top-level `container.delivery` defaults with field-level `env.<env>.container.delivery` overrides).
 4. Connect lazily only when remote work is required; close the connection in `finally`.
 5. If `restart_command` is set, run that template and do not recreate containers. Otherwise recreate configured containers in order.
 6. Run post-deploy commands and emit milestones for completed phases.

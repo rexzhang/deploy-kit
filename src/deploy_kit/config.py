@@ -48,6 +48,8 @@ __all__ = [
     "DEFAULT_HEALTHCHECK_OPTIONS",
     "DEFAULT_PG_IMAGE",
     "ContainerConfigAbc",
+    "ContainerDeliveryConfigAbc",
+    "ContainerDeliveryOverrideConfigAbc",
     "ContainerMount",
     "DeploymentContext",
     "DeliveryMode",
@@ -58,7 +60,7 @@ __all__ = [
     "ReinstallMode",
     "UninstallFailurePolicy",
     "EnvContainerConfigAbc",
-    "EnvContainerDeliveryConfigAbc",
+    "EnvContainerOverridesConfigAbc",
     "EnvSshConfigAbc",
     "ImageRef",
     "PostgresConfigAbc",
@@ -378,11 +380,12 @@ class EnvSshConfigAbc:
 
 
 @dataclass(frozen=True, slots=True)
-class EnvContainerDeliveryConfigAbc:
-    """Container delivery settings at ``env.<env>.container_delivery``.
+class ContainerDeliveryConfigAbc:
+    """Effective container delivery settings.
 
-    ``mode`` and ``compressor`` accept enum values or matching TOML strings and
-    are coerced during construction; invalid values raise ``ConfigError``.
+    Defaults come from top-level ``container.delivery``. ``mode`` and
+    ``compressor`` accept enum values or matching TOML strings and are coerced
+    during construction; invalid values raise ``ConfigError``.
     ``restart_command`` is an optional command template that replaces automatic
     container recreation.
     """
@@ -398,13 +401,61 @@ class EnvContainerDeliveryConfigAbc:
         object.__setattr__(
             self,
             "mode",
-            _coerce_enum(self.mode, DeliveryMode, "container_delivery.mode"),
+            _coerce_enum(self.mode, DeliveryMode, "container.delivery.mode"),
         )
         object.__setattr__(
             self,
             "compressor",
-            _coerce_enum(self.compressor, Compressor, "container_delivery.compressor"),
+            _coerce_enum(self.compressor, Compressor, "container.delivery.compressor"),
         )
+
+
+@dataclass(frozen=True, slots=True)
+class ContainerDeliveryOverrideConfigAbc:
+    """Field-level delivery overrides at ``env.<env>.container.delivery``.
+
+    ``None`` means inherit the corresponding value from top-level
+    ``container.delivery``. Non-None ``mode`` and ``compressor`` values accept
+    enum values or matching TOML strings; invalid values raise ``ConfigError``.
+    """
+
+    mode: DeliveryMode | None = None
+    compressor: Compressor | None = None
+    remote_load_command: str | None = None
+    remote_pull: bool | None = None
+    remote_pull_platform: str | None = None
+    restart_command: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.mode is not None:
+            object.__setattr__(
+                self,
+                "mode",
+                _coerce_enum(self.mode, DeliveryMode, "env.container.delivery.mode"),
+            )
+        if self.compressor is not None:
+            object.__setattr__(
+                self,
+                "compressor",
+                _coerce_enum(
+                    self.compressor,
+                    Compressor,
+                    "env.container.delivery.compressor",
+                ),
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class EnvContainerOverridesConfigAbc:
+    """Environment container overrides at ``env.<env>.container``.
+
+    Currently holds field-level ``delivery`` overrides. This singular table is
+    distinct from ``containers``, which maps role names to container specs.
+    """
+
+    delivery: ContainerDeliveryOverrideConfigAbc = field(
+        default_factory=ContainerDeliveryOverrideConfigAbc
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -550,11 +601,11 @@ _TContainer = TypeVar("_TContainer", bound=EnvContainerConfigAbc)
 class EnvConfigAbc(Generic[_TContainer]):
     """Settings for one selected environment at ``env.<env>``.
 
-    Includes SSH settings, work path and container defaults, delivery settings,
-    backup paths, nested PostgreSQL/ClickHouse/systemd configuration, configured
-    containers, wheel settings, post-deploy commands, and an optional complete
-    registry override. Concrete projects should redeclare ``containers`` with a
-    concrete container type when the loader must map project-only fields.
+    Includes SSH settings, work path and container defaults, container delivery
+    overrides, backup paths, nested PostgreSQL/ClickHouse/systemd configuration,
+    configured containers, wheel settings, post-deploy commands, and an optional
+    complete registry override. Concrete projects should redeclare ``containers``
+    with a concrete container type when the loader must map project-only fields.
     """
 
     name: str = ""
@@ -564,8 +615,8 @@ class EnvConfigAbc(Generic[_TContainer]):
     container_network: str = DEFAULT_CONTAINER_NETWORK
     container_platform: str = DEFAULT_CONTAINER_PLATFORM
     container_restart_policy: str = DEFAULT_CONTAINER_RESTART_POLICY
-    container_delivery: EnvContainerDeliveryConfigAbc = field(
-        default_factory=EnvContainerDeliveryConfigAbc
+    container: EnvContainerOverridesConfigAbc = field(
+        default_factory=EnvContainerOverridesConfigAbc
     )
     backups_path: str = ""
     backups_dir_name: str = "backups"
@@ -617,11 +668,15 @@ class EnvConfigAbc(Generic[_TContainer]):
 class ContainerConfigAbc:
     """Top-level container settings at ``container``.
 
-    Nests the default registry configuration and image build settings.
+    Nests the default registry configuration, image build settings, and default
+    container delivery settings.
     """
 
     registry: RegistryConfigAbc = field(default_factory=RegistryConfigAbc)
     build: BuildConfigAbc = field(default_factory=BuildConfigAbc)
+    delivery: ContainerDeliveryConfigAbc = field(
+        default_factory=ContainerDeliveryConfigAbc
+    )
 
 
 _TEnv = TypeVar("_TEnv", bound=EnvConfigAbc[Any])
@@ -677,6 +732,19 @@ class DeployConfigAbc(Generic[_TEnv]):
         registry = self.container.registry
         registry.require_components()
         return registry
+
+    @property
+    def delivery(self) -> ContainerDeliveryConfigAbc:
+        """Return effective delivery settings for the selected environment.
+
+        Top-level ``container.delivery`` provides defaults. Non-None fields in
+        ``env.<env>.container.delivery`` override matching top-level fields;
+        None fields inherit. The result is validated and never cached.
+        """
+        return _resolve_delivery(
+            self.container.delivery,
+            self.env.container.delivery,
+        )
 
     @property
     def image_ref(self) -> ImageRef:
@@ -1033,6 +1101,38 @@ def _deep_merge(base: dict[str, Any], overlay: Mapping[str, Any]) -> dict[str, A
     return result
 
 
+def _resolve_delivery(
+    defaults: ContainerDeliveryConfigAbc,
+    override: ContainerDeliveryOverrideConfigAbc,
+) -> ContainerDeliveryConfigAbc:
+    return ContainerDeliveryConfigAbc(
+        mode=defaults.mode if override.mode is None else override.mode,
+        compressor=(
+            defaults.compressor if override.compressor is None else override.compressor
+        ),
+        remote_load_command=(
+            defaults.remote_load_command
+            if override.remote_load_command is None
+            else override.remote_load_command
+        ),
+        remote_pull=(
+            defaults.remote_pull
+            if override.remote_pull is None
+            else override.remote_pull
+        ),
+        remote_pull_platform=(
+            defaults.remote_pull_platform
+            if override.remote_pull_platform is None
+            else override.remote_pull_platform
+        ),
+        restart_command=(
+            defaults.restart_command
+            if override.restart_command is None
+            else override.restart_command
+        ),
+    )
+
+
 _TEMPLATE_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_-]*(?::[A-Za-z0-9_-]+)?)\}")
 
 
@@ -1136,6 +1236,10 @@ def _normalize_root_sections(payload: dict[str, object]) -> None:
             container_data["build"] = _normalize_build(
                 container_data["build"], "container.build"
             )
+        if "delivery" in container_data:
+            container_data["delivery"] = _as_table(
+                container_data["delivery"], "container.delivery"
+            )
         payload["container"] = container_data
 
 
@@ -1147,6 +1251,13 @@ def _normalize_env_section(
 ) -> None:
     env_path = f"env.{selected_env}"
     merged["name"] = selected_env
+    if "container" in merged:
+        container_data = _as_table(merged["container"], f"{env_path}.container")
+        if "delivery" in container_data:
+            container_data["delivery"] = _as_table(
+                container_data["delivery"], f"{env_path}.container.delivery"
+            )
+        merged["container"] = container_data
     if "containers" in merged:
         containers_raw = _as_table(merged["containers"], f"{env_path}.containers")
         merged["containers"] = {

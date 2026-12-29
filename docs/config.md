@@ -36,14 +36,16 @@ Validation failures use `ConfigError` containing a key path and a fixed reason. 
 
 ## Configuration hierarchy
 
-- `DeployConfigAbc`: top-level `env`, `name`, and `container`. Provides derived properties `wheel`, `registry`, `image_ref`, `image_full_name`, and `ssh_target`, plus `container_name(role)` and `deployment_context_for(application_containers=())`.
-- `ContainerConfigAbc`: top-level `registry` and `build`.
+- `DeployConfigAbc`: top-level `env`, `name`, and `container`. Provides derived properties `wheel`, `registry`, `delivery`, `image_ref`, `image_full_name`, and `ssh_target`, plus `container_name(role)` and `deployment_context_for(application_containers=())`.
+- `ContainerConfigAbc`: top-level `registry`, `build`, and `delivery`.
 - `RegistryConfigAbc`: `host`, `namespace`, `image`, `untagged_env` (default `"prd"`). `require_components()` reports missing components.
 - `BuildConfigAbc`: base image, platform, build args, pull/inspect/prune policy, and pre-build commands.
-- `EnvConfigAbc`: environment name, SSH settings, `workpath`, container defaults and delivery, backup paths, nested PostgreSQL/ClickHouse/systemd configuration, container mapping, wheel configuration, post-deploy commands, optional registry override.
+- `EnvConfigAbc`: environment name, SSH settings, `workpath`, container defaults, container delivery overrides, backup paths, nested PostgreSQL/ClickHouse/systemd configuration, container mapping, wheel configuration, post-deploy commands, optional registry override.
 - `EnvContainerConfigAbc`: one container definition: name, command, publish, env file, env vars, labels, volumes, mounts, network, platform, healthcheck, restart policy, IP.
 - `EnvSshConfigAbc`: host, port, user, known hosts, jump host, client keys, passwords/passphrase fields, `use_sudo`, and `load_ssh_config`.
-- `EnvContainerDeliveryConfigAbc`: delivery mode, compressor, remote load command, remote pull platform, restart command.
+- `ContainerDeliveryConfigAbc`: effective delivery mode, compressor, remote load command, remote pull platform, restart command.
+- `ContainerDeliveryOverrideConfigAbc`: field-level environment delivery overrides; `None` inherits the top-level value.
+- `EnvContainerOverridesConfigAbc`: the singular `env.<env>.container` override table, currently holding `delivery`; distinct from the plural `containers` role mapping.
 - `WheelConfigAbc`: build and delivery settings plus dependency wheel names, owned by the selected environment.
 - `PostgresConfigAbc`, `ClickHouseConfigAbc`, `SystemdConfigAbc`: database and systemd defaults used by their respective workflows.
 
@@ -92,11 +94,21 @@ untagged_env = "prd"
 ## Environment and delivery settings
 
 ```toml
+[container.delivery]
+mode = "registry"
+compressor = "zstd"
+remote_pull = true
+remote_pull_platform = "linux/amd64"
+
 [env.dev]
 workpath = "/srv/example-app/dev"
 container_env_file = "container.env"
 container_network = "example-network"
 backups_dir_name = "backups"
+
+[env.dev.container.delivery]
+mode = "stream"
+compressor = "gzip"
 
 [env.dev.ssh]
 host = "deploy-dev.example.test"
@@ -115,7 +127,9 @@ target = "/etc/app.toml"
 read_only = true
 ```
 
-`workpath` and `backups_dir_name` feed path helpers and backup directory calculations. `container_network` defaults to Docker's built-in `bridge` network; configure a custom network explicitly in `deploy.toml`. `containers.<name>` fills `name` from the table key when omitted. `containers.<name>.mounts` declares structured bind mounts with `source`, `target`, and `read_only`; `containers.<name>.ip` optionally pins a static IPv4 address on the configured container network. `container_delivery.mode` selects normal registry delivery, direct image streaming, or local-only operations. `container_delivery.restart_command` is a project-owned command template; when set, pipeline execution uses it instead of automatic container recreation.
+`workpath` and `backups_dir_name` feed path helpers and backup directory calculations. `container_network` defaults to Docker's built-in `bridge` network; configure a custom network explicitly in `deploy.toml`. `containers.<name>` fills `name` from the table key when omitted. `containers.<name>.mounts` declares structured bind mounts with `source`, `target`, and `read_only`; `containers.<name>.ip` optionally pins a static IPv4 address on the configured container network.
+
+Delivery defaults come from top-level `[container.delivery]`. The singular `[env.<env>.container.delivery]` table supplies field-level overrides, resolved by `DeployConfigAbc.delivery`; fields omitted or set to `None` inherit from the top-level table. It is distinct from the plural `containers` role mapping. `[env.base.container.delivery]` participates in environment inheritance through the regular `env.base` deep merge, so precedence is top-level defaults < `env.base` overrides < selected environment overrides. `mode` selects normal registry delivery, direct image streaming, or local-only operations. `restart_command` is a project-owned command template; when set, pipeline execution uses it instead of automatic container recreation.
 
 SSH target construction is lazy. `env.to_ssh_target()` returns `None` when no host is set; when a host is set, `user` is required. Empty secret fields become `None`. `write`-only/read-only access and `load_ssh_config` affect connection behavior; see [ssh.md](ssh.md).
 
@@ -148,13 +162,14 @@ Wheel settings belong only to the selected environment: `[env.<env>.wheel].depen
 
 - `wheel` returns the selected environment's wheel configuration.
 - `registry` validates and returns the selected environment's registry override, or the top-level registry.
+- `delivery` returns effective delivery settings by applying non-None `env.<env>.container.delivery` fields over `container.delivery` defaults.
 - `image_ref` constructs the image reference for the selected environment.
 - `image_full_name` returns `image_ref.full_name()`.
 - `ssh_target` returns `env.to_ssh_target()`, raising `ConfigError` when no SSH host is configured.
 - `container_name(role)` returns the deterministic name `{name}-{env.name}-{role}`.
 - `deployment_context_for(application_containers=())` builds `DeploymentContext`, which separates runtime identity from database configuration: application name, environment name, workpath, network, env file, application containers, and backup path settings.
 
-Derived properties validate lazily when accessed. Use properties for zero-argument derived values and methods for parameterized behavior. Keep fields non-Optional when they have a clear default; reserve `None` for genuine runtime absence.
+Derived properties validate lazily when accessed. Use properties for zero-argument derived values and methods for parameterized behavior. Keep effective configuration fields non-Optional when they have a clear default; override configuration classes such as `ContainerDeliveryOverrideConfigAbc` deliberately use `None` to mean inherit from the top-level default.
 
 ## Command templates
 

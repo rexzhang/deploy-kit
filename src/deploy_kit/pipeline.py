@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from deploy_kit.config import (
+    ContainerDeliveryConfigAbc,
     DeliveryMode,
     DeployConfigAbc,
     EnvConfigAbc,
@@ -65,10 +66,10 @@ class _DeliveryBehaviour:
         return self.mode is DeliveryMode.STREAM
 
 
-def _delivery_behaviour(config: EnvConfigAbc[Any]) -> _DeliveryBehaviour:
-    mode = config.container_delivery.mode
+def _delivery_behaviour(delivery: ContainerDeliveryConfigAbc) -> _DeliveryBehaviour:
+    mode = delivery.mode
     if not isinstance(mode, DeliveryMode):
-        raise ConfigError("container_delivery.mode: invalid value")
+        raise ConfigError("container.delivery.mode: invalid value")
     return _DeliveryBehaviour(mode)
 
 
@@ -77,6 +78,7 @@ class _EnvPlan:
     project: DeployConfigAbc[Any]
     config: EnvConfigAbc[Any]
     image: ImageRef
+    delivery: ContainerDeliveryConfigAbc
     behaviour: _DeliveryBehaviour
     target: SshTarget | None
     pull: bool
@@ -142,7 +144,7 @@ def _validated_container_specs(
 
 
 def recreate_env_containers(
-    config: EnvConfigAbc[Any],
+    project: DeployConfigAbc[Any],
     image: ImageRef,
     *,
     executor: Executor,
@@ -151,13 +153,14 @@ def recreate_env_containers(
 ) -> None:
     """Recreate selected configured containers for an environment.
 
-    Defaults to all configured containers. Validates delivery mode, requires
-    a connection for non-local delivery, verifies selected names exist, and
-    renders/validates every spec before the first stop. Containers are
-    recreated sequentially through ``recreate_container``.
+    Defaults to all configured containers. Resolves delivery from
+    ``project.delivery``, requires a connection for non-local delivery, verifies
+    selected names exist, and renders/validates every spec before the first
+    stop. Containers are recreated sequentially through ``recreate_container``.
     """
+    config = project.env
     selected_names = list(names) if names is not None else list(config.containers)
-    behaviour = _delivery_behaviour(config)
+    behaviour = _delivery_behaviour(project.delivery)
     if not behaviour.is_local and conn is None:
         raise ConfigError("delivery: SSH connection is required for remote containers")
     specs = _validated_container_specs(config, image, selected_names)
@@ -191,16 +194,17 @@ def _build_env_plan(
     image: ImageRef,
 ) -> _EnvPlan:
     config = project.env
-    behaviour = _delivery_behaviour(config)
-    pull = behaviour.pull and config.container_delivery.remote_pull
+    delivery = project.delivery
+    behaviour = _delivery_behaviour(delivery)
+    pull = behaviour.pull and delivery.remote_pull
     specs = (
         _validated_container_specs(config, image, list(config.containers))
         if config.containers
         else ()
     )
     restart_command = (
-        _render(project, config, image, config.container_delivery.restart_command)
-        if config.container_delivery.restart_command
+        _render(project, config, image, delivery.restart_command)
+        if delivery.restart_command
         else None
     )
     post_commands = tuple(
@@ -222,6 +226,7 @@ def _build_env_plan(
         project=project,
         config=config,
         image=image,
+        delivery=delivery,
         behaviour=behaviour,
         target=target,
         pull=pull,
@@ -288,8 +293,8 @@ def deploy_env(
                 connection,
                 image,
                 executor=executor,
-                compressor=plan.config.container_delivery.compressor,
-                remote_load_command=plan.config.container_delivery.remote_load_command,
+                compressor=plan.delivery.compressor,
+                remote_load_command=plan.delivery.remote_load_command,
             )
             _emit(on_milestone, "stream")
         elif plan.pull and connection is not None:
@@ -297,7 +302,7 @@ def deploy_env(
                 connection,
                 image,
                 executor=executor,
-                platform=plan.config.container_delivery.remote_pull_platform,
+                platform=plan.delivery.remote_pull_platform,
             )
             _emit(on_milestone, "pull")
         if plan.restart_command is not None:
