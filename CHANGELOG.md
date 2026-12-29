@@ -7,7 +7,7 @@
     - Add DEFAULT_CONTAINER_NAME_TEMPLATE, DEFAULT_REPLICA_CONTAINER_NAME_TEMPLATE, EnvContainerConfigAbc.name_template, and DeployConfigAbc.container_names; remove DeployConfigAbc.container_name and EnvContainerConfigAbc.instance_suffix
     - Validate template syntax, multi-replica {instance} requirement, Docker name characters, and cross-role uniqueness during validation and pipeline spec resolution; {container:<role>} requires a single resolved container
   - refactor(config)!: validate configuration during from_toml
-    - Call DeployConfigAbc.validate after mapping; base validate enforces project name and role topology for container configurations and validates environment workpath, so overrides must call super().validate instead of overriding from_toml
+    - Call DeployConfigAbc.validate after mapping; base validate enforces project name and role topology for container configurations and validates environment workpath, so overrides must call DeployConfigAbc.validate(self) instead of overriding from_toml
   - refactor(config)!: follow role list and deploy flags in default container selection
     - Default pipeline role selection follows container.roles order filtered by configured containers and deploy_by_default; explicit role selection may include deploy_by_default=false roles
   - refactor(docker)!: require role membership and command when resolving specs
@@ -35,7 +35,7 @@
   - feat(config): add configuration validation hook and path helpers
     - Add DeployConfigAbc.validate, EnvConfigAbc.validate, require_absolute_path, and validate_home_or_absolute_path; from_toml invokes validate automatically
   - feat(config): add replica, default-deploy, and role selection helpers
-    - Add EnvContainerConfigAbc replicas, deploy_by_default, publish_port_base, instance_suffix, command/publish instance placeholders, and default_deploy_roles, select_deploy_roles, validate_container_roles
+    - Add EnvContainerConfigAbc replicas, deploy_by_default, publish_port_base, name_template, command/publish instance placeholders, and default_deploy_roles, select_deploy_roles, validate_container_roles
   - feat(docker): add replica container spec resolution
     - Add resolve_container_specs expanding replicas into deterministic named specs with templated command/publish and host-port derivation
   - feat(config): expose DeploymentContext.backup_host_path
@@ -44,6 +44,9 @@
     - Provide prepared backup directory shell setup with mkdir and workdir change; reuse it in run_backup_container
   - feat(docker): support static container IP in ContainerSpec and container config
     - Add ContainerSpec.ip and EnvContainerConfigAbc.ip validated as IPv4 on a configured network and rendered as --ip
+- Fixes:
+  - fix(config): use explicit base validate calls for slots dataclasses
+    - Document and test DeployConfigAbc.validate(self) / EnvConfigAbc.validate(self) because zero-argument super() fails with slots=True dataclasses on Python 3.11/3.12
 - Docs:
   - docs: require keeping mutable deployment values in deploy.toml
     - Add configuration ownership policy for deploy.toml values, empty sentinels and required validation, and code-owned behavior/contracts

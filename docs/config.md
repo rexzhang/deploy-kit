@@ -29,7 +29,7 @@ Supply the project name through the top-level `name = "example-app"` TOML key ra
 
 `from_toml(path, env=...)` reads a TOML file, applies strict key/type validation, selects one environment, maps it with `dataclass-wizard`, and then calls `validate()` on the loaded configuration. `env` is keyword-only. If omitted and exactly one non-`base` environment exists, that environment is selected; otherwise the error lists available environments. Only the selected environment is validated and normalized.
 
-`DeployConfigAbc.validate()` validates shared configuration invariants after loading: container configurations (declared `container.roles` or configured containers) require a non-empty project `name` and a valid role topology through `validate_container_roles()`, then `EnvConfigAbc.validate()` checks a non-empty `workpath` is absolute or home-relative (`~`, `~/...`). Project subclasses with additional fields override `validate()`, call `super().validate()`, and must not override `from_toml()` solely to trigger validation. Use `require_absolute_path(value, field_path)` when a project field must be strictly absolute; it converts path validation into a `ConfigError` keyed by `field_path`.
+`DeployConfigAbc.validate()` validates shared configuration invariants after loading: container configurations (declared `container.roles` or configured containers) require a non-empty project `name` and a valid role topology through `validate_container_roles()`, then `EnvConfigAbc.validate()` checks a non-empty `workpath` is absolute or home-relative (`~`, `~/...`). Project subclasses with additional fields override `validate()`, call the base explicitly (`DeployConfigAbc.validate(self)` or `EnvConfigAbc.validate(self)`; zero-argument `super()` fails with `slots=True` dataclasses on Python 3.11/3.12), and must not override `from_toml()` solely to trigger validation. Use `require_absolute_path(value, field_path)` when a project field must be strictly absolute; it converts path validation into a `ConfigError` keyed by `field_path`.
 
 `[env.base]` is merged recursively into the selected environment table before validation. Nested tables such as SSH, containers, postgres, and wheel are deep-merged, with the selected environment winning on conflicting keys. Top-level registry settings are not merged field-by-field with a per-environment registry override.
 
@@ -89,12 +89,12 @@ class AppEnvConfig(EnvConfigAbc[EnvContainerConfigAbc]):
     static_dir: str = ""
 
     def validate(self) -> None:
-        super().validate()
+        EnvConfigAbc.validate(self)
         if not self.static_dir:
             raise ConfigError("env.static_dir: required")
 ```
 
-Project-level `DeployConfigAbc` subclasses override `validate()`, call `super().validate()`, and add project checks; they do not need to override `from_toml()`. For required absolute paths use `require_absolute_path(value, field_path)`, which reports `ConfigError` with the field path and a fixed reason.
+Project-level `DeployConfigAbc` subclasses override `validate()`, call `DeployConfigAbc.validate(self)`, and add project checks; they do not need to override `from_toml()`. For required absolute paths use `require_absolute_path(value, field_path)`, which reports `ConfigError` with the field path and a fixed reason.
 
 Only cross-project shared constants exported by deploy-kit may serve as defaults. Environments are defined by `[env.*]` sections in `deploy.toml`; do not duplicate environment name lists in consumer CLIs. Keep behavior and contracts in code: orchestration order, SQL, shell/argv quoting, validation and safety policies, application management command argv and protocol markers, application environment variable contracts, and per-invocation CLI defaults. Commit only placeholder or non-secret values in `deploy.toml.example`; keep secrets in private `deploy.toml`.
 

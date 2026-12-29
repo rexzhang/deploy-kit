@@ -78,7 +78,7 @@ class AppEnvConfig(EnvConfigAbc[EnvContainerConfigAbc]):
     static_dir: str = ""
 
     def validate(self) -> None:
-        super().validate()
+        EnvConfigAbc.validate(self)
         if not self.static_dir:
             raise ConfigError("env.static_dir: required")
 
@@ -88,7 +88,7 @@ class AppConfig(DeployConfigAbc[AppEnvConfig]):
     env: AppEnvConfig = field(default_factory=AppEnvConfig)
 ```
 
-The example supplies the project name through top-level TOML (`name = "example-app"`); do not hardcode project values as subclass defaults. Project-specific fields use empty sentinels and are validated in `validate()` overrides that call `super().validate()`; `from_toml()` invokes `validate()` automatically, so subclasses must not override `from_toml()` just to trigger validation. Base validation enforces container project name and role topology plus a valid environment `workpath`; use `require_absolute_path(value, field_path)` for project fields that must be strictly absolute. Environments are defined by `[env.*]` sections rather than CLI choice lists.
+The example supplies the project name through top-level TOML (`name = "example-app"`); do not hardcode project values as subclass defaults. Project-specific fields use empty sentinels and are validated in `validate()` overrides that call the base explicitly (`DeployConfigAbc.validate(self)` / `EnvConfigAbc.validate(self)`; zero-argument `super()` fails with `slots=True` dataclasses on Python 3.11/3.12); `from_toml()` invokes `validate()` automatically, so subclasses must not override `from_toml()` just to trigger validation. Base validation enforces container project name and role topology plus a valid environment `workpath`; use `require_absolute_path(value, field_path)` for project fields that must be strictly absolute. Environments are defined by `[env.*]` sections rather than CLI choice lists.
 
 If the project needs extra fields, declare them on a concrete subclass as described in [config.md](config.md). Do not redefine unchanged base fields. For `deploy.toml.example`:
 

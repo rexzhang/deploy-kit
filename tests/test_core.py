@@ -254,7 +254,7 @@ class ValidatedConfig(DeployConfigAbc[EnvConfig]):
     required_token: str = ""
 
     def validate(self) -> None:
-        super().validate()
+        DeployConfigAbc.validate(self)
         if not self.required_token:
             raise ConfigError("required_token: required")
 

@@ -808,7 +808,8 @@ class EnvConfigAbc(Generic[_TContainer]):
 
         A non-empty ``workpath`` must be an absolute or home-relative
         (`~`, `~/...`) path. Subclasses with additional fields should override
-        and call ``super().validate()``.
+        and call ``EnvConfigAbc.validate(self)`` explicitly (zero-argument
+        ``super()`` fails with ``slots=True`` dataclasses on Python 3.11/3.12).
         """
         if self.workpath:
             try:
@@ -919,7 +920,9 @@ class DeployConfigAbc(Generic[_TEnv]):
         require a non-empty project ``name`` and a valid role topology through
         :func:`validate_container_roles`. Then validates the selected
         environment through :meth:`EnvConfigAbc.validate`. Subclasses with
-        additional fields should override and call ``super().validate()``.
+        additional fields should override and call
+        ``DeployConfigAbc.validate(self)`` explicitly (zero-argument ``super()``
+        fails with ``slots=True`` dataclasses on Python 3.11/3.12).
         """
         if self.container.roles or self.env.containers:
             if not self.name:
