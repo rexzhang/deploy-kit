@@ -12,9 +12,18 @@ This file ships with the `deploy-kit` package and is returned by `deploy_kit.rea
 
 Redesign configuration models, class names, TOML keys, and public interfaces directly. Do not keep compatibility aliases, old key mappings, migration layers, or legacy exception names. Update consumers together with the kit.
 
+## Deployment values live in deploy.toml
+
+- Values that can vary by project, environment, or operator (project name, roles and default roles, paths, backup directories, ports/publish addresses, replica counts, timeouts, build/pull/prune policies, integration keys) belong as `*ConfigAbc` fields and are supplied through `deploy.toml`; `deploy.toml.example` documents placeholders and current project values.
+- Consumer `*ConfigAbc` subclasses must not keep project-specific default values. Use empty string, empty tuple, or `None` sentinels and validate required values with `ConfigError` carrying the full key path during loading or before use. Re-declare fields only for type concretization, nested type narrowing, new fields, repeated metadata, or inheritance/override semantics.
+- Only cross-project shared constants exported by deploy-kit may serve as defaults; do not copy project defaults into Python.
+- Environments are defined by `[env.*]` sections in `deploy.toml`; consumer CLIs must not hardcode environment choice lists. Let the strict loader validate environment names and report the available environments.
+- Keep behavior and contracts in code: orchestration order, SQL, shell/argv quoting, validation and safety policies, application management command argv and protocol markers, application environment variable contracts, and per-invocation CLI defaults.
+- Keep secrets only in private `deploy.toml`; committed examples contain placeholders only.
+
 ## Updating deploy-kit
 
-When upgrading the pinned deploy-kit revision in a consumer project, review `CHANGELOG.md`, the relevant repository guides, module docstrings, and `deploy_kit.read_conventions()` changes since the previously pinned revision. Update `tools/deploy` (configuration models, container specs, remote operations, and CLI) to adopt the latest kit features and interfaces, not only to fix breaking changes that prevent it from running. Remove local helpers superseded by newer kit primitives and do not keep compatibility branches. Changing the dependency pin alone is not a complete upgrade.
+When upgrading the pinned deploy-kit revision in a consumer project, review `CHANGELOG.md`, the relevant repository guides, module docstrings, and `deploy_kit.read_conventions()` changes since the previously pinned revision. Update `tools/deploy` (configuration models, container specs, remote operations, and CLI) to adopt the latest kit features and interfaces, not only to fix breaking changes that prevent it from running. Audit `tools/deploy` for mutable deployment settings that remain hardcoded and move them into configuration models and `deploy.toml`. Remove local helpers superseded by newer kit primitives and do not keep compatibility branches. Changing the dependency pin alone is not a complete upgrade.
 
 ## Public exceptions
 
@@ -37,11 +46,11 @@ Container defaults (`container.env`, `bridge`, `linux/amd64`, `unless-stopped`),
 Re-declare a field when:
 
 - A generic field must be concretized, for example `EnvConfig.containers` or `DeployConfig.env`.
-- A default value changes, such as a project base image, pruning policy, or project name.
 - A nested field narrows to a project-specific subclass, such as `ContainerConfig.build` or `EnvConfig.wheel`.
+- A field needs changed validation or inheritance semantics, such as empty-string sentinels that inherit env-level defaults.
 - The project adds a field.
 
-When re-declaring a field that carries metadata (`port`, `positive`, `non_negative`, `choices`, and similar), repeat the metadata in `field(...)`. For a container mapping, repeat `default_factory=dict`. For `DeployConfig.env`, declare one concrete environment class with a default factory. Type parameters are not runtime substitutions: if a field stays annotated as a base class, the loader creates a base instance and project-only fields will not be mapped.
+When re-declaring a field that carries metadata (`port`, `positive`, `non_negative`, `choices`, and similar), repeat the metadata in `field(...)`. For a container mapping, repeat `default_factory=dict`. For `DeployConfig.env`, declare one concrete environment class with a default factory. Type parameters are not runtime substitutions: if a field stays annotated as a base class, the loader creates a base instance and project-only fields will not be mapped. Project values such as name, base image, pruning policy, ports, or timeouts belong in `deploy.toml`; do not express them as subclass defaults.
 
 Configuration ownership:
 
@@ -51,7 +60,7 @@ Configuration ownership:
 - Wheel settings exist only on the selected environment: `[env.<env>.wheel]`, `[env.<env>.wheel.build]`, and `[env.<env>.wheel.delivery]`. Access them through the read-only `DeployConfigAbc.wheel` property.
 - Systemd settings live at `[env.<env>.systemd]`.
 - Strategy values are strings in TOML corresponding to enums (`PullPolicy`, `ReinstallMode`, `UninstallFailurePolicy`, `DeliveryMode`, `Compressor`, and others). Invalid values are configuration errors.
-- Use non-Optional defaults when a field has a clear default; reserve `None` for real runtime absence or for explicit inheritance in override configuration classes. Keep derived zero-argument values as lazily validated properties and parameterized behavior as methods.
+- Use non-Optional defaults when a field has a cross-project default; reserve `None` for real runtime absence or for explicit inheritance in override configuration classes. Project-required values that must come from `deploy.toml` may use empty string, empty tuple, or `None` sentinels with `ConfigError` validation. Keep derived zero-argument values as lazily validated properties and parameterized behavior as methods.
 
 ## Project-side deployment layout
 

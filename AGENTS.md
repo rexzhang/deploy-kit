@@ -21,6 +21,8 @@ Keep project-specific behavior out of the kit: CLIs, topology, migration state m
 
 Always optimize for the best design and make breaking updates by default. Do not preserve backward compatibility, compatibility aliases, legacy key mappings, or migration layers; update the code, docs, tests, and consumers to the new design directly.
 
+Deployment values belong in `deploy.toml`. Any value that can vary by project, environment, or operator (names, roles, paths, default roles, timeouts, keys, ports, build/prune policies) must be declared on a `*ConfigAbc` model and supplied through `deploy.toml` and `deploy.toml.example`. Consumer `*ConfigAbc` subclasses must not carry project-specific defaults; use empty string, empty tuple, or `None` sentinels and validate required values with `ConfigError` key paths. Only cross-project kit defaults may live in kit base classes. Keep behavior, orchestration order, SQL, shell/argv quoting, validation and safety policies, application command interfaces, protocol markers, and application environment contracts in code.
+
 ## Documentation contract
 
 Write for AI coding agents first:
@@ -66,7 +68,7 @@ CI is defined in `.github/workflows/check.yml` and covers Python 3.11–3.15, wh
 
 - Public signatures use `Executor` and `SshSession` protocols; only default constructors bind concrete `CommandExecutor` or `SshConnection`. Execution helpers accept `executor` as a keyword-only parameter. Higher-level workflows must expose injectable seams and avoid hidden connections.
 - Validate all configuration and batch inputs before the first side effect. Preserve the explicit ordering rules for deployment planning, registry pruning, systemd installation/pause, wheel planning/deployment, and database restore preflight.
-- `config.DeployConfigAbc.from_toml()` uses strict typed TOML validation, runtime `get_type_hints()` field annotations, and secret-safe `ConfigError` messages. `*ConfigAbc` subclasses declare only new or changed fields; re-declare generic concretizations, changed defaults, and narrowed nested types. No compatibility aliases or legacy key mappings.
+- `config.DeployConfigAbc.from_toml()` uses strict typed TOML validation, runtime `get_type_hints()` field annotations, and secret-safe `ConfigError` messages. `*ConfigAbc` subclasses declare only new fields, generic concretizations, narrowed nested types, repeated metadata, or fields with changed inheritance semantics; project deployment values belong in `deploy.toml`, not subclass defaults. No compatibility aliases or legacy key mappings.
 - Public exceptions are defined only in `deploy_kit.errors`, inherit `DeployError`, and are not re-exported by other modules. Every module declares `__all__`; do not add legacy names or compatibility aliases. Public functions must not raise bare `RuntimeError` or `ValueError` for validation.
 - SSH failures map to `SshError` subclasses; missed status or timeout never becomes a fake exit code. Batch failure cancels and awaits siblings. Logs and exception text are redacted; raw output is exposed only through `remote_output`.
 - Shared defaults, Docker constants, exception types, configuration bases, version tag rules, and project layout conventions live in the kit. Consumers import them rather than copying them. Cross-project conventions are documented in the packaged `CONVENTIONS.md`.

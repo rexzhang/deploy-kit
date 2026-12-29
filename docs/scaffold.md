@@ -69,11 +69,17 @@ from deploy_kit.config import (
     EnvConfigAbc,
     EnvContainerConfigAbc,
 )
+from deploy_kit.errors import ConfigError
 
 
 @dataclass(frozen=True, slots=True)
 class AppEnvConfig(EnvConfigAbc[EnvContainerConfigAbc]):
     containers: dict[str, EnvContainerConfigAbc] = field(default_factory=dict)
+    static_dir: str = ""
+
+    def validate(self) -> None:
+        if not self.static_dir:
+            raise ConfigError("env.static_dir: required")
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,7 +87,7 @@ class AppConfig(DeployConfigAbc[AppEnvConfig]):
     env: AppEnvConfig = field(default_factory=AppEnvConfig)
 ```
 
-The example supplies the project name through top-level TOML (`name = "example-app"`); a subclass may instead override the default with `name: str = "example-app"`.
+The example supplies the project name through top-level TOML (`name = "example-app"`); do not hardcode project values as subclass defaults. Project-specific fields use empty sentinels plus validation before side effects (`AppConfig.from_toml()` should call `cfg.env.validate()` when overriding the loader), and environments are defined by `[env.*]` sections rather than CLI choice lists.
 
 If the project needs extra fields, declare them on a concrete subclass as described in [config.md](config.md). Do not redefine unchanged base fields. For `deploy.toml.example`:
 
@@ -123,7 +129,7 @@ known_hosts = "~/.ssh/known_hosts"
 command = ["/usr/local/bin/start-app"]
 ```
 
-Environment names, hosts, paths, and image references above are placeholders. `[container] roles` declares the ordered role allowlist used by the CLI, with container definitions under `[env.<env>.containers.<role>]`; parse `--roles` selections with `deploy_kit.config.parse_roles`. `deploy-kit` validates configuration keys and types but does not store real credentials for the project.
+Environment names, hosts, paths, and image references above are placeholders. `[container] roles` declares the ordered role allowlist used by the CLI, with container definitions under `[env.<env>.containers.<role>]`; parse `--roles` selections with `deploy_kit.config.parse_roles`. Values that may vary by project, environment, or operator belong in `deploy.toml`; consumer config subclasses keep empty sentinel defaults and validate required values with `ConfigError` key paths. Keep orchestration, SQL, safety policies, and application command/protocol contracts in code. `deploy-kit` validates configuration keys and types but does not store real credentials for the project.
 
 ## Module entry point and runtime
 

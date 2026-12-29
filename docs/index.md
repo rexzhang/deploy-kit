@@ -63,6 +63,7 @@ If a guide and an API docstring appear to disagree, follow the docstring and its
 - Validate configuration and public arguments before the first side effect. Several APIs deliberately validate every item in a batch before touching remote state.
 - Do not duplicate shared defaults, constants, exception classes, version tag rules, or project layouts in consumer projects. Extend the kit or import its values.
 - Do not add backward-compatibility aliases or legacy configuration migrations. Update callers together with the kit.
+- Deployment values that can vary by project, environment, or operator belong in `deploy.toml` and project `*ConfigAbc` fields; do not hardcode project defaults in consumer config subclasses or `tools/deploy`. Environments are defined by `[env.*]` sections, not CLI choice lists. Keep behavior, SQL, safety policies, and application command/protocol contracts in code.
 - Every deploy-kit upgrade must review the kit features and interfaces added since the previously pinned revision and update the consumer's `tools/deploy` to use them. Changing the dependency pin alone is not a complete upgrade.
 - Keep secrets out of exceptions, normal logs, repository files, and `repr` output. Use the redaction paths provided by `execution` and the credential-safe models in `postgres`.
 - Treat `RestoreOutcomeUnknownError` as a stop signal. Do not retry automatically; require manual inspection.

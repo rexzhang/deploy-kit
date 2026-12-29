@@ -23,10 +23,9 @@ class AppEnvConfig(EnvConfigAbc[EnvContainerConfigAbc]):
 @dataclass(frozen=True, slots=True)
 class AppConfig(DeployConfigAbc[AppEnvConfig]):
     env: AppEnvConfig = field(default_factory=AppEnvConfig)
-    name: str = "example-app"
 ```
 
-The `name` line demonstrates a changed project default. It can instead be inherited and supplied by a top-level `name = "example-app"` TOML key; either form is valid, but do not confuse changing a default with concretizing a generic field.
+Supply the project name through the top-level `name = "example-app"` TOML key rather than as a subclass default. Project deployment values belong in `deploy.toml`; keep subclass declarations for schema structure or cross-project defaults only.
 
 `from_toml(path, env=...)` reads a TOML file, applies strict key/type validation, selects one environment, and maps it with `dataclass-wizard`. `env` is keyword-only. If omitted and exactly one non-`base` environment exists, that environment is selected; otherwise the error lists available environments. Only the selected environment is validated and normalized.
 
@@ -69,13 +68,30 @@ TOML values are strings; direct dataclass construction coerces matching strings 
 Re-declare a field when:
 
 - A generic field must be concretized, such as `EnvConfig.containers` or `DeployConfig.env`.
-- A default changes, such as a project name, base image, or pruning policy.
 - A nested field narrows to a project subclass, such as `ContainerConfig.build` or `EnvConfig.wheel`.
+- A field needs changed validation or inheritance semantics, such as empty-string sentinels that inherit env-level defaults.
 - The project adds a field.
 
 When re-declaring a field that carries metadata (`port`, `positive`, `non_negative`, `choices`), repeat the metadata in `field(...)`. Otherwise validation is lost. For a container mapping, repeat `field(default_factory=dict)`. For `DeployConfig.env`, use a single concrete environment type and a default factory.
 
 Fields not re-declared keep the base annotation and base instance type. If a nested object is typed as a base class, the loader produces that base class and cannot map project-only fields into it.
+
+## Configuration values and defaults
+
+Deployment values that can vary by project, environment, or operator belong in `deploy.toml`, not in consumer `*ConfigAbc` subclass defaults. Declare project-specific fields with empty string, empty tuple, or `None` sentinels and validate required values with a full-path `ConfigError` during loading or before use:
+
+```python
+@dataclass(frozen=True, slots=True)
+class AppEnvConfig(EnvConfigAbc[EnvContainerConfigAbc]):
+    containers: dict[str, EnvContainerConfigAbc] = field(default_factory=dict)
+    static_dir: str = ""
+
+    def validate(self) -> None:
+        if not self.static_dir:
+            raise ConfigError("env.static_dir: required")
+```
+
+Only cross-project shared constants exported by deploy-kit may serve as defaults. Environments are defined by `[env.*]` sections in `deploy.toml`; do not duplicate environment name lists in consumer CLIs. Keep behavior and contracts in code: orchestration order, SQL, shell/argv quoting, validation and safety policies, application management command argv and protocol markers, application environment variable contracts, and per-invocation CLI defaults. Commit only placeholder or non-secret values in `deploy.toml.example`; keep secrets in private `deploy.toml`.
 
 ## Registry, images, and environment selection
 
@@ -179,7 +195,7 @@ Wheel settings belong only to the selected environment: `[env.<env>.wheel].depen
 - `container_name(role)` returns the deterministic name `{name}-{env.name}-{role}`.
 - `deployment_context_for(application_containers=())` builds `DeploymentContext`, which separates runtime identity from database configuration: application name, environment name, workpath, network, env file, application containers, and backup path settings.
 
-Derived properties validate lazily when accessed. Use properties for zero-argument derived values and methods for parameterized behavior. Keep effective configuration fields non-Optional when they have a clear default; override configuration classes such as `ContainerDeliveryOverrideConfigAbc` deliberately use `None` to mean inherit from the top-level default.
+Derived properties validate lazily when accessed. Use properties for zero-argument derived values and methods for parameterized behavior. Keep effective configuration fields non-Optional when they have a cross-project default; project-required fields supplied by `deploy.toml` may use empty string, empty tuple, or `None` sentinels with `ConfigError` validation. Override configuration classes such as `ContainerDeliveryOverrideConfigAbc` deliberately use `None` to mean inherit from the top-level default.
 
 ## Command templates
 

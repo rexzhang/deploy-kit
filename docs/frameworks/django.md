@@ -59,7 +59,7 @@ Do not copy URIs or passwords into generated shell commands or log them. Use the
 
 ## Migration and restore workflow
 
-Migrate through the project's own command, for example one-shot `python manage.py migrate`, then let deploy-kit handle the generic file and database primitives. The safe sequence is:
+Management command entrypoints, option names, output markers, and environment variable contracts stay in project code. Deployment choices such as roles, paths, timeouts, and target keys belong in project `*ConfigAbc` fields supplied by `deploy.toml`. Migrate through the project's own command, for example one-shot `python manage.py migrate`, then let deploy-kit handle the generic file and database primitives. The safe sequence is:
 
 1. Keep application containers in a safe state (use systemd/project controls and verify state; see [../systemd.md](../systemd.md)).
 2. Create and verify a database backup (see [../postgres.md](../postgres.md); use [../clickhouse.md](../clickhouse.md) for ClickHouse data if applicable).

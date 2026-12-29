@@ -17,6 +17,9 @@
   - feat(docker): support static container IP in ContainerSpec and container config
     - Add ContainerSpec.ip and EnvContainerConfigAbc.ip validated as IPv4 on a configured network and rendered as --ip
 - Docs:
+  - docs: require keeping mutable deployment values in deploy.toml
+    - Add configuration ownership policy for deploy.toml values, empty sentinels and required validation, and code-owned behavior/contracts
+    - Update config, scaffold, and Django integration guides and packaged conventions
   - docs: require updating tools.deploy to latest kit interfaces on upgrade
     - State the mandatory upgrade rule in AGENTS.md, CONVENTIONS.md, docs/index.md, and docs/scaffold.md
 
